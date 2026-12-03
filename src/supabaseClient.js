@@ -1232,6 +1232,219 @@ function subscribeRealtimeTables(options) {
   };
 }
 
+/* ============================================================================
+ * 7. BULK GOOGLE SHEETS -> SUPABASE MIGRATION HELPERS
+ * ============================================================================ */
+async function fetchSupabaseMigrationStats() {
+  if (!isSupabaseConfigured()) throw createUnconfiguredError();
+  const supabase = getSupabaseClient();
+  const { tables } = getRuntimeConfig();
+
+  const [mpRes, attRes, achRes, histRes] = await Promise.all([
+    supabase.from(tables.manpower).select('nik', { count: 'exact', head: true }),
+    supabase.from(tables.attendance).select('id', { count: 'exact', head: true }),
+    supabase.from(tables.achievements).select('id', { count: 'exact', head: true }),
+    supabase.from(tables.nikHistory).select('id', { count: 'exact', head: true })
+  ]);
+
+  return {
+    ok: true,
+    manpower: Number(mpRes.count || 0),
+    attendance: Number(attRes.count || 0),
+    achievements: Number(achRes.count || 0),
+    nikHistory: Number(histRes.count || 0)
+  };
+}
+
+async function migrateManpowerToSupabase(records, options) {
+  const supabase = getSupabaseClient();
+  if (!supabase) throw createUnconfiguredError();
+  const { tables } = getRuntimeConfig();
+  const opts = options || {};
+  const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : () => {};
+
+  const dedupMap = new Map();
+  (records || []).map(mapManpowerToDbRow).filter(Boolean).forEach((row) => {
+    dedupMap.set(row.nik, row);
+  });
+  const dbRows = Array.from(dedupMap.values());
+  if (dbRows.length === 0) {
+    return { ok: true, upserted: 0, deleted: 0 };
+  }
+
+  const chunkSize = 300;
+  let processed = 0;
+  for (let i = 0; i < dbRows.length; i += chunkSize) {
+    const chunk = dbRows.slice(i, i + chunkSize);
+    const { error: upsertErr } = await supabase
+      .from(tables.manpower)
+      .upsert(chunk, { onConflict: 'nik' });
+    if (upsertErr) {
+      throw formatSupabaseError(upsertErr, 'migrateManpowerToSupabase:upsert');
+    }
+    processed += chunk.length;
+    onProgress(processed, dbRows.length);
+  }
+
+  const historyRows = [];
+  const seenPairs = new Set();
+  (records || []).forEach((mp) => {
+    const nik = String(mp?.nik || '').trim();
+    const oldNik = String(mp?.oldNik || '').trim();
+    if (!nik || !oldNik || oldNik === nik) return;
+    const key = `${oldNik}__${nik}`;
+    if (seenPairs.has(key)) return;
+    seenPairs.add(key);
+    historyRows.push({
+      mp_id: mp?.mpId ? String(mp.mpId).trim() : nik,
+      old_nik: oldNik,
+      new_nik: nik,
+      change_date: normalizeDateOrNull(mp?.nikChangeDate),
+      reason: 'Migrasi Google Sheets'
+    });
+  });
+
+  if (historyRows.length > 0) {
+    await supabase
+      .from(tables.nikHistory)
+      .upsert(historyRows, { onConflict: 'old_nik,new_nik' });
+  }
+
+  let deletedCount = 0;
+  if (opts.replaceExisting === true) {
+    const activeNikSet = new Set(dbRows.map((r) => r.nik));
+    const { data: existingRows, error: listErr } = await supabase
+      .from(tables.manpower)
+      .select('nik');
+    if (!listErr && Array.isArray(existingRows)) {
+      const toDel = existingRows
+        .map((r) => String(r.nik || '').trim())
+        .filter((n) => n && !activeNikSet.has(n));
+      for (let i = 0; i < toDel.length; i += 200) {
+        const delChunk = toDel.slice(i, i + 200);
+        const { error: delErr } = await supabase.from(tables.manpower).delete().in('nik', delChunk);
+        if (!delErr) deletedCount += delChunk.length;
+      }
+    }
+  }
+
+  return { ok: true, upserted: dbRows.length, deleted: deletedCount, historySynced: historyRows.length };
+}
+
+async function migrateAttendanceRecordsToSupabase(records, onProgress) {
+  const supabase = getSupabaseClient();
+  if (!supabase) throw createUnconfiguredError();
+  const { tables } = getRuntimeConfig();
+  const report = typeof onProgress === 'function' ? onProgress : () => {};
+
+  const dedupMap = new Map();
+  (records || []).forEach((item) => {
+    const canon = canonicalLineName(item?.line) || String(item?.line || '').trim();
+    const nik = String(item?.nik || '').trim();
+    const year = Number(item?.year);
+    const month = Number(item?.month);
+    const day = Number(item?.day);
+    const status = String(item?.status ?? item?.value ?? '').trim();
+    if (!canon || !nik || !status || year < 2020 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+      return;
+    }
+    const key = `${canon}|${nik}|${year}|${month}|${day}`;
+    dedupMap.set(key, {
+      line: canon,
+      nik,
+      year,
+      month,
+      day,
+      work_date: toIsoDate(year, month, day),
+      status,
+      name: item?.name ? String(item.name).trim() : null,
+      section: item?.section ? String(item.section).trim() : '-',
+      shift: item?.shift ? String(item.shift).trim() : 'Shift A',
+      mode: item?.mode ? String(item.mode).trim() : 'HKW'
+    });
+  });
+
+  const dbRows = Array.from(dedupMap.values());
+  if (dbRows.length === 0) return { ok: true, upserted: 0 };
+
+  const chunkSize = 400;
+  let processed = 0;
+  for (let i = 0; i < dbRows.length; i += chunkSize) {
+    const chunk = dbRows.slice(i, i + chunkSize);
+    const { error: upsertErr } = await supabase
+      .from(tables.attendance)
+      .upsert(chunk, { onConflict: 'line,nik,year,month,day' });
+    if (upsertErr) {
+      throw formatSupabaseError(upsertErr, 'migrateAttendanceRecordsToSupabase');
+    }
+    processed += chunk.length;
+    report(processed, dbRows.length);
+  }
+
+  return { ok: true, upserted: dbRows.length };
+}
+
+async function migrateAchievementRecordsToSupabase(records, onProgress) {
+  const supabase = getSupabaseClient();
+  if (!supabase) throw createUnconfiguredError();
+  const { tables } = getRuntimeConfig();
+  const report = typeof onProgress === 'function' ? onProgress : () => {};
+
+  const dedupMap = new Map();
+  (records || []).forEach((item) => {
+    const canon = canonicalLineName(item?.line) || String(item?.line || '').trim();
+    const nik = String(item?.nik || '').trim();
+    const year = Number(item?.year);
+    const month = Number(item?.month);
+    const day = Number(item?.day);
+    if (!canon || !nik || year < 2020 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+      return;
+    }
+    const status = String(item?.status || '').trim().toUpperCase();
+    const hasOut = item?.output !== undefined && item?.output !== null && item?.output !== '';
+    const hasWos = item?.wos !== undefined && item?.wos !== null && item?.wos !== '';
+    const hasDt = item?.downtime !== undefined && item?.downtime !== null && item?.downtime !== '';
+    if (!status && !hasOut && !hasWos && !hasDt) return;
+
+    const key = `${canon}|${nik}|${year}|${month}|${day}`;
+    dedupMap.set(key, {
+      line: canon,
+      nik,
+      year,
+      month,
+      day,
+      work_date: toIsoDate(year, month, day),
+      output: hasOut ? Number(item.output) || 0 : 0,
+      wos: hasWos ? Number(item.wos) || 0 : 0,
+      downtime: hasDt ? Number(item.downtime) || 0 : 0,
+      status,
+      name: item?.name ? String(item.name).trim() : null,
+      section: item?.section ? String(item.section).trim() : '-',
+      shift: item?.shift ? String(item.shift).trim() : 'Shift A',
+      mode: item?.mode ? String(item.mode).trim() : 'HKW'
+    });
+  });
+
+  const dbRows = Array.from(dedupMap.values());
+  if (dbRows.length === 0) return { ok: true, upserted: 0 };
+
+  const chunkSize = 400;
+  let processed = 0;
+  for (let i = 0; i < dbRows.length; i += chunkSize) {
+    const chunk = dbRows.slice(i, i + chunkSize);
+    const { error: upsertErr } = await supabase
+      .from(tables.achievements)
+      .upsert(chunk, { onConflict: 'line,nik,year,month,day' });
+    if (upsertErr) {
+      throw formatSupabaseError(upsertErr, 'migrateAchievementRecordsToSupabase');
+    }
+    processed += chunk.length;
+    report(processed, dbRows.length);
+  }
+
+  return { ok: true, upserted: dbRows.length };
+}
+
 async function testConnection() {
   if (!isSupabaseConfigured()) {
     return { ok: false, configured: false, reason: 'Kredensial Supabase masih menggunakan placeholder di config.js.' };
@@ -1266,6 +1479,10 @@ const SupabaseSyncApi = {
   subscribeLineTarget,
   subscribeAllLineTargets,
   subscribeRealtimeTables,
+  fetchSupabaseMigrationStats,
+  migrateManpowerToSupabase,
+  migrateAttendanceRecordsToSupabase,
+  migrateAchievementRecordsToSupabase,
   executeQuery,
   executeMutation,
   testConnection

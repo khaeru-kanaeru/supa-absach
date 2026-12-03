@@ -69,48 +69,134 @@ app.get('/api/sync-latest', (_req, res) => {
   res.json({ ok: true, lastSyncEvent });
 });
 
-/* ================= GOOGLE SHEETS MASTER MANPOWER PROXY ================= */
+/* ================= GOOGLE SHEETS MASTER MANPOWER & MIGRATION PROXY ================= */
 const GSHEET_MASTER_URL = process.env.GSHEET_MASTER_URL || 'https://script.google.com/macros/s/AKfycbxdIgLtZN8YZyozcQrZ481IbnfiwvW1XRXKzirxBdTYbbQpCnrukdRADEU8y0K3B3or9A/exec';
-const ALLOWED_MASTER_QUERY_KEYS = ['action', 'line', 'shift', '_cb'];
+const ALLOWED_MASTER_QUERY_KEYS = ['action', 'line', 'shift', 'year', 'month', '_cb'];
+const ALLOWED_GOOGLE_HOSTS = new Set([
+  'script.google.com',
+  'script.googleusercontent.com',
+  'docs.google.com'
+]);
 
-app.get('/api/gsheet-proxy', async (req, res) => {
+function validateAllowlistedGoogleUrl(rawUrl) {
+  let parsed;
   try {
-    const targetUrl = new URL(GSHEET_MASTER_URL);
-    for (const key of ALLOWED_MASTER_QUERY_KEYS) {
-      const val = req.query[key];
-      if (typeof val === 'string' && val.length > 0 && val.length <= 120) {
-        targetUrl.searchParams.set(key, val);
-      }
-    }
-    if (!targetUrl.searchParams.get('action')) {
-      targetUrl.searchParams.set('action', 'getManpower');
-    }
+    parsed = new URL(String(rawUrl || '').trim());
+  } catch (_e) {
+    return null;
+  }
+  if (parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password) return null;
+  if (parsed.port && parsed.port !== '443') return null;
+  const host = parsed.hostname.toLowerCase();
+  if (!ALLOWED_GOOGLE_HOSTS.has(host)) return null;
+  return parsed;
+}
 
-    const upstream = await fetch(targetUrl.toString(), {
+async function fetchAllowlistedGoogleGet(initialUrl, maxRedirects = 5) {
+  let current = validateAllowlistedGoogleUrl(initialUrl);
+  if (!current) {
+    throw new Error('URL Google Sheets tidak valid atau tidak termasuk domain resmi Google (script.google.com / docs.google.com).');
+  }
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const res = await fetch(current.toString(), {
       method: 'GET',
-      redirect: 'follow',
-      headers: { Accept: 'application/json, text/plain, */*' },
+      redirect: 'manual',
+      headers: { Accept: 'application/json, text/csv, text/plain, */*' },
       signal: AbortSignal.timeout(25000)
     });
 
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (!loc) return res;
+      const nextUrl = new URL(loc, current.toString());
+      const validatedNext = validateAllowlistedGoogleUrl(nextUrl.toString());
+      if (!validatedNext) {
+        throw new Error('Redirect mengarah ke host di luar domain Google yang diizinkan.');
+      }
+      current = validatedNext;
+      continue;
+    }
+
+    return res;
+  }
+
+  throw new Error('Terlalu banyak redirect saat mengakses Google Sheets.');
+}
+
+app.get('/api/gsheet-proxy', async (req, res) => {
+  try {
+    const rawTarget = typeof req.query.targetUrl === 'string' ? req.query.targetUrl.trim() : '';
+    let baseUrl = GSHEET_MASTER_URL;
+
+    if (rawTarget) {
+      const validated = validateAllowlistedGoogleUrl(rawTarget);
+      if (!validated) {
+        return res.status(400).json({
+          ok: false,
+          error: 'URL target harus menggunakan HTTPS dari script.google.com atau docs.google.com.'
+        });
+      }
+      // If user pasted a standard Google Sheets document link, normalize to CSV export
+      if (validated.hostname.toLowerCase() === 'docs.google.com') {
+        const docMatch = validated.pathname.match(/^\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
+        if (!docMatch) {
+          return res.status(400).json({
+            ok: false,
+            error: 'Link Google Sheets tidak valid. Pastikan format https://docs.google.com/spreadsheets/d/...'
+          });
+        }
+        const gid = validated.searchParams.get('gid') || '';
+        const csvUrl = new URL(`https://docs.google.com/spreadsheets/d/${docMatch[1]}/export?format=csv`);
+        if (gid && /^\d+$/.test(gid)) csvUrl.searchParams.set('gid', gid);
+        baseUrl = csvUrl.toString();
+      } else {
+        baseUrl = validated.toString();
+      }
+    }
+
+    const targetUrl = new URL(baseUrl);
+    if (targetUrl.hostname.toLowerCase() !== 'docs.google.com') {
+      for (const key of ALLOWED_MASTER_QUERY_KEYS) {
+        const val = req.query[key];
+        if (typeof val !== 'string' || val.length === 0 || val.length > 120) continue;
+        if (key === 'year' && !/^\d{4}$/.test(val)) continue;
+        if (key === 'month' && !/^(?:[1-9]|0[1-9]|1[0-2])$/.test(val)) continue;
+        targetUrl.searchParams.set(key, val);
+      }
+      if (!targetUrl.searchParams.get('action')) {
+        targetUrl.searchParams.set('action', 'getManpower');
+      }
+    }
+
+    const upstream = await fetchAllowlistedGoogleGet(targetUrl.toString());
     const text = await upstream.text();
     const trimmed = String(text || '').trimStart();
+
     if (trimmed.startsWith('<')) {
       return res.status(502).json({
         ok: false,
         htmlError: true,
-        error: 'Web App Google Sheets Master MP mengembalikan halaman HTML.'
+        error: 'Google Sheets / Apps Script mengembalikan halaman HTML (periksa izin akses Anyone / publikasi Web App).'
       });
     }
     if (!upstream.ok) {
-      return res.status(502).json({ ok: false, error: `Google Sheets Master MP mengembalikan HTTP ${upstream.status}` });
+      return res.status(502).json({ ok: false, error: `Google Sheets mengembalikan HTTP ${upstream.status}` });
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    if (targetUrl.hostname.toLowerCase() === 'docs.google.com' || (trimmed && !trimmed.startsWith('{') && !trimmed.startsWith('['))) {
+      return res.json({ ok: true, format: 'csv', rawText: text });
     }
 
     const parsed = JSON.parse(text);
-    res.setHeader('Cache-Control', 'no-store');
     return res.json(parsed);
-  } catch (_err) {
-    return res.status(504).json({ ok: false, error: 'Gagal menghubungi Google Sheets Master MP.' });
+  } catch (err) {
+    return res.status(504).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Gagal menghubungi Google Sheets.'
+    });
   }
 });
 

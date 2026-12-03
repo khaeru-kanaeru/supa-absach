@@ -108,6 +108,7 @@
           <button type="button" class="btn" id="btnPullGsheets" title="Tarik ulang Master MP dari Google Sheets &amp; sinkronkan data 8 Line dari Supabase">${C.ICONS.refresh}<span>Tarik MP (GSheets)</span></button>
           <button type="button" class="btn btn-success" id="btnSyncAllLines" title="Push &amp; Validasi Roster ke Semua Line">${C.ICONS.refresh}<span>Push Line</span></button>
           <button type="button" class="btn" id="btnBatchInputMp" title="Batch Input MP (Copy-Paste / Upload Excel Template Google Sheets)">${C.ICONS.excel}<span>Batch Input MP</span></button>
+          <button type="button" class="btn" id="btnMigrateGsheetToSupabase" title="Migrasi data Master MP, Absensi, &amp; Achievements dari Google Sheets ke Supabase">${C.ICONS.save}<span>Migrasi GSheet → Supabase</span></button>
           <button type="button" class="btn btn-primary" id="btnAddMp" title="Tambah Manpower Baru">${C.ICONS.plus}<span>Tambah MP</span></button>
         </div>
       </header>
@@ -538,6 +539,123 @@
           <div class="modal-footer">
             <div style="font-size:11.5px;color:#64748b;">Masa Kerja &amp; Status otomatis dihitung dari Join Date. Klik X di kanan atas untuk batal.</div>
             <button type="button" class="btn btn-primary" id="btnSaveBatchInputMp">${C.ICONS.save} <span>Simpan Batch MP (<span id="batchSaveValidCount">0</span>)</span></button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Modal Migrasi Data Google Sheets ke Supabase -->
+      <div id="migrateGsheetModal" class="modal-backdrop hidden">
+        <div class="modal-card modal-xl">
+          <div class="modal-header">
+            <div>
+              <h3 class="modal-title">Migrasi Data Google Sheets → Supabase</h3>
+              <p class="modal-subtitle">Tarik data Master MP, Absensi, &amp; Achievements dari Google Sheets lalu simpan ke tabel PostgreSQL Supabase (Upsert aman).</p>
+            </div>
+            <button type="button" class="modal-close" id="btnCloseMigrateGsheet" aria-label="Tutup">${C.ICONS.close}</button>
+          </div>
+
+          <div class="mig-db-stats-bar">
+            <div class="mig-db-pills">
+              <span style="font-size:11.5px;font-weight:700;color:#0f172a;">Isi Supabase Saat Ini:</span>
+              <span class="mig-db-chip">Manpower: <strong id="migSbCountMp">-</strong></span>
+              <span class="mig-db-chip">Absensi: <strong id="migSbCountAtt">-</strong></span>
+              <span class="mig-db-chip">Achievements: <strong id="migSbCountAch">-</strong></span>
+              <span class="mig-db-chip">Riwayat NIK: <strong id="migSbCountHist">-</strong></span>
+            </div>
+            <button type="button" class="btn btn-xs" id="btnRefreshMigStats">${C.ICONS.refresh}<span>Cek Jumlah DB</span></button>
+          </div>
+
+          <div class="modal-body custom-scroll">
+            <div class="mig-config-grid">
+              <div class="mig-panel-card">
+                <h4 class="mig-panel-title">1. Sumber Google Sheets / Apps Script</h4>
+                <div class="form-field">
+                  <label for="migMasterUrl">URL Apps Script Master MP &amp; Absensi</label>
+                  <input type="text" id="migMasterUrl" class="ctrl-input mono" placeholder="https://script.google.com/macros/s/.../exec">
+                  <div class="form-hint">Otomatis terisi dari konfigurasi proyek. Mendukung URL Web App <code>/exec</code> atau link Google Sheet publik.</div>
+                </div>
+                <div class="form-field">
+                  <label for="migAchUrl">URL Apps Script Achievements (Opsional)</label>
+                  <input type="text" id="migAchUrl" class="ctrl-input mono" placeholder="https://script.google.com/macros/s/.../exec (jika terpisah)">
+                  <div class="form-hint">Isi jika Anda memiliki deployment Web App Google Sheets terpisah untuk data Achievements.</div>
+                </div>
+              </div>
+
+              <div class="mig-panel-card">
+                <h4 class="mig-panel-title">2. Cakupan &amp; Periode Migrasi</h4>
+                <div class="mig-check-stack">
+                  <label class="check-label">
+                    <input type="checkbox" id="migChkMaster" checked>
+                    <span>Master Manpower (<code>manpower</code> &amp; <code>mp_nik_history</code>)</span>
+                  </label>
+                  <label class="check-label">
+                    <input type="checkbox" id="migChkAttendance" checked>
+                    <span>Data Absensi (<code>attendance_records</code>)</span>
+                  </label>
+                  <label class="check-label">
+                    <input type="checkbox" id="migChkAchievements">
+                    <span>Data Achievements (<code>achievement_records</code>)</span>
+                  </label>
+                </div>
+
+                <div class="form-grid-2">
+                  <div class="form-field">
+                    <label for="migTargetMonth">Bulan &amp; Tahun Data</label>
+                    <input type="month" id="migTargetMonth" class="ctrl-date">
+                  </div>
+                  <div class="form-field">
+                    <label for="migTargetLine">Filter Line</label>
+                    <select id="migTargetLine" class="ctrl-select">
+                      <option value="ALL">Semua 8 Line</option>
+                      ${C.ALL_LINES.map(l => `<option value="${l}">${l}</option>`).join('')}
+                    </select>
+                  </div>
+                </div>
+
+                <label class="check-label" style="margin-top:2px;">
+                  <input type="checkbox" id="migReplaceMaster">
+                  <span style="font-weight:500;color:#475569;">Hapus MP di Supabase yang tidak ada di Google Sheets (biarkan nonaktif untuk Upsert aman)</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="mig-progress-wrap">
+              <div class="mig-progress-head">
+                <span id="migProgressText">Langkah 1: Klik "Tarik &amp; Pratinjau Data" untuk mengecek data dari Google Sheets.</span>
+                <span class="mono" id="migProgressPct">0%</span>
+              </div>
+              <div class="mig-progress-track">
+                <div class="mig-progress-fill" id="migProgressFill"></div>
+              </div>
+            </div>
+
+            <div class="mig-preview-grid">
+              <div class="mig-preview-card">
+                <div class="mig-preview-label">Master MP Siap Migrasi</div>
+                <div class="mig-preview-val" id="migPrevMpCount">0</div>
+                <div class="mig-preview-sub" id="migPrevMpSub">Belum ditarik</div>
+              </div>
+              <div class="mig-preview-card">
+                <div class="mig-preview-label">Record Absensi Siap Migrasi</div>
+                <div class="mig-preview-val" id="migPrevAttCount">0</div>
+                <div class="mig-preview-sub" id="migPrevAttSub">Belum ditarik</div>
+              </div>
+              <div class="mig-preview-card">
+                <div class="mig-preview-label">Record Achievement Siap Migrasi</div>
+                <div class="mig-preview-val" id="migPrevAchCount">0</div>
+                <div class="mig-preview-sub" id="migPrevAchSub">Belum ditarik</div>
+              </div>
+            </div>
+
+            <div style="font-size:11.5px;font-weight:700;color:#475569;margin-bottom:6px;">Log Proses Migrasi</div>
+            <div class="mig-log-box custom-scroll" id="migLogBox">
+              <div class="mig-log-line">Siap memeriksa data Google Sheets...</div>
+            </div>
+          </div>
+
+          <div class="modal-footer">
+            <button type="button" class="btn" id="btnMigPreview">${C.ICONS.refresh}<span>1. Tarik &amp; Pratinjau Data</span></button>
+            <button type="button" class="btn btn-success" id="btnMigExecute" disabled>${C.ICONS.save}<span>2. Migrasi ke Supabase</span></button>
           </div>
         </div>
       </div>
@@ -2182,6 +2300,563 @@
     }
   }
 
+  /* ================= MIGRASI GOOGLE SHEET -> SUPABASE ================= */
+  const MIG_ACH_URL_KEY = 'distribusi_mig_ach_url_v1';
+  let migPreviewState = {
+    ready: false,
+    busy: false,
+    masterRows: [],
+    attendanceRows: [],
+    achievementRows: [],
+    attByLine: {},
+    achByLine: {},
+    attYmByLine: {},
+    achYmByLine: {}
+  };
+
+  function appendMigLog(message, tone) {
+    const box = document.getElementById('migLogBox');
+    if (!box) return;
+    const nowStr = new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const row = document.createElement('div');
+    row.className = `mig-log-line${tone === 'ok' ? ' is-ok' : (tone === 'warn' ? ' is-warn' : (tone === 'err' ? ' is-err' : ''))}`;
+    row.textContent = `[${nowStr}] ${message}`;
+    box.appendChild(row);
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function setMigProgress(pct, text) {
+    const fill = document.getElementById('migProgressFill');
+    const pctEl = document.getElementById('migProgressPct');
+    const txtEl = document.getElementById('migProgressText');
+    const safePct = Math.max(0, Math.min(100, Math.round(pct || 0)));
+    if (fill) fill.style.width = `${safePct}%`;
+    if (pctEl) pctEl.textContent = `${safePct}%`;
+    if (txtEl && text) txtEl.textContent = text;
+  }
+
+  async function refreshSupabaseMigrationStats() {
+    const sync = window.SupabaseSync;
+    const setIds = ['migSbCountMp', 'migSbCountAtt', 'migSbCountAch', 'migSbCountHist'];
+    if (!sync || typeof sync.fetchSupabaseMigrationStats !== 'function') {
+      setIds.forEach(id => { const el = document.getElementById(id); if (el) el.textContent = '-'; });
+      return;
+    }
+    try {
+      const stats = await sync.fetchSupabaseMigrationStats();
+      document.getElementById('migSbCountMp').textContent = Number(stats.manpower || 0).toLocaleString('id-ID');
+      document.getElementById('migSbCountAtt').textContent = Number(stats.attendance || 0).toLocaleString('id-ID');
+      document.getElementById('migSbCountAch').textContent = Number(stats.achievements || 0).toLocaleString('id-ID');
+      document.getElementById('migSbCountHist').textContent = Number(stats.nikHistory || 0).toLocaleString('id-ID');
+    } catch (err) {
+      setIds.forEach(id => { const el = document.getElementById(id); if (el) el.textContent = 'Err'; });
+      appendMigLog(`Gagal membaca statistik Supabase: ${err instanceof Error ? err.message : String(err)}`, 'err');
+    }
+  }
+
+  function resetMigPreviewCards() {
+    document.getElementById('migPrevMpCount').textContent = '0';
+    document.getElementById('migPrevMpSub').textContent = 'Belum ditarik';
+    document.getElementById('migPrevAttCount').textContent = '0';
+    document.getElementById('migPrevAttSub').textContent = 'Belum ditarik';
+    document.getElementById('migPrevAchCount').textContent = '0';
+    document.getElementById('migPrevAchSub').textContent = 'Belum ditarik';
+  }
+
+  function openMigrateGsheetModal() {
+    const masterUrlInput = document.getElementById('migMasterUrl');
+    const achUrlInput = document.getElementById('migAchUrl');
+    const monthInput = document.getElementById('migTargetMonth');
+
+    const defaultMasterUrl = (window.MONITORING_CONFIG && window.MONITORING_CONFIG.masterScriptUrl) || '';
+    if (masterUrlInput && !masterUrlInput.value) {
+      masterUrlInput.value = defaultMasterUrl;
+    }
+
+    if (achUrlInput) {
+      const savedAch = C.safeGetItem(MIG_ACH_URL_KEY) || '';
+      if (savedAch && !achUrlInput.value) achUrlInput.value = savedAch;
+      document.getElementById('migChkAchievements').checked = Boolean(achUrlInput.value.trim());
+    }
+
+    if (monthInput && !monthInput.value) {
+      const now = new Date();
+      monthInput.value = `${now.getFullYear()}-${C.pad2(now.getMonth() + 1)}`;
+    }
+
+    migPreviewState = {
+      ready: false,
+      busy: false,
+      masterRows: [],
+      attendanceRows: [],
+      achievementRows: [],
+      attByLine: {},
+      achByLine: {},
+      attYmByLine: {},
+      achYmByLine: {}
+    };
+    resetMigPreviewCards();
+    setMigProgress(0, 'Langkah 1: Klik "Tarik & Pratinjau Data" untuk mengecek data dari Google Sheets.');
+    document.getElementById('btnMigExecute').disabled = true;
+    const box = document.getElementById('migLogBox');
+    if (box) box.innerHTML = '<div class="mig-log-line">Siap menarik data dari Google Sheets untuk pratinjau...</div>';
+
+    document.getElementById('migrateGsheetModal').classList.remove('hidden');
+    refreshSupabaseMigrationStats();
+  }
+
+  function buildGsheetProxyFetchUrl(params, customUrl) {
+    const usp = new URLSearchParams();
+    Object.keys(params || {}).forEach((k) => {
+      if (params[k] !== undefined && params[k] !== null && params[k] !== '') {
+        usp.set(k, String(params[k]));
+      }
+    });
+    usp.set('_cb', String(Date.now()));
+    const cleanTarget = String(customUrl || '').trim();
+    const defaultMasterUrl = (window.MONITORING_CONFIG && window.MONITORING_CONFIG.masterScriptUrl) || '';
+    if (cleanTarget && cleanTarget !== defaultMasterUrl) {
+      usp.set('targetUrl', cleanTarget);
+    }
+    return `/api/gsheet-proxy?${usp.toString()}`;
+  }
+
+  function parseMasterPayloadFromGsheet(json) {
+    let rawArr = [];
+    if (json && json.format === 'csv' && json.rawText) {
+      const matrix = splitDelimitedTextToMatrix(json.rawText);
+      rawArr = parseGsheetMatrixToBatchRows(matrix).map((r) => ({
+        nik: r.nik,
+        name: r.name,
+        line: r.line,
+        section: r.section,
+        shift: r.shift,
+        proses: r.kategori,
+        kategori: r.kategori,
+        joinDate: computeBatchTenureInfo(r.joinDateRaw).iso || r.joinDateRaw,
+        explicitLine: true
+      }));
+    } else if (Array.isArray(json)) {
+      rawArr = json;
+    } else if (json && typeof json === 'object') {
+      rawArr = json.manpower || json.data || json.master || json.employees || [];
+    }
+
+    const dedupMap = new Map();
+    (Array.isArray(rawArr) ? rawArr : []).forEach((item) => {
+      const norm = C.normalizeMpRecord(item);
+      if (!norm || !norm.nik) return;
+      dedupMap.set(norm.nik, { ...norm, explicitLine: true });
+    });
+    return {
+      rawCount: Array.isArray(rawArr) ? rawArr.length : 0,
+      uniqueRows: Array.from(dedupMap.values())
+    };
+  }
+
+  function buildMpLookupIndex(poolRows) {
+    const byNik = new Map();
+    (poolRows || []).forEach((mp) => {
+      if (!mp || !mp.nik) return;
+      byNik.set(mp.nik, mp);
+      const sn = C.normalizeNikKey(mp.nik);
+      if (sn && !byNik.has(sn)) byNik.set(sn, mp);
+    });
+    return byNik;
+  }
+
+  async function previewGsheetMigrationData() {
+    if (migPreviewState.busy) return;
+    const chkMaster = document.getElementById('migChkMaster').checked;
+    const chkAtt = document.getElementById('migChkAttendance').checked;
+    const chkAch = document.getElementById('migChkAchievements').checked;
+
+    if (!chkMaster && !chkAtt && !chkAch) {
+      return C.showToast('Pilih minimal 1 jenis data yang ingin dimigrasi.');
+    }
+
+    const masterUrl = (document.getElementById('migMasterUrl').value || '').trim();
+    const achUrl = (document.getElementById('migAchUrl').value || '').trim();
+    if (achUrl) C.safeSetItem(MIG_ACH_URL_KEY, achUrl);
+
+    const monthVal = (document.getElementById('migTargetMonth').value || '').trim();
+    let reqYear = new Date().getFullYear();
+    let reqMonth = new Date().getMonth() + 1;
+    if (/^\d{4}-\d{2}$/.test(monthVal)) {
+      const [yStr, mStr] = monthVal.split('-');
+      reqYear = Number(yStr);
+      reqMonth = Number(mStr);
+    }
+
+    const lineSel = document.getElementById('migTargetLine').value || 'ALL';
+    const targetLines = lineSel === 'ALL' ? C.ALL_LINES.slice() : [lineSel];
+
+    migPreviewState = {
+      ready: false,
+      busy: true,
+      masterRows: [],
+      attendanceRows: [],
+      achievementRows: [],
+      attByLine: {},
+      achByLine: {},
+      attYmByLine: {},
+      achYmByLine: {}
+    };
+
+    const btnPrev = document.getElementById('btnMigPreview');
+    const btnExec = document.getElementById('btnMigExecute');
+    btnPrev.disabled = true;
+    btnExec.disabled = true;
+    resetMigPreviewCards();
+    document.getElementById('migLogBox').innerHTML = '';
+
+    try {
+      const totalSteps = (chkMaster ? 1 : 0) + (chkAtt ? targetLines.length : 0) + (chkAch ? targetLines.length : 0);
+      let doneSteps = 0;
+
+      // 1. Pull Master MP
+      if (chkMaster) {
+        setMigProgress(5, 'Menarik Master Database MP dari Google Sheets...');
+        appendMigLog('Menghubungi Google Sheets (getManpower)...');
+        const url = buildGsheetProxyFetchUrl({ action: 'getManpower' }, masterUrl);
+        const res = await fetch(url, { cache: 'no-store' });
+        const json = await res.json();
+        if (!res.ok || json.ok === false) {
+          throw new Error(json.error || `Gagal menarik Master MP (HTTP ${res.status})`);
+        }
+        const parsedMaster = parseMasterPayloadFromGsheet(json);
+        migPreviewState.masterRows = parsedMaster.uniqueRows;
+        doneSteps++;
+        setMigProgress((doneSteps / Math.max(1, totalSteps)) * 100, `Master MP termuat: ${parsedMaster.uniqueRows.length} NIK unik`);
+        document.getElementById('migPrevMpCount').textContent = parsedMaster.uniqueRows.length.toLocaleString('id-ID');
+        document.getElementById('migPrevMpSub').textContent = `${parsedMaster.rawCount} baris mentah · ${parsedMaster.uniqueRows.length} NIK unik`;
+        appendMigLog(`Master MP berhasil ditarik: ${parsedMaster.rawCount} baris → ${parsedMaster.uniqueRows.length} NIK unik.`, 'ok');
+      } else {
+        document.getElementById('migPrevMpSub').textContent = 'Tidak dipilih';
+      }
+
+      const mpLookup = buildMpLookupIndex(
+        migPreviewState.masterRows.length > 0 ? migPreviewState.masterRows : masterList
+      );
+
+      // 2. Pull Attendance per Line
+      if (chkAtt) {
+        const allAttRecords = [];
+        for (let i = 0; i < targetLines.length; i += 2) {
+          const chunkLines = targetLines.slice(i, i + 2);
+          await Promise.all(chunkLines.map(async (lineName) => {
+            try {
+              const url = buildGsheetProxyFetchUrl({
+                action: 'getAttendance',
+                line: lineName,
+                year: reqYear,
+                month: reqMonth
+              }, masterUrl);
+              const res = await fetch(url, { cache: 'no-store' });
+              const json = await res.json();
+              if (!res.ok || json.ok === false) {
+                appendMigLog(`Absensi ${lineName}: gagal (${json.error || res.status})`, 'warn');
+                migPreviewState.attByLine[lineName] = 0;
+                return;
+              }
+              const parsed = C.parseAttendanceResponse(json);
+              const effY = parsed.year || reqYear;
+              const effM = parsed.month || reqMonth;
+              migPreviewState.attYmByLine[lineName] = { year: effY, month: effM };
+              let lineCnt = 0;
+              Object.keys(parsed.parsed || {}).forEach((nik) => {
+                const daysObj = parsed.parsed[nik] || {};
+                const mpMeta = mpLookup.get(nik) || mpLookup.get(C.normalizeNikKey(nik)) || null;
+                Object.keys(daysObj).forEach((dStr) => {
+                  const day = Number(dStr);
+                  const status = String(daysObj[dStr] ?? '').trim();
+                  if (!day || !status) return;
+                  allAttRecords.push({
+                    line: lineName,
+                    nik,
+                    year: effY,
+                    month: effM,
+                    day,
+                    status,
+                    name: mpMeta ? mpMeta.name : null,
+                    section: mpMeta ? mpMeta.section : '-',
+                    shift: mpMeta ? mpMeta.shift : 'Shift A',
+                    mode: 'HKW'
+                  });
+                  lineCnt++;
+                });
+              });
+              migPreviewState.attByLine[lineName] = lineCnt;
+              appendMigLog(`Absensi ${lineName} (${effY}-${C.pad2(effM)}): ${lineCnt} record ditemukan.`, lineCnt > 0 ? 'ok' : 'warn');
+            } catch (err) {
+              migPreviewState.attByLine[lineName] = 0;
+              appendMigLog(`Absensi ${lineName}: error (${err instanceof Error ? err.message : String(err)})`, 'warn');
+            } finally {
+              doneSteps++;
+              setMigProgress((doneSteps / Math.max(1, totalSteps)) * 100, `Memindai Absensi (${lineName})...`);
+            }
+          }));
+        }
+        migPreviewState.attendanceRows = allAttRecords;
+        document.getElementById('migPrevAttCount').textContent = allAttRecords.length.toLocaleString('id-ID');
+        const attBreakdown = targetLines
+          .filter(l => (migPreviewState.attByLine[l] || 0) > 0)
+          .map(l => `${C.getLineCode(l).toUpperCase()}: ${migPreviewState.attByLine[l]}`)
+          .join(' · ');
+        document.getElementById('migPrevAttSub').textContent = attBreakdown || 'Tidak ada catatan absensi pada periode ini';
+      } else {
+        document.getElementById('migPrevAttSub').textContent = 'Tidak dipilih';
+      }
+
+      // 3. Pull Achievements per Line (when checked)
+      if (chkAch) {
+        const achSourceUrl = achUrl || masterUrl;
+        if (!achUrl) {
+          appendMigLog('URL Achievements terpisah tidak diisi — mencoba endpoint default...', 'warn');
+        }
+        const allAchRecords = [];
+        for (let i = 0; i < targetLines.length; i += 2) {
+          const chunkLines = targetLines.slice(i, i + 2);
+          await Promise.all(chunkLines.map(async (lineName) => {
+            try {
+              const url = buildGsheetProxyFetchUrl({
+                action: 'getAchievements',
+                line: lineName,
+                year: reqYear,
+                month: reqMonth
+              }, achSourceUrl);
+              const res = await fetch(url, { cache: 'no-store' });
+              const json = await res.json();
+              if (!res.ok || json.ok === false) {
+                appendMigLog(`Achievements ${lineName}: gagal (${json.error || res.status})`, 'warn');
+                migPreviewState.achByLine[lineName] = 0;
+                return;
+              }
+              const parsed = C.parseAchievementResponse(json);
+              const effY = parsed.year || reqYear;
+              const effM = parsed.month || reqMonth;
+              migPreviewState.achYmByLine[lineName] = { year: effY, month: effM };
+
+              const byNikDay = new Map();
+              const addMetric = (metricKey, targetField) => {
+                const mObj = (parsed.parsed && parsed.parsed[metricKey]) || {};
+                Object.keys(mObj).forEach((nik) => {
+                  const dObj = mObj[nik] || {};
+                  Object.keys(dObj).forEach((dStr) => {
+                    const day = Number(dStr);
+                    if (!day) return;
+                    const key = `${nik}|${day}`;
+                    if (!byNikDay.has(key)) {
+                      const mpMeta = mpLookup.get(nik) || mpLookup.get(C.normalizeNikKey(nik)) || null;
+                      byNikDay.set(key, {
+                        line: lineName,
+                        nik,
+                        year: effY,
+                        month: effM,
+                        day,
+                        output: 0,
+                        wos: 0,
+                        downtime: 0,
+                        status: '',
+                        name: mpMeta ? mpMeta.name : null,
+                        section: mpMeta ? mpMeta.section : '-',
+                        shift: mpMeta ? mpMeta.shift : 'Shift A',
+                        mode: 'HKW'
+                      });
+                    }
+                    const rec = byNikDay.get(key);
+                    rec[targetField] = targetField === 'status' ? String(dObj[dStr] || '').trim() : Number(dObj[dStr] || 0);
+                  });
+                });
+              };
+
+              addMetric('OUTPUT', 'output');
+              addMetric('WOS', 'wos');
+              addMetric('DOWNTIME', 'downtime');
+              addMetric('STATUS', 'status');
+
+              const lineRecs = Array.from(byNikDay.values());
+              lineRecs.forEach(r => allAchRecords.push(r));
+              migPreviewState.achByLine[lineName] = lineRecs.length;
+              appendMigLog(`Achievements ${lineName} (${effY}-${C.pad2(effM)}): ${lineRecs.length} record ditemukan.`, lineRecs.length > 0 ? 'ok' : 'warn');
+            } catch (err) {
+              migPreviewState.achByLine[lineName] = 0;
+              appendMigLog(`Achievements ${lineName}: error (${err instanceof Error ? err.message : String(err)})`, 'warn');
+            } finally {
+              doneSteps++;
+              setMigProgress((doneSteps / Math.max(1, totalSteps)) * 100, `Memindai Achievements (${lineName})...`);
+            }
+          }));
+        }
+        migPreviewState.achievementRows = allAchRecords;
+        document.getElementById('migPrevAchCount').textContent = allAchRecords.length.toLocaleString('id-ID');
+        const achBreakdown = targetLines
+          .filter(l => (migPreviewState.achByLine[l] || 0) > 0)
+          .map(l => `${C.getLineCode(l).toUpperCase()}: ${migPreviewState.achByLine[l]}`)
+          .join(' · ');
+        document.getElementById('migPrevAchSub').textContent = achBreakdown || 'Tidak ada data Achievements (atau butuh URL Web App Achievements terpisah)';
+      } else {
+        document.getElementById('migPrevAchSub').textContent = 'Tidak dipilih (centang & isi URL jika ada)';
+      }
+
+      const totalReady = migPreviewState.masterRows.length + migPreviewState.attendanceRows.length + migPreviewState.achievementRows.length;
+      migPreviewState.ready = totalReady > 0;
+      btnExec.disabled = !migPreviewState.ready;
+      setMigProgress(100, migPreviewState.ready
+        ? `Pratinjau selesai (${totalReady.toLocaleString('id-ID')} total record siap dimigrasi ke Supabase).`
+        : 'Pratinjau selesai — tidak ada record baru ditemukan.');
+    } catch (err) {
+      setMigProgress(0, 'Gagal menarik data dari Google Sheets.');
+      appendMigLog(`ERROR Pratinjau: ${err instanceof Error ? err.message : String(err)}`, 'err');
+      C.showToast(err instanceof Error ? err.message : 'Gagal menarik data pratinjau dari Google Sheets.');
+    } finally {
+      migPreviewState.busy = false;
+      btnPrev.disabled = false;
+    }
+  }
+
+  async function executeGsheetToSupabaseMigration() {
+    if (migPreviewState.busy || !migPreviewState.ready) return;
+    const sync = window.SupabaseSync;
+    if (!sync || typeof sync.migrateManpowerToSupabase !== 'function') {
+      return C.showToast('Klien Supabase belum termuat.');
+    }
+    if (typeof sync.isSupabaseConfigured === 'function' && !sync.isSupabaseConfigured()) {
+      return C.showToast('Kredensial Supabase belum dikonfigurasi di config.js.');
+    }
+
+    const chkMaster = document.getElementById('migChkMaster').checked && migPreviewState.masterRows.length > 0;
+    const chkAtt = document.getElementById('migChkAttendance').checked && migPreviewState.attendanceRows.length > 0;
+    const chkAch = document.getElementById('migChkAchievements').checked && migPreviewState.achievementRows.length > 0;
+    const replaceExisting = document.getElementById('migReplaceMaster').checked;
+
+    if (!chkMaster && !chkAtt && !chkAch) {
+      return C.showToast('Tidak ada data terpilih untuk dimigrasi.');
+    }
+
+    migPreviewState.busy = true;
+    const btnPrev = document.getElementById('btnMigPreview');
+    const btnExec = document.getElementById('btnMigExecute');
+    btnPrev.disabled = true;
+    btnExec.disabled = true;
+
+    let migratedMp = 0;
+    let migratedAtt = 0;
+    let migratedAch = 0;
+
+    try {
+      setMigProgress(5, 'Memulai migrasi data ke PostgreSQL Supabase...');
+      appendMigLog('--- MEMULAI MIGRASI KE SUPABASE ---');
+
+      if (chkMaster) {
+        appendMigLog(`Mengirim ${migPreviewState.masterRows.length} data Manpower ke tabel public.manpower...`);
+        const mpRes = await sync.migrateManpowerToSupabase(migPreviewState.masterRows, {
+          replaceExisting,
+          onProgress: (done, total) => {
+            const p = 5 + (done / Math.max(1, total)) * 30;
+            setMigProgress(p, `Migrasi Master MP (${done}/${total})...`);
+          }
+        });
+        migratedMp = mpRes.upserted || 0;
+        masterList = C.saveMasterPool(migPreviewState.masterRows);
+        C.reconcileAllLineRostersFromMaster(masterList);
+        appendMigLog(`Selesai migrasi Master MP: ${migratedMp} record upserted${mpRes.deleted ? `, ${mpRes.deleted} dihapus` : ''}.`, 'ok');
+      }
+
+      if (chkAtt) {
+        appendMigLog(`Mengirim ${migPreviewState.attendanceRows.length} catatan Absensi ke tabel public.attendance_records...`);
+        const attRes = await sync.migrateAttendanceRecordsToSupabase(migPreviewState.attendanceRows, (done, total) => {
+          const p = 35 + (done / Math.max(1, total)) * 35;
+          setMigProgress(p, `Migrasi Absensi (${done}/${total})...`);
+        });
+        migratedAtt = attRes.upserted || 0;
+
+        // Also update local session month stores cleanly
+        const attGrouped = new Map();
+        migPreviewState.attendanceRows.forEach((r) => {
+          const gk = `${r.line}|${r.year}|${r.month}`;
+          if (!attGrouped.has(gk)) attGrouped.set(gk, { line: r.line, year: r.year, month: r.month, map: {} });
+          const g = attGrouped.get(gk);
+          if (!g.map[r.nik]) g.map[r.nik] = {};
+          g.map[r.nik][r.day] = r.status;
+        });
+        attGrouped.forEach((g) => {
+          C.mergeAttendanceStoreIntoLocal(g.line, g.year, g.month, g.map);
+          C.setActiveGsheetMonth(g.line, g.year, g.month);
+        });
+
+        appendMigLog(`Selesai migrasi Absensi: ${migratedAtt} record tersimpan di Supabase.`, 'ok');
+      }
+
+      if (chkAch) {
+        appendMigLog(`Mengirim ${migPreviewState.achievementRows.length} catatan Achievements ke tabel public.achievement_records...`);
+        const achRes = await sync.migrateAchievementRecordsToSupabase(migPreviewState.achievementRows, (done, total) => {
+          const p = 70 + (done / Math.max(1, total)) * 25;
+          setMigProgress(p, `Migrasi Achievements (${done}/${total})...`);
+        });
+        migratedAch = achRes.upserted || 0;
+
+        const achGrouped = new Map();
+        migPreviewState.achievementRows.forEach((r) => {
+          const gk = `${r.line}|${r.year}|${r.month}`;
+          if (!achGrouped.has(gk)) {
+            achGrouped.set(gk, {
+              line: r.line,
+              year: r.year,
+              month: r.month,
+              parsed: { OUTPUT: {}, WOS: {}, DOWNTIME: {}, STATUS: {} }
+            });
+          }
+          const g = achGrouped.get(gk);
+          if (r.output !== undefined && r.output !== null) {
+            if (!g.parsed.OUTPUT[r.nik]) g.parsed.OUTPUT[r.nik] = {};
+            g.parsed.OUTPUT[r.nik][r.day] = r.output;
+          }
+          if (r.wos !== undefined && r.wos !== null) {
+            if (!g.parsed.WOS[r.nik]) g.parsed.WOS[r.nik] = {};
+            g.parsed.WOS[r.nik][r.day] = r.wos;
+          }
+          if (r.downtime !== undefined && r.downtime !== null) {
+            if (!g.parsed.DOWNTIME[r.nik]) g.parsed.DOWNTIME[r.nik] = {};
+            g.parsed.DOWNTIME[r.nik][r.day] = r.downtime;
+          }
+          if (r.status) {
+            if (!g.parsed.STATUS[r.nik]) g.parsed.STATUS[r.nik] = {};
+            g.parsed.STATUS[r.nik][r.day] = r.status;
+          }
+        });
+        achGrouped.forEach((g) => {
+          C.mergeAchievementStoreIntoLocal(g.line, g.year, g.month, g.parsed);
+        });
+
+        appendMigLog(`Selesai migrasi Achievements: ${migratedAch} record tersimpan di Supabase.`, 'ok');
+      }
+
+      setMigProgress(100, `Migrasi selesai! MP: ${migratedMp} · Absensi: ${migratedAtt} · Achievements: ${migratedAch}`);
+      appendMigLog('Menyegarkan tampilan & menyiarkan sinyal sinkronisasi ke semua tab aktif...', 'ok');
+
+      populateSectionFilter();
+      renderAll();
+      await refreshSupabaseMigrationStats();
+      await C.broadcastSyncSignal({
+        triggeredBy: 'Migrasi GSheet -> Supabase',
+        totalMp: masterList.length,
+        changes: { fullResync: true, migratedMp, migratedAtt, migratedAch }
+      }).catch(() => {});
+
+      setApiConnectionState('online', `Migrasi ke Supabase berhasil (${masterList.length} MP)`, null);
+      C.showToast(`Migrasi selesai: ${migratedMp} MP, ${migratedAtt} Absensi, ${migratedAch} Achievements tersimpan di Supabase.`);
+    } catch (err) {
+      setMigProgress(0, 'Migrasi ke Supabase terhenti karena error.');
+      appendMigLog(`ERROR Migrasi: ${err instanceof Error ? err.message : String(err)}`, 'err');
+      C.showToast(err instanceof Error ? err.message : 'Gagal menyelesaikan migrasi ke Supabase.');
+    } finally {
+      migPreviewState.busy = false;
+      btnPrev.disabled = false;
+      btnExec.disabled = !migPreviewState.ready;
+    }
+  }
+
   function bindEvents() {
     // Tab switching (Master MP vs Audit Log)
     document.getElementById('tabBtnMaster').addEventListener('click', () => switchTab('master'));
@@ -2239,6 +2914,17 @@
     }
 
     document.getElementById('btnAddMp').addEventListener('click', () => openCrudModal(null));
+    document.getElementById('btnMigrateGsheetToSupabase').addEventListener('click', openMigrateGsheetModal);
+    document.getElementById('btnCloseMigrateGsheet').addEventListener('click', () => {
+      document.getElementById('migrateGsheetModal').classList.add('hidden');
+    });
+    document.getElementById('btnRefreshMigStats').addEventListener('click', refreshSupabaseMigrationStats);
+    document.getElementById('migAchUrl').addEventListener('input', (e) => {
+      const hasUrl = Boolean((e.target.value || '').trim());
+      document.getElementById('migChkAchievements').checked = hasUrl;
+    });
+    document.getElementById('btnMigPreview').addEventListener('click', previewGsheetMigrationData);
+    document.getElementById('btnMigExecute').addEventListener('click', executeGsheetToSupabaseMigration);
     document.getElementById('btnBatchInputMp').addEventListener('click', openBatchInputMpModal);
     document.getElementById('btnCloseBatchInputMp').addEventListener('click', () => {
       document.getElementById('batchInputMpModal').classList.add('hidden');
