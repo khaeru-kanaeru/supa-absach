@@ -225,12 +225,21 @@ END
 $$;
 
 -- ============================================================================
--- 9. ROW LEVEL SECURITY (RLS) & POLICIES
---    Catatan: Sesuaikan kebijakan di bawah ini jika nantinya menggunakan
---    Supabase Auth (role `authenticated`). Untuk operasional portal internal
---    menggunakan `SUPABASE_ANON_KEY`, kebijakan berikut mengizinkan operasi
---    baca/tulis tervalidasi bagi role `anon` dan `authenticated`.
+-- 9. HAK AKSES ROLE POSTGRESQL (GRANT) & ROW LEVEL SECURITY (RLS)
+--    Penting untuk project Supabase baru yang menggunakan Publishable Key:
+--    Role `anon` dan `authenticated` membutuhkan GRANT tabel & sequence selain RLS.
 -- ============================================================================
+GRANT USAGE ON SCHEMA public TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
+  public.manpower,
+  public.mp_nik_history,
+  public.attendance_records,
+  public.achievement_records,
+  public.line_targets,
+  public.mp_transfer_logs
+TO anon, authenticated;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO anon, authenticated;
+
 ALTER TABLE public.manpower ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.mp_nik_history ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.attendance_records ENABLE ROW LEVEL SECURITY;

@@ -17,8 +17,17 @@
 (function (global) {
   'use strict';
 
-  const SUPABASE_URL = "YOUR_SUPABASE_PROJECT_URL";
-  const SUPABASE_ANON_KEY = "YOUR_SUPABASE_ANON_KEY";
+  const SUPABASE_URL = "https://atgabmuutsuwxvvopvfe.supabase.co";
+  const SUPABASE_ANON_KEY = "sb_publishable_rOwS3mLTMXSRXDJxy-M2Rg_0WUmXUnl";
+
+  function normalizeSupabaseBaseUrl(rawUrl) {
+    return String(rawUrl || '')
+      .trim()
+      .replace(/\/rest\/v1\/?$/i, '')
+      .replace(/\/+$/, '');
+  }
+
+  const NORMALIZED_SUPABASE_URL = normalizeSupabaseBaseUrl(SUPABASE_URL);
 
   const SUPABASE_TABLES = Object.freeze({
     manpower: 'manpower',
@@ -30,7 +39,7 @@
   });
 
   function isConfiguredUrl(url) {
-    const clean = String(url || '').trim();
+    const clean = normalizeSupabaseBaseUrl(url);
     if (!clean || clean === 'YOUR_SUPABASE_PROJECT_URL') return false;
     return /^https?:\/\/[a-z0-9.-]+/i.test(clean);
   }
@@ -41,7 +50,7 @@
   }
 
   const MONITORING_CONFIG = {
-    supabaseUrl: SUPABASE_URL,
+    supabaseUrl: NORMALIZED_SUPABASE_URL,
     supabaseAnonKey: SUPABASE_ANON_KEY,
     tables: SUPABASE_TABLES,
 
@@ -51,7 +60,7 @@
 
     inspect: function () {
       return {
-        supabaseUrl: this.supabaseUrl,
+        supabaseUrl: normalizeSupabaseBaseUrl(this.supabaseUrl),
         supabaseKeyConfigured: isConfiguredKey(this.supabaseAnonKey),
         isReady: this.isConfigured(),
         tables: this.tables,
@@ -60,7 +69,7 @@
     }
   };
 
-  global.SUPABASE_URL = SUPABASE_URL;
+  global.SUPABASE_URL = NORMALIZED_SUPABASE_URL;
   global.SUPABASE_ANON_KEY = SUPABASE_ANON_KEY;
   global.MONITORING_CONFIG = MONITORING_CONFIG;
 })(typeof window !== 'undefined' ? window : globalThis);

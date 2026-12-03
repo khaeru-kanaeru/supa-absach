@@ -44,11 +44,22 @@ function canonicalLineName(raw) {
   return LINE_ALIAS_MAP[s] || s;
 }
 
+function normalizeSupabaseBaseUrl(rawUrl) {
+  return String(rawUrl || '')
+    .trim()
+    .replace(/\/rest\/v1\/?$/i, '')
+    .replace(/\/+$/, '');
+}
+
 function getRuntimeConfig() {
   const globalObj = typeof window !== 'undefined' ? window : globalThis;
   const cfg = (globalObj && globalObj.MONITORING_CONFIG) || {};
-  const url = String(cfg.supabaseUrl || globalObj.SUPABASE_URL || 'YOUR_SUPABASE_PROJECT_URL').trim();
-  const anonKey = String(cfg.supabaseAnonKey || globalObj.SUPABASE_ANON_KEY || 'YOUR_SUPABASE_ANON_KEY').trim();
+  const url = normalizeSupabaseBaseUrl(
+    cfg.supabaseUrl || globalObj.SUPABASE_URL || 'https://atgabmuutsuwxvvopvfe.supabase.co'
+  );
+  const anonKey = String(
+    cfg.supabaseAnonKey || globalObj.SUPABASE_ANON_KEY || 'sb_publishable_rOwS3mLTMXSRXDJxy-M2Rg_0WUmXUnl'
+  ).trim();
   const tables = cfg.tables || {
     manpower: 'manpower',
     nikHistory: 'mp_nik_history',
