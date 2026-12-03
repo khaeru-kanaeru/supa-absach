@@ -20,8 +20,10 @@
   const SUPABASE_URL = "https://atgabmuutsuwxvvopvfe.supabase.co";
   const SUPABASE_ANON_KEY = "sb_publishable_rOwS3mLTMXSRXDJxy-M2Rg_0WUmXUnl";
 
-  // Endpoint Google Apps Script khusus untuk Master Database Manpower (MP)
+  // Endpoint Google Apps Script Master MP & Absensi + Achievements (Backup GSheet)
   const GSHEET_MASTER_MP_URL = "https://script.google.com/macros/s/AKfycbxdIgLtZN8YZyozcQrZ481IbnfiwvW1XRXKzirxBdTYbbQpCnrukdRADEU8y0K3B3or9A/exec";
+  const GSHEET_ABSENSI_URL = "https://script.google.com/macros/s/AKfycbxdIgLtZN8YZyozcQrZ481IbnfiwvW1XRXKzirxBdTYbbQpCnrukdRADEU8y0K3B3or9A/exec";
+  const GSHEET_ACHIEVEMENT_URL = "https://script.google.com/macros/s/AKfycbxK0c7XqtHmevfEWCbshBWm_I_SE5wEBPCR0-Z2tpVAaRcuAWPGIpPbBbvQS9YNruWRig/exec";
 
   function normalizeSupabaseBaseUrl(rawUrl) {
     return String(rawUrl || '')
@@ -56,6 +58,8 @@
     supabaseUrl: NORMALIZED_SUPABASE_URL,
     supabaseAnonKey: SUPABASE_ANON_KEY,
     masterScriptUrl: GSHEET_MASTER_MP_URL,
+    absensiScriptUrl: GSHEET_ABSENSI_URL,
+    achievementScriptUrl: GSHEET_ACHIEVEMENT_URL,
     tables: SUPABASE_TABLES,
 
     isConfigured: function () {
@@ -67,6 +71,8 @@
         supabaseUrl: normalizeSupabaseBaseUrl(this.supabaseUrl),
         supabaseKeyConfigured: isConfiguredKey(this.supabaseAnonKey),
         masterScriptUrl: this.masterScriptUrl,
+        absensiScriptUrl: this.absensiScriptUrl,
+        achievementScriptUrl: this.achievementScriptUrl,
         isReady: this.isConfigured(),
         tables: this.tables,
         checkedAt: new Date().toISOString()
@@ -77,5 +83,7 @@
   global.SUPABASE_URL = NORMALIZED_SUPABASE_URL;
   global.SUPABASE_ANON_KEY = SUPABASE_ANON_KEY;
   global.GSHEET_MASTER_MP_URL = GSHEET_MASTER_MP_URL;
+  global.GSHEET_ABSENSI_URL = GSHEET_ABSENSI_URL;
+  global.GSHEET_ACHIEVEMENT_URL = GSHEET_ACHIEVEMENT_URL;
   global.MONITORING_CONFIG = MONITORING_CONFIG;
 })(typeof window !== 'undefined' ? window : globalThis);

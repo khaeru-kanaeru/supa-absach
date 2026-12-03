@@ -71,6 +71,8 @@ app.get('/api/sync-latest', (_req, res) => {
 
 /* ================= GOOGLE SHEETS MASTER MANPOWER & MIGRATION PROXY ================= */
 const GSHEET_MASTER_URL = process.env.GSHEET_MASTER_URL || 'https://script.google.com/macros/s/AKfycbxdIgLtZN8YZyozcQrZ481IbnfiwvW1XRXKzirxBdTYbbQpCnrukdRADEU8y0K3B3or9A/exec';
+const GSHEET_ABSENSI_URL = process.env.GSHEET_ABSENSI_URL || GSHEET_MASTER_URL;
+const GSHEET_ACHIEVEMENT_URL = process.env.GSHEET_ACHIEVEMENT_URL || 'https://script.google.com/macros/s/AKfycbxK0c7XqtHmevfEWCbshBWm_I_SE5wEBPCR0-Z2tpVAaRcuAWPGIpPbBbvQS9YNruWRig/exec';
 const ALLOWED_MASTER_QUERY_KEYS = ['action', 'line', 'shift', 'year', 'month', '_cb'];
 const ALLOWED_GOOGLE_HOSTS = new Set([
   'script.google.com',
@@ -125,10 +127,66 @@ async function fetchAllowlistedGoogleGet(initialUrl, maxRedirects = 5) {
   throw new Error('Terlalu banyak redirect saat mengakses Google Sheets.');
 }
 
+async function fetchAllowlistedGooglePost(initialUrl, jsonBody, maxRedirects = 5) {
+  let current = validateAllowlistedGoogleUrl(initialUrl);
+  if (!current || current.hostname.toLowerCase() === 'docs.google.com') {
+    throw new Error('Endpoint Google Apps Script backup tidak valid.');
+  }
+
+  let method = 'POST';
+  let body = jsonBody;
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const res = await fetch(current.toString(), {
+      method,
+      redirect: 'manual',
+      headers: {
+        'Content-Type': 'text/plain;charset=utf-8',
+        Accept: 'application/json, text/plain, */*'
+      },
+      body: method === 'POST' ? body : undefined,
+      signal: AbortSignal.timeout(25000)
+    });
+
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (!loc) return res;
+      const nextUrl = new URL(loc, current.toString());
+      const validatedNext = validateAllowlistedGoogleUrl(nextUrl.toString());
+      if (!validatedNext) {
+        throw new Error('Redirect backup mengarah ke host di luar domain Google yang diizinkan.');
+      }
+      current = validatedNext;
+      if (res.status !== 307 && res.status !== 308) {
+        method = 'GET';
+        body = undefined;
+      }
+      continue;
+    }
+
+    return res;
+  }
+
+  throw new Error('Terlalu banyak redirect saat mengirim backup ke Google Sheets.');
+}
+
+function resolveGsheetBackupTargetUrl(targetHint, actionHint) {
+  const target = String(targetHint || '').trim().toLowerCase();
+  const action = String(actionHint || '').trim();
+  if (target === 'ach' || action === 'saveBatchAchievements' || action === 'saveAchievements') {
+    return { kind: 'ach', url: GSHEET_ACHIEVEMENT_URL };
+  }
+  if (target === 'abs' || action === 'saveBatchAttendance' || action === 'saveAttendance') {
+    return { kind: 'abs', url: GSHEET_ABSENSI_URL };
+  }
+  return { kind: 'master', url: GSHEET_MASTER_URL };
+}
+
 app.get('/api/gsheet-proxy', async (req, res) => {
   try {
     const rawTarget = typeof req.query.targetUrl === 'string' ? req.query.targetUrl.trim() : '';
-    let baseUrl = GSHEET_MASTER_URL;
+    const queryTarget = typeof req.query.target === 'string' ? req.query.target.trim().toLowerCase() : '';
+    let baseUrl = queryTarget === 'ach' ? GSHEET_ACHIEVEMENT_URL : GSHEET_MASTER_URL;
 
     if (rawTarget) {
       const validated = validateAllowlistedGoogleUrl(rawTarget);
@@ -166,7 +224,7 @@ app.get('/api/gsheet-proxy', async (req, res) => {
         targetUrl.searchParams.set(key, val);
       }
       if (!targetUrl.searchParams.get('action')) {
-        targetUrl.searchParams.set('action', 'getManpower');
+        targetUrl.searchParams.set('action', queryTarget === 'ach' ? 'getAchievements' : 'getManpower');
       }
     }
 
@@ -206,35 +264,34 @@ app.post('/api/gsheet-proxy', async (req, res) => {
   }
   try {
     const payload = { ...req.body };
+    const targetHint = payload.target;
     delete payload.target;
+    delete payload.targetUrl;
 
-    const upstream = await fetch(GSHEET_MASTER_URL, {
-      method: 'POST',
-      redirect: 'follow',
-      headers: {
-        'Content-Type': 'text/plain;charset=utf-8',
-        Accept: 'application/json, text/plain, */*'
-      },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(25000)
-    });
+    const resolved = resolveGsheetBackupTargetUrl(targetHint, payload.action || payload.altAction);
+    const upstream = await fetchAllowlistedGooglePost(resolved.url, JSON.stringify(payload));
 
     const text = await upstream.text();
-    const trimmed = String(text || '').trimStart();
+    const trimmed = String(text || '').replace(/^\uFEFF/, '').trimStart();
     if (trimmed.startsWith('<')) {
       return res.status(502).json({
         ok: false,
         htmlError: true,
-        error: 'Web App Google Sheets Master MP mengembalikan halaman HTML saat simpan.'
+        target: resolved.kind,
+        error: `Web App Google Sheets (${resolved.kind}) mengembalikan halaman HTML saat simpan backup.`
       });
     }
     try {
-      return res.json(JSON.parse(text));
+      const parsed = JSON.parse(trimmed);
+      return res.json(parsed);
     } catch (_e) {
-      return res.json({ ok: true, raw: text.slice(0, 500) });
+      return res.json({ ok: true, target: resolved.kind, raw: trimmed.slice(0, 500) });
     }
-  } catch (_err) {
-    return res.status(504).json({ ok: false, error: 'Gagal mengirim perubahan Master MP ke Google Sheets.' });
+  } catch (err) {
+    return res.status(504).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Gagal mengirim backup ke Google Sheets.'
+    });
   }
 });
 

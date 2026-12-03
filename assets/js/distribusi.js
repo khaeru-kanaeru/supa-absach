@@ -2388,7 +2388,10 @@
 
     if (achUrlInput) {
       const savedAch = C.safeGetItem(MIG_ACH_URL_KEY) || '';
-      if (savedAch && !achUrlInput.value) achUrlInput.value = savedAch;
+      const defaultAchUrl = (window.MONITORING_CONFIG && window.MONITORING_CONFIG.achievementScriptUrl) || '';
+      if (!achUrlInput.value) {
+        achUrlInput.value = savedAch || defaultAchUrl;
+      }
       document.getElementById('migChkAchievements').checked = Boolean(achUrlInput.value.trim());
     }
 

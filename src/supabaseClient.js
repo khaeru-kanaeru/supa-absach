@@ -68,7 +68,102 @@ function getRuntimeConfig() {
     lineTargets: 'line_targets',
     transferLogs: 'mp_transfer_logs'
   };
-  return { url, anonKey, tables };
+  const masterScriptUrl = String(
+    cfg.masterScriptUrl ||
+    globalObj.GSHEET_MASTER_MP_URL ||
+    'https://script.google.com/macros/s/AKfycbxdIgLtZN8YZyozcQrZ481IbnfiwvW1XRXKzirxBdTYbbQpCnrukdRADEU8y0K3B3or9A/exec'
+  ).trim();
+  const absensiScriptUrl = String(
+    cfg.absensiScriptUrl ||
+    globalObj.GSHEET_ABSENSI_URL ||
+    masterScriptUrl
+  ).trim();
+  const achievementScriptUrl = String(
+    cfg.achievementScriptUrl ||
+    globalObj.GSHEET_ACHIEVEMENT_URL ||
+    'https://script.google.com/macros/s/AKfycbxK0c7XqtHmevfEWCbshBWm_I_SE5wEBPCR0-Z2tpVAaRcuAWPGIpPbBbvQS9YNruWRig/exec'
+  ).trim();
+  return { url, anonKey, tables, masterScriptUrl, absensiScriptUrl, achievementScriptUrl };
+}
+
+function getProxyBasePrefix() {
+  if (typeof window === 'undefined' || !window.location || !window.location.pathname) return '';
+  const p = window.location.pathname;
+  const match = p.match(/^(.*?)\/(?:adm|abs|ach)\//);
+  return match ? match[1] : '';
+}
+
+function validateGoogleScriptBackupUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return null;
+    if (parsed.port && parsed.port !== '443') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'script.google.com' && host !== 'script.googleusercontent.com') return null;
+    return parsed.toString();
+  } catch (_e) {
+    return null;
+  }
+}
+
+async function sendGsheetBackupWrite(targetKind, bodyPayload) {
+  if (typeof fetch !== 'function' || !bodyPayload || typeof bodyPayload !== 'object') {
+    return { ok: false, skipped: true };
+  }
+  const kind = targetKind === 'ach' ? 'ach' : (targetKind === 'abs' ? 'abs' : 'master');
+  const serialized = JSON.stringify({ ...bodyPayload, target: kind });
+  const canKeepalive = serialized.length < 60000;
+  const proxyUrl = `${getProxyBasePrefix()}/api/gsheet-proxy`;
+
+  try {
+    const res = await fetch(proxyUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: serialized,
+      keepalive: canKeepalive
+    });
+    const text = await res.text();
+    const trimmed = String(text || '').replace(/^\uFEFF/, '').trimStart();
+    if (res.ok && trimmed && !trimmed.startsWith('<')) {
+      try {
+        const json = JSON.parse(trimmed);
+        if (json && json.ok !== false && !json.htmlError) {
+          return { ok: true, via: 'proxy', data: json };
+        }
+      } catch (_e) {
+        return { ok: true, via: 'proxy' };
+      }
+    }
+    if (res.status !== 404 && res.status !== 405 && !trimmed.startsWith('<')) {
+      return { ok: false, via: 'proxy', status: res.status };
+    }
+  } catch (_proxyErr) {
+    // Fall back to direct HTTPS Apps Script POST when running without Node backend
+  }
+
+  try {
+    const cfg = getRuntimeConfig();
+    const rawDirectUrl = kind === 'ach'
+      ? cfg.achievementScriptUrl
+      : (kind === 'abs' ? cfg.absensiScriptUrl : cfg.masterScriptUrl);
+    const directUrl = validateGoogleScriptBackupUrl(rawDirectUrl);
+    if (!directUrl) return { ok: false, skipped: true };
+
+    const cleanBody = { ...bodyPayload };
+    delete cleanBody.target;
+    delete cleanBody.targetUrl;
+    const directPayload = JSON.stringify(cleanBody);
+
+    const directRes = await fetch(directUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: directPayload,
+      keepalive: directPayload.length < 60000
+    });
+    return { ok: directRes.ok, via: 'direct' };
+  } catch (_directErr) {
+    return { ok: false, via: 'direct' };
+  }
 }
 
 function isSupabaseConfigured() {
@@ -255,7 +350,7 @@ async function pullMasterManpowerFromGoogleSheets() {
   };
 
   try {
-    const res = await fetch(`/api/gsheet-proxy?action=getManpower&_cb=${cb}`, {
+    const res = await fetch(`${getProxyBasePrefix()}/api/gsheet-proxy?action=getManpower&_cb=${cb}`, {
       method: 'GET',
       headers: { Accept: 'application/json' },
       cache: 'no-store'
@@ -424,19 +519,13 @@ async function overwriteMasterManpower(records, nikHistoryMap) {
   }
 
   // 2. Also forward Master MP overwrite to Google Sheets Master MP endpoint in background
-  if (typeof fetch === 'function') {
-    fetch('/api/gsheet-proxy', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action: 'overwriteMaster',
-        source: 'distribusi_mp',
-        timestamp: new Date().toISOString(),
-        data: records,
-        nikHistory: nikHistoryMap || {}
-      })
-    }).catch(() => {});
-  }
+  void sendGsheetBackupWrite('master', {
+    action: 'overwriteMaster',
+    source: 'distribusi_mp',
+    timestamp: new Date().toISOString(),
+    data: records,
+    nikHistory: nikHistoryMap || {}
+  });
 
   return { ok: true, count: dbRows.length };
 }
@@ -594,6 +683,35 @@ async function saveBatchAttendance(payload) {
         throw formatSupabaseError(delErr, 'saveBatchAttendance:delete');
       }
     }
+  }
+
+  // Dual-write backup non-blocking ke Google Sheets Absensi (tidak mengganggu CRUD Supabase)
+  if (entries.length > 0) {
+    const resolvedDay = defaultDay || Number(entries[0]?.day) || null;
+    void sendGsheetBackupWrite('abs', {
+      action: 'saveBatchAttendance',
+      altAction: 'saveAttendance',
+      source: 'supabase_dual_write',
+      timestamp: new Date().toISOString(),
+      line: canon,
+      year,
+      month,
+      day: resolvedDay,
+      entries: entries.map((item) => {
+        const dVal = Number(item?.day || resolvedDay);
+        const stVal = String(item?.status ?? item?.value ?? item?.val ?? '').trim();
+        return {
+          nik: String(item?.nik || '').trim(),
+          name: item?.name ? String(item.name).trim() : '',
+          shift: item?.shift ? String(item.shift).trim() : 'Shift A',
+          section: item?.section ? String(item.section).trim() : '-',
+          status: stVal,
+          value: stVal,
+          mode: item?.mode ? String(item.mode).trim() : 'HKW',
+          day: dVal
+        };
+      })
+    });
   }
 
   return {
@@ -768,6 +886,35 @@ async function saveBatchAchievements(payload) {
         throw formatSupabaseError(delErr, 'saveBatchAchievements:delete');
       }
     }
+  }
+
+  // Dual-write backup non-blocking ke Google Sheets Achievements (tidak mengganggu CRUD Supabase)
+  if (records.length > 0) {
+    const resolvedDay = defaultDay || Number(records[0]?.day) || null;
+    void sendGsheetBackupWrite('ach', {
+      action: 'saveBatchAchievements',
+      altAction: 'saveAchievements',
+      source: 'supabase_dual_write',
+      timestamp: new Date().toISOString(),
+      line: canon,
+      year,
+      month,
+      day: resolvedDay,
+      records: records.map((item) => {
+        const dVal = Number(item?.day || resolvedDay);
+        return {
+          nik: String(item?.nik || '').trim(),
+          name: item?.name ? String(item.name).trim() : '',
+          shift: item?.shift ? String(item.shift).trim() : 'Shift A',
+          section: item?.section ? String(item.section).trim() : '-',
+          output: item?.output !== undefined && item?.output !== null && item?.output !== '' ? Number(item.output) || 0 : 0,
+          wos: item?.wos !== undefined && item?.wos !== null && item?.wos !== '' ? Number(item.wos) || 0 : 0,
+          downtime: item?.downtime !== undefined && item?.downtime !== null && item?.downtime !== '' ? Number(item.downtime) || 0 : 0,
+          status: String(item?.status || '').trim().toUpperCase(),
+          day: dVal
+        };
+      })
+    });
   }
 
   return {
