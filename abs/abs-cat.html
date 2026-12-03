@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Monitoring Absensi — Line CAT</title>
+  <meta name="description" content="Sistem monitoring absensi karyawan produksi Line CAT dengan analitik grafik, rekap dossier per manpower, dan pelacakan riwayat NIK.">
+  <link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body class="theme-abs">
+  <script src="../config.js"></script>
+  <script>
+    window.APP_CONFIG = {
+      line: 'CAT',
+      scriptUrl: (window.MONITORING_CONFIG && window.MONITORING_CONFIG.supabaseUrl) || ''
+    };
+  </script>
+  <script src="../assets/js/firebase-sync.bundle.js"></script>
+  <script src="../assets/js/common.js"></script>
+  <script src="../assets/js/attendance.js"></script>
+</body>
+</html>

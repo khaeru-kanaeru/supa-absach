@@ -1,0 +1,930 @@
+import express from 'express';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import ExcelJS from 'exceljs';
+import { jsPDF } from 'jspdf';
+import autoTable from 'jspdf-autotable';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+const PORT = Number(process.env.PORT) || 3000;
+const HOST = '0.0.0.0';
+
+app.use(express.json({ limit: '12mb' }));
+
+// Lightweight in-memory SSE hub for realtime Distribusi MP sync across tabs & windows
+const syncClients = new Set();
+let lastSyncEvent = null;
+
+app.get('/api/sync-events', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, lastSyncEvent })}\n\n`);
+  syncClients.add(res);
+
+  const keepAlive = setInterval(() => {
+    try {
+      res.write(': keepalive\n\n');
+    } catch (_e) {
+      clearInterval(keepAlive);
+      syncClients.delete(res);
+    }
+  }, 25000);
+
+  req.on('close', () => {
+    clearInterval(keepAlive);
+    syncClients.delete(res);
+  });
+});
+
+app.post('/api/sync-broadcast', (req, res) => {
+  const payload = {
+    id: req.body?.id || `SYNC_${Date.now()}`,
+    timestamp: req.body?.timestamp || new Date().toISOString(),
+    triggeredBy: req.body?.triggeredBy || 'Distribusi MP',
+    totalMp: Number(req.body?.totalMp || 0),
+    changes: req.body?.changes || {},
+    masterPool: Array.isArray(req.body?.masterPool) ? req.body.masterPool : null
+  };
+  lastSyncEvent = payload;
+
+  const msg = `event: mp-sync\ndata: ${JSON.stringify(payload)}\n\n`;
+  for (const client of syncClients) {
+    try {
+      client.write(msg);
+    } catch (_e) {
+      syncClients.delete(client);
+    }
+  }
+
+  res.json({ ok: true, delivered: syncClients.size, event: { ...payload, masterPool: undefined } });
+});
+
+app.get('/api/sync-latest', (_req, res) => {
+  res.json({ ok: true, lastSyncEvent });
+});
+
+/* ================= EXCELJS RESUME REPORT EXPORT ================= */
+app.post('/api/export-resume-excel', async (req, res) => {
+  try {
+    const payload = req.body;
+    if (!payload || typeof payload !== 'object') {
+      return res.status(400).json({ ok: false, error: 'Payload laporan tidak valid.' });
+    }
+
+    const meta = payload.meta || {};
+    const kpi = payload.kpi || {};
+    const statusTotals = payload.statusTotals || {};
+    const lineSummary = Array.isArray(payload.lineSummary) ? payload.lineSummary : [];
+    const shiftSummary = Array.isArray(payload.shiftSummary) ? payload.shiftSummary : [];
+    const absences = Array.isArray(payload.absences) ? payload.absences : [];
+    const attendanceDetail = Array.isArray(payload.attendanceDetail) ? payload.attendanceDetail : [];
+    const achievementDetail = Array.isArray(payload.achievementDetail) ? payload.achievementDetail : [];
+    const dates = Array.isArray(payload.dates) ? payload.dates : [];
+
+    const wb = new ExcelJS.Workbook();
+    wb.creator = 'Production Attendance & Achievement Monitoring';
+    wb.created = new Date();
+
+    const thinBorder = {
+      top: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+      left: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+      bottom: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+      right: { style: 'thin', color: { argb: 'FFE2E8F0' } }
+    };
+    const headerFill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+    const subHeaderFill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
+    const zebraFill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF8FAFC' } };
+    const totalFill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEFF6FF' } };
+
+    const statusColors = {
+      H: { bg: 'FFDCFCE7', fg: 'FF166534' },
+      S: { bg: 'FFFEF3C7', fg: 'FF92400E' },
+      I: { bg: 'FFDBEAFE', fg: 'FF1E40AF' },
+      A: { bg: 'FFFEE2E2', fg: 'FF991B1B' },
+      GH: { bg: 'FFFEE2E2', fg: 'FF991B1B' },
+      C: { bg: 'FFF3E8FF', fg: 'FF6B21A8' },
+      L: { bg: 'FFF1F5F9', fg: 'FF475569' },
+      LIBUR: { bg: 'FFF1F5F9', fg: 'FF475569' },
+      OFF: { bg: 'FFF1F5F9', fg: 'FF475569' }
+    };
+
+    /* -------- SHEET 1: RINGKASAN LAPORAN (VISUAL EXECUTIVE SUMMARY) -------- */
+    const ws1 = wb.addWorksheet('Ringkasan Laporan', {
+      views: [{ showGridLines: true, state: 'frozen', ySplit: 4 }]
+    });
+    ws1.properties.defaultRowHeight = 22;
+
+    ws1.columns = [
+      { width: 22 },
+      { width: 15 },
+      { width: 14 },
+      { width: 14 },
+      { width: 14 },
+      { width: 15 },
+      { width: 15 },
+      { width: 15 },
+      { width: 16 }
+    ];
+
+    // Title Banner
+    ws1.mergeCells('A1:I1');
+    const titleCell = ws1.getCell('A1');
+    titleCell.value = `RESUME LAPORAN PRODUKSI — ${(meta.periodModeLabel || 'HARIAN').toUpperCase()}`;
+    titleCell.font = { name: 'Calibri', size: 16, bold: true, color: { argb: 'FFFFFFFF' } };
+    titleCell.fill = headerFill;
+    titleCell.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    ws1.getRow(1).height = 34;
+
+    // Subtitle / Metadata Strip
+    ws1.mergeCells('A2:I2');
+    const subCell = ws1.getCell('A2');
+    subCell.value = `Periode: ${meta.periodLabel || '-'}   |   Cakupan: ${meta.lineLabel || 'Semua Line'}   |   Shift: ${meta.shiftLabel || 'Semua Shift'}   |   Dicetak: ${meta.generatedAt || '-'}`;
+    subCell.font = { name: 'Calibri', size: 10.5, color: { argb: 'FFE2E8F0' } };
+    subCell.fill = subHeaderFill;
+    subCell.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    ws1.getRow(2).height = 24;
+
+    ws1.addRow([]);
+
+    // Executive KPI Strip (Rows 4-6)
+    const kpiBlocks = [
+      { colStart: 1, colEnd: 1, label: 'TOTAL MP AKTIF', val: Number(kpi.totalMp || 0), fmt: '#,##0', bg: 'FFF8FAFC', fg: 'FF0F172A' },
+      { colStart: 2, colEnd: 3, label: 'TINGKAT KEHADIRAN', val: Number(kpi.attendanceRate || 0) / 100, fmt: '0.0%', bg: 'FFDCFCE7', fg: 'FF166534' },
+      { colStart: 4, colEnd: 4, label: 'TOTAL HADIR', val: Number(kpi.totalHadir || 0), fmt: '#,##0', bg: 'FFECFDF5', fg: 'FF047857' },
+      { colStart: 5, colEnd: 5, label: 'TIDAK HADIR', val: Number(kpi.totalAbsent || 0), fmt: '#,##0', bg: 'FFFEE2E2', fg: 'FF991B1B' },
+      { colStart: 6, colEnd: 7, label: 'TOTAL OUTPUT (PCS)', val: Number(kpi.totalOutput || 0), fmt: '#,##0', bg: 'FFDBEAFE', fg: 'FF1E40AF' },
+      { colStart: 8, colEnd: 8, label: 'TOTAL WOS', val: Number(kpi.totalWos || 0), fmt: '#,##0', bg: 'FFE0E7FF', fg: 'FF3730A3' },
+      { colStart: 9, colEnd: 9, label: 'DOWNTIME (MNT)', val: Number(kpi.totalDowntime || 0), fmt: '#,##0', bg: 'FFFEF3C7', fg: 'FF92400E' }
+    ];
+
+    ws1.getRow(4).height = 20;
+    ws1.getRow(5).height = 30;
+    kpiBlocks.forEach(b => {
+      if (b.colEnd > b.colStart) {
+        ws1.mergeCells(4, b.colStart, 4, b.colEnd);
+        ws1.mergeCells(5, b.colStart, 5, b.colEnd);
+      }
+      const lbl = ws1.getCell(4, b.colStart);
+      lbl.value = b.label;
+      lbl.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: 'FF475569' } };
+      lbl.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: b.bg } };
+      lbl.alignment = { vertical: 'middle', horizontal: 'center' };
+      lbl.border = { top: thinBorder.top, left: thinBorder.left, right: thinBorder.right };
+
+      const val = ws1.getCell(5, b.colStart);
+      val.value = b.val;
+      val.numFmt = b.fmt;
+      val.font = { name: 'Calibri', size: 15, bold: true, color: { argb: b.fg } };
+      val.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: b.bg } };
+      val.alignment = { vertical: 'middle', horizontal: 'center' };
+      val.border = { bottom: thinBorder.bottom, left: thinBorder.left, right: thinBorder.right };
+    });
+
+    // Attendance Category Breakdown (Rows 7-9)
+    let curRow = 7;
+    ws1.mergeCells(`A${curRow}:I${curRow}`);
+    const sec1 = ws1.getCell(`A${curRow}`);
+    sec1.value = '1. REKAPITULASI STATUS ABSENSI';
+    sec1.font = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FF0F172A' } };
+    sec1.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+    sec1.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    ws1.getRow(curRow).height = 24;
+    curRow++;
+
+    const stHeaders = ['Hadir (H)', 'Sakit (S)', 'Izin (I)', 'Alpha (A)', 'GH', 'Cuti (C)', 'Libur / OFF', 'Belum Absen', 'Total Catatan'];
+    const stValues = [
+      Number(statusTotals.H || 0),
+      Number(statusTotals.S || 0),
+      Number(statusTotals.I || 0),
+      Number(statusTotals.A || 0),
+      Number(statusTotals.GH || 0),
+      Number(statusTotals.C || 0),
+      Number(statusTotals.LIBUR || 0),
+      Number(statusTotals.UNMARKED || 0),
+      Number(statusTotals.TOTAL || 0)
+    ];
+    const stHeadRow = ws1.getRow(curRow);
+    stHeadRow.values = stHeaders;
+    stHeadRow.height = 22;
+    stHeadRow.eachCell((cell) => {
+      cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+      cell.fill = subHeaderFill;
+      cell.alignment = { vertical: 'middle', horizontal: 'center' };
+      cell.border = thinBorder;
+    });
+    curRow++;
+
+    const stValRow = ws1.getRow(curRow);
+    stValRow.values = stValues;
+    stValRow.height = 24;
+    stValRow.eachCell((cell, colNumber) => {
+      cell.font = { name: 'Calibri', size: 11, bold: true, color: { argb: colNumber === 1 ? 'FF166534' : (colNumber >= 2 && colNumber <= 5 ? 'FF991B1B' : 'FF0F172A') } };
+      cell.numFmt = '#,##0';
+      cell.alignment = { vertical: 'middle', horizontal: 'center' };
+      cell.border = thinBorder;
+    });
+    curRow += 2;
+
+    // Section 2: Rekap Per Line / Section
+    ws1.mergeCells(`A${curRow}:I${curRow}`);
+    const sec2 = ws1.getCell(`A${curRow}`);
+    sec2.value = meta.isSingleLine ? '2. REKAPITULASI PER SECTION / SHIFT' : '2. REKAPITULASI PER LINE PRODUKSI';
+    sec2.font = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FF0F172A' } };
+    sec2.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+    sec2.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    ws1.getRow(curRow).height = 24;
+    curRow++;
+
+    const lHeadRow = ws1.getRow(curRow);
+    lHeadRow.values = [meta.isSingleLine ? 'Section / Unit' : 'Line Produksi', 'Jumlah MP', 'Hadir', 'Tidak Hadir', 'Kehadiran %', 'Output (Pcs)', 'WOS', 'Downtime (Mnt)', 'Catatan'];
+    lHeadRow.height = 24;
+    lHeadRow.eachCell((cell) => {
+      cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+      cell.fill = headerFill;
+      cell.alignment = { vertical: 'middle', horizontal: 'center' };
+      cell.border = thinBorder;
+    });
+    curRow++;
+
+    lineSummary.forEach((item, idx) => {
+      const r = ws1.getRow(curRow);
+      r.values = [
+        item.name || '-',
+        Number(item.mpCount || 0),
+        Number(item.hadir || 0),
+        Number(item.absent || 0),
+        Number(item.attRate || 0) / 100,
+        Number(item.output || 0),
+        item.outputOnly ? '-' : Number(item.wos || 0),
+        item.outputOnly ? '-' : Number(item.downtime || 0),
+        item.note || (item.outputOnly ? 'Per Shift (Output Only)' : '-')
+      ];
+      r.height = 21;
+      r.eachCell((cell, colIdx) => {
+        cell.border = thinBorder;
+        if (idx % 2 === 1) cell.fill = zebraFill;
+        if (colIdx === 1) {
+          cell.font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: 'FF0F172A' } };
+          cell.alignment = { vertical: 'middle', horizontal: 'left' };
+        } else if (colIdx === 5) {
+          const pct = Number(item.attRate || 0);
+          cell.numFmt = '0.0%';
+          cell.font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: pct >= 95 ? 'FF166534' : (pct >= 85 ? 'FF92400E' : 'FF991B1B') } };
+          cell.alignment = { vertical: 'middle', horizontal: 'right' };
+        } else if (colIdx === 9) {
+          cell.font = { name: 'Calibri', size: 9.5, color: { argb: 'FF64748B' } };
+          cell.alignment = { vertical: 'middle', horizontal: 'left' };
+        } else {
+          if (typeof cell.value === 'number') cell.numFmt = '#,##0';
+          cell.font = { name: 'Calibri', size: 10.5, color: { argb: 'FF1E293B' } };
+          cell.alignment = { vertical: 'middle', horizontal: 'right' };
+        }
+      });
+      curRow++;
+    });
+
+    // Total Row for Section 2
+    const totRow = ws1.getRow(curRow);
+    totRow.values = [
+      'TOTAL KESELURUHAN',
+      Number(kpi.totalMp || 0),
+      Number(kpi.totalHadir || 0),
+      Number(kpi.totalAbsent || 0),
+      Number(kpi.attendanceRate || 0) / 100,
+      Number(kpi.totalOutput || 0),
+      Number(kpi.totalWos || 0),
+      Number(kpi.totalDowntime || 0),
+      `${absences.length} kasus ketidakhadiran`
+    ];
+    totRow.height = 24;
+    totRow.eachCell((cell, colIdx) => {
+      cell.fill = totalFill;
+      cell.border = thinBorder;
+      cell.font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: 'FF0F172A' } };
+      if (colIdx === 1 || colIdx === 9) cell.alignment = { vertical: 'middle', horizontal: 'left' };
+      else if (colIdx === 5) { cell.numFmt = '0.0%'; cell.alignment = { vertical: 'middle', horizontal: 'right' }; }
+      else { cell.numFmt = '#,##0'; cell.alignment = { vertical: 'middle', horizontal: 'right' }; }
+    });
+    curRow += 2;
+
+    // Section 3: Rekap Per Shift
+    if (shiftSummary.length > 0) {
+      ws1.mergeCells(`A${curRow}:I${curRow}`);
+      const sec3 = ws1.getCell(`A${curRow}`);
+      sec3.value = '3. RINGKASAN PER SHIFT';
+      sec3.font = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FF0F172A' } };
+      sec3.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+      sec3.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+      ws1.getRow(curRow).height = 24;
+      curRow++;
+
+      const shHead = ws1.getRow(curRow);
+      shHead.values = ['Shift', 'Jumlah MP', 'Hadir', 'Tidak Hadir', 'Kehadiran %', 'Output (Pcs)', 'WOS', 'Downtime (Mnt)', 'Status'];
+      shHead.height = 22;
+      shHead.eachCell((cell) => {
+        cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+        cell.fill = subHeaderFill;
+        cell.alignment = { vertical: 'middle', horizontal: 'center' };
+        cell.border = thinBorder;
+      });
+      curRow++;
+
+      shiftSummary.forEach((sh, idx) => {
+        const r = ws1.getRow(curRow);
+        r.values = [
+          sh.shift,
+          Number(sh.mpCount || 0),
+          Number(sh.hadir || 0),
+          Number(sh.absent || 0),
+          Number(sh.attRate || 0) / 100,
+          Number(sh.output || 0),
+          Number(sh.wos || 0),
+          Number(sh.downtime || 0),
+          Number(sh.attRate || 0) >= 95 ? 'Optimal' : (Number(sh.attRate || 0) >= 85 ? 'Perlu Pantau' : 'Perhatian')
+        ];
+        r.height = 21;
+        r.eachCell((cell, colIdx) => {
+          cell.border = thinBorder;
+          if (idx % 2 === 1) cell.fill = zebraFill;
+          cell.font = { name: 'Calibri', size: 10, bold: colIdx === 1, color: { argb: 'FF0F172A' } };
+          if (colIdx === 1 || colIdx === 9) cell.alignment = { vertical: 'middle', horizontal: 'left' };
+          else if (colIdx === 5) { cell.numFmt = '0.0%'; cell.alignment = { vertical: 'middle', horizontal: 'right' }; }
+          else { cell.numFmt = '#,##0'; cell.alignment = { vertical: 'middle', horizontal: 'right' }; }
+        });
+        curRow++;
+      });
+    }
+
+    /* -------- SHEET 2: DAFTAR KETIDAKHADIRAN MP -------- */
+    const ws2 = wb.addWorksheet('Daftar Ketidakhadiran', {
+      views: [{ showGridLines: true, state: 'frozen', ySplit: 3 }]
+    });
+    ws2.columns = [
+      { width: 6 },
+      { width: 14 },
+      { width: 16 },
+      { width: 26 },
+      { width: 16 },
+      { width: 20 },
+      { width: 12 },
+      { width: 14 },
+      { width: 24 }
+    ];
+    ws2.mergeCells('A1:I1');
+    ws2.getCell('A1').value = `DAFTAR KETIDAKHADIRAN MANPOWER — ${meta.periodLabel || '-'} (${meta.lineLabel || 'Semua Line'})`;
+    ws2.getCell('A1').font = { name: 'Calibri', size: 13, bold: true, color: { argb: 'FFFFFFFF' } };
+    ws2.getCell('A1').fill = headerFill;
+    ws2.getCell('A1').alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    ws2.getRow(1).height = 28;
+    ws2.addRow([]);
+
+    const absHeader = ws2.getRow(3);
+    absHeader.values = ['No', 'Tanggal', 'NIK', 'Nama Manpower', 'Line', 'Section', 'Shift', 'Kode Status', 'Keterangan'];
+    absHeader.height = 24;
+    absHeader.eachCell(cell => {
+      cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+      cell.fill = subHeaderFill;
+      cell.alignment = { vertical: 'middle', horizontal: 'center' };
+      cell.border = thinBorder;
+    });
+
+    if (absences.length === 0) {
+      ws2.mergeCells('A4:I4');
+      ws2.getCell('A4').value = 'Nihil — Tidak ada ketidakhadiran MP tercatat pada periode ini.';
+      ws2.getCell('A4').font = { name: 'Calibri', size: 10.5, italic: true, color: { argb: 'FF166534' } };
+      ws2.getCell('A4').alignment = { vertical: 'middle', horizontal: 'center' };
+      ws2.getRow(4).height = 26;
+    } else {
+      absences.forEach((a, idx) => {
+        const r = ws2.addRow([
+          idx + 1,
+          a.dateLabel || a.date || '-',
+          a.nik || '-',
+          a.name || '-',
+          a.line || '-',
+          a.section || '-',
+          a.shift || '-',
+          a.status || '-',
+          a.statusLabel || '-'
+        ]);
+        r.height = 20;
+        r.eachCell((cell, colIdx) => {
+          cell.border = thinBorder;
+          cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF1E293B' } };
+          if (idx % 2 === 1 && colIdx !== 8) cell.fill = zebraFill;
+          if (colIdx === 1 || colIdx === 2 || colIdx === 7 || colIdx === 8) {
+            cell.alignment = { vertical: 'middle', horizontal: 'center' };
+          } else {
+            cell.alignment = { vertical: 'middle', horizontal: 'left' };
+          }
+          if (colIdx === 8) {
+            const sc = statusColors[String(a.status || '').toUpperCase()];
+            if (sc) {
+              cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: sc.bg } };
+              cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: sc.fg } };
+            }
+          }
+        });
+      });
+      ws2.autoFilter = { from: 'A3', to: `I${3 + absences.length}` };
+    }
+
+    /* -------- SHEET 3: DETAIL ABSENSI -------- */
+    const ws3 = wb.addWorksheet('Detail Absensi', {
+      views: [{ showGridLines: true, state: 'frozen', xSplit: 4, ySplit: 3 }]
+    });
+    const attCols = [
+      { width: 6 },
+      { width: 15 },
+      { width: 24 },
+      { width: 15 },
+      { width: 18 },
+      { width: 11 },
+      ...dates.map(() => ({ width: 8.5 })),
+      { width: 9 },
+      { width: 9 },
+      { width: 12 }
+    ];
+    ws3.columns = attCols;
+    const lastAttCol = attCols.length;
+    ws3.mergeCells(1, 1, 1, lastAttCol);
+    ws3.getCell(1, 1).value = `DETAIL ABSENSI MANPOWER — ${meta.periodLabel || '-'} (${meta.lineLabel || 'Semua Line'})`;
+    ws3.getCell(1, 1).font = { name: 'Calibri', size: 13, bold: true, color: { argb: 'FFFFFFFF' } };
+    ws3.getCell(1, 1).fill = headerFill;
+    ws3.getCell(1, 1).alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    ws3.getRow(1).height = 28;
+    ws3.addRow([]);
+
+    const attHeadRow = ws3.getRow(3);
+    attHeadRow.values = ['No', 'NIK', 'Nama Manpower', 'Line', 'Section', 'Shift', ...dates.map(d => d.shortLabel || d.iso), 'Hadir', 'Absen', 'Hadir %'];
+    attHeadRow.height = 24;
+    attHeadRow.eachCell(cell => {
+      cell.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: 'FFFFFFFF' } };
+      cell.fill = subHeaderFill;
+      cell.alignment = { vertical: 'middle', horizontal: 'center' };
+      cell.border = thinBorder;
+    });
+
+    attendanceDetail.forEach((row, idx) => {
+      const dayVals = dates.map(d => (row.days && row.days[d.iso]) || '-');
+      const r = ws3.addRow([
+        idx + 1,
+        row.nik || '-',
+        row.name || '-',
+        row.line || '-',
+        row.section || '-',
+        row.shift || '-',
+        ...dayVals,
+        Number(row.hadir || 0),
+        Number(row.absent || 0),
+        Number(row.attRate || 0) / 100
+      ]);
+      r.height = 19;
+      r.eachCell((cell, colIdx) => {
+        cell.border = thinBorder;
+        cell.font = { name: 'Calibri', size: 9.5, color: { argb: 'FF1E293B' } };
+        if (colIdx >= 7 && colIdx < 7 + dates.length) {
+          cell.alignment = { vertical: 'middle', horizontal: 'center' };
+          const sc = statusColors[String(cell.value || '').toUpperCase()];
+          if (sc) {
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: sc.bg } };
+            cell.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: sc.fg } };
+          }
+        } else if (colIdx === lastAttCol) {
+          cell.numFmt = '0.0%';
+          cell.alignment = { vertical: 'middle', horizontal: 'right' };
+          cell.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: 'FF0F172A' } };
+        } else if (colIdx >= lastAttCol - 2) {
+          cell.numFmt = '#,##0';
+          cell.alignment = { vertical: 'middle', horizontal: 'right' };
+        } else if (colIdx === 1 || colIdx === 6) {
+          cell.alignment = { vertical: 'middle', horizontal: 'center' };
+        } else {
+          cell.alignment = { vertical: 'middle', horizontal: 'left' };
+        }
+      });
+    });
+
+    /* -------- SHEET 4: DETAIL ACHIEVEMENTS -------- */
+    const ws4 = wb.addWorksheet('Detail Achievements', {
+      views: [{ showGridLines: true, state: 'frozen', ySplit: 3 }]
+    });
+    ws4.columns = [
+      { width: 6 },
+      { width: 14 },
+      { width: 16 },
+      { width: 16 },
+      { width: 26 },
+      { width: 18 },
+      { width: 12 },
+      { width: 15 },
+      { width: 14 },
+      { width: 15 }
+    ];
+    ws4.mergeCells('A1:J1');
+    ws4.getCell('A1').value = `DETAIL ACHIEVEMENTS PRODUKSI — ${meta.periodLabel || '-'} (${meta.lineLabel || 'Semua Line'})`;
+    ws4.getCell('A1').font = { name: 'Calibri', size: 13, bold: true, color: { argb: 'FFFFFFFF' } };
+    ws4.getCell('A1').fill = headerFill;
+    ws4.getCell('A1').alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    ws4.getRow(1).height = 28;
+    ws4.addRow([]);
+
+    const achHead = ws4.getRow(3);
+    achHead.values = ['No', 'Tanggal', 'Line', 'NIK / Unit', 'Nama Manpower / Shift', 'Section', 'Shift', 'Output (Pcs)', 'WOS', 'Downtime (Mnt)'];
+    achHead.height = 24;
+    achHead.eachCell(cell => {
+      cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+      cell.fill = subHeaderFill;
+      cell.alignment = { vertical: 'middle', horizontal: 'center' };
+      cell.border = thinBorder;
+    });
+
+    let sumOut = 0, sumWos = 0, sumDt = 0;
+    achievementDetail.forEach((item, idx) => {
+      const outN = Number(item.output || 0);
+      const wosN = item.outputOnly ? null : Number(item.wos || 0);
+      const dtN = item.outputOnly ? null : Number(item.downtime || 0);
+      sumOut += outN;
+      if (wosN !== null) sumWos += wosN;
+      if (dtN !== null) sumDt += dtN;
+
+      const r = ws4.addRow([
+        idx + 1,
+        item.dateLabel || item.date || '-',
+        item.line || '-',
+        item.nik || '-',
+        item.name || '-',
+        item.section || '-',
+        item.shift || '-',
+        outN,
+        wosN === null ? '-' : wosN,
+        dtN === null ? '-' : dtN
+      ]);
+      r.height = 20;
+      r.eachCell((cell, colIdx) => {
+        cell.border = thinBorder;
+        if (idx % 2 === 1) cell.fill = zebraFill;
+        cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF1E293B' } };
+        if (colIdx >= 8) {
+          if (typeof cell.value === 'number') cell.numFmt = '#,##0';
+          cell.alignment = { vertical: 'middle', horizontal: 'right' };
+          if (colIdx === 8) cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF1D4ED8' } };
+          if (colIdx === 10 && typeof cell.value === 'number' && cell.value > 0) cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FFDC2626' } };
+        } else if (colIdx === 1 || colIdx === 2 || colIdx === 7) {
+          cell.alignment = { vertical: 'middle', horizontal: 'center' };
+        } else {
+          cell.alignment = { vertical: 'middle', horizontal: 'left' };
+        }
+      });
+    });
+
+    const achTotRow = ws4.addRow(['', 'TOTAL', '', '', `${achievementDetail.length} catatan`, '', '', sumOut, sumWos, sumDt]);
+    achTotRow.height = 24;
+    achTotRow.eachCell((cell, colIdx) => {
+      cell.fill = totalFill;
+      cell.border = thinBorder;
+      cell.font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: 'FF0F172A' } };
+      if (colIdx >= 8) { cell.numFmt = '#,##0'; cell.alignment = { vertical: 'middle', horizontal: 'right' }; }
+    });
+    if (achievementDetail.length > 0) {
+      ws4.autoFilter = { from: 'A3', to: `J${3 + achievementDetail.length}` };
+    }
+
+    const rawName = String(meta.filename || 'Resume_Laporan_Produksi.xlsx').replace(/[^a-zA-Z0-9._-]/g, '_');
+    const safeFilename = rawName.endsWith('.xlsx') ? rawName : `${rawName}.xlsx`;
+
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    await wb.xlsx.write(res);
+    res.end();
+  } catch (err) {
+    console.error('Excel export error:', err);
+    res.status(500).json({ ok: false, error: 'Gagal membuat file Excel laporan.' });
+  }
+});
+
+/* ================= JSPDF RESUME REPORT EXPORT ================= */
+app.post('/api/export-resume-pdf', (req, res) => {
+  try {
+    const payload = req.body;
+    if (!payload || typeof payload !== 'object') {
+      return res.status(400).json({ ok: false, error: 'Payload laporan tidak valid.' });
+    }
+
+    const meta = payload.meta || {};
+    const kpi = payload.kpi || {};
+    const st = payload.statusTotals || {};
+    const cmp = payload.comparison || null;
+    const lineSummary = Array.isArray(payload.lineSummary) ? payload.lineSummary : [];
+    const shiftSummary = Array.isArray(payload.shiftSummary) ? payload.shiftSummary : [];
+    const absences = Array.isArray(payload.absences) ? payload.absences : [];
+    const dates = Array.isArray(payload.dates) ? payload.dates : [];
+
+    const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+    const pageW = doc.internal.pageSize.getWidth();
+    const pageH = doc.internal.pageSize.getHeight();
+    const marginX = 12;
+    const contentW = pageW - marginX * 2;
+    const fmtNum = (n) => Number(n || 0).toLocaleString('id-ID');
+
+    // 1. Header Banner
+    doc.setFillColor(15, 23, 42);
+    doc.roundedRect(marginX, 10, contentW, 20, 2.5, 2.5, 'F');
+    doc.setTextColor(255, 255, 255);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(13.5);
+    doc.text(`RESUME LAPORAN PRODUKSI — ${String(meta.periodModeLabel || 'HARIAN').toUpperCase()}`, marginX + 5, 18.5);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9);
+    doc.setTextColor(203, 213, 225);
+    const cmpSuffix = cmp && cmp.periodLabel ? `   |   Pembanding: ${cmp.periodLabel}` : '';
+    doc.text(
+      `Periode: ${meta.periodLabel || '-'}   |   Cakupan: ${meta.lineLabel || 'Semua Line'}   |   Shift: ${meta.shiftLabel || 'Semua Shift'}${cmpSuffix}`,
+      marginX + 5,
+      25.5
+    );
+    doc.text(`Dicetak: ${meta.generatedAt || '-'} (${dates.length} hari)`, pageW - marginX - 5, 18.5, { align: 'right' });
+
+    // 2. KPI Summary Cards (6 columns)
+    const d = (cmp && cmp.deltas) ? cmp.deltas : {};
+    const kpiCards = [
+      { label: 'TOTAL MP AKTIF', val: fmtNum(kpi.totalMp), sub: d.totalMp ? `${d.totalMp.label} vs ${fmtNum(cmp.kpi?.totalMp)}` : (meta.lineLabel || '-'), accent: [15, 23, 42] },
+      { label: 'KEHADIRAN', val: `${Number(kpi.attendanceRate || 0).toFixed(1)}%`, sub: d.attendanceRate ? `${d.attendanceRate.label} vs ${Number(cmp.kpi?.attendanceRate || 0).toFixed(1)}%` : `${fmtNum(kpi.totalHadir)} Hadir`, accent: [21, 128, 61] },
+      { label: 'TIDAK HADIR', val: fmtNum(kpi.totalAbsent), sub: d.totalAbsent ? `${d.totalAbsent.label} vs ${fmtNum(cmp.kpi?.totalAbsent)}` : `S:${st.S || 0} I:${st.I || 0} A:${st.A || 0} GH:${st.GH || 0} C:${st.C || 0}`, accent: [185, 28, 28] },
+      { label: 'TOTAL OUTPUT', val: fmtNum(kpi.totalOutput), sub: d.totalOutput ? `${d.totalOutput.label} vs ${fmtNum(cmp.kpi?.totalOutput)}` : 'Pcs / Unit', accent: [29, 78, 216] },
+      { label: 'TOTAL WOS', val: fmtNum(kpi.totalWos), sub: d.totalWos ? `${d.totalWos.label} vs ${fmtNum(cmp.kpi?.totalWos)}` : 'Akumulasi WOS', accent: [67, 56, 202] },
+      { label: 'DOWNTIME', val: fmtNum(kpi.totalDowntime), sub: d.totalDowntime ? `${d.totalDowntime.label} vs ${fmtNum(cmp.kpi?.totalDowntime)} mnt` : 'Menit gangguan', accent: [180, 83, 9] }
+    ];
+
+    const gap = 3;
+    const cardW = (contentW - gap * (kpiCards.length - 1)) / kpiCards.length;
+    const kpiY = 34;
+    kpiCards.forEach((c, i) => {
+      const x = marginX + i * (cardW + gap);
+      doc.setFillColor(248, 250, 252);
+      doc.setDrawColor(226, 232, 240);
+      doc.roundedRect(x, kpiY, cardW, 18, 2, 2, 'FD');
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7);
+      doc.setTextColor(100, 116, 139);
+      doc.text(c.label, x + 3, kpiY + 5);
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(12.5);
+      doc.setTextColor(c.accent[0], c.accent[1], c.accent[2]);
+      doc.text(String(c.val), x + 3, kpiY + 11.5);
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(6.8);
+      doc.setTextColor(100, 116, 139);
+      doc.text(String(c.sub).slice(0, 28), x + 3, kpiY + 15.8);
+    });
+
+    // 3. Attendance Status Tally Bar
+    const tallyY = 55;
+    doc.setFillColor(255, 255, 255);
+    doc.setDrawColor(226, 232, 240);
+    doc.roundedRect(marginX, tallyY, contentW, 8.5, 1.5, 1.5, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8);
+    doc.setTextColor(30, 41, 59);
+    const tallyText = `Rekap Status Absensi:   Hadir (H): ${st.H || 0}   ·   Sakit (S): ${st.S || 0}   ·   Izin (I): ${st.I || 0}   ·   Alpha (A): ${st.A || 0}   ·   GH: ${st.GH || 0}   ·   Cuti (C): ${st.C || 0}   ·   Libur/OFF: ${st.LIBUR || 0}   ·   Belum Absen: ${st.UNMARKED || 0}`;
+    doc.text(tallyText, marginX + 4, tallyY + 5.5);
+
+    // 4. Table 1: Rekap Per Line / Section
+    let curY = 68;
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.setTextColor(15, 23, 42);
+    doc.text(
+      meta.isSingleLine ? '1. Rekapitulasi Per Section / Unit' : '1. Rekapitulasi Absensi & Achievements Per Line',
+      marginX,
+      curY
+    );
+
+    autoTable(doc, {
+      startY: curY + 2,
+      margin: { left: marginX, right: marginX },
+      theme: 'grid',
+      styles: { font: 'helvetica', fontSize: 8, cellPadding: 2.2, textColor: [30, 41, 59], lineColor: [226, 232, 240] },
+      headStyles: { fillColor: [30, 41, 59], textColor: 255, fontStyle: 'bold', halign: 'center' },
+      alternateRowStyles: { fillColor: [248, 250, 252] },
+      columnStyles: {
+        0: { fontStyle: 'bold', halign: 'left' },
+        1: { halign: 'right' },
+        2: { halign: 'right' },
+        3: { halign: 'right' },
+        4: { halign: 'right', fontStyle: 'bold' },
+        5: { halign: 'right', fontStyle: 'bold', textColor: [29, 78, 216] },
+        6: { halign: 'right' },
+        7: { halign: 'right' }
+      },
+      head: [[
+        meta.isSingleLine ? 'Section / Unit' : 'Line Produksi',
+        'MP',
+        'Hadir',
+        'Tidak Hadir',
+        'Kehadiran %',
+        'Output (Pcs)',
+        'WOS',
+        'Downtime (Mnt)'
+      ]],
+      body: lineSummary.map((r) => [
+        r.outputOnly ? `${r.name} (Output Only)` : (r.name || '-'),
+        fmtNum(r.mpCount),
+        fmtNum(r.hadir),
+        fmtNum(r.absent),
+        `${Number(r.attRate || 0).toFixed(1)}%`,
+        fmtNum(r.output),
+        r.outputOnly ? '-' : fmtNum(r.wos),
+        r.outputOnly ? '-' : fmtNum(r.downtime)
+      ]),
+      foot: [[
+        'TOTAL KESELURUHAN',
+        fmtNum(kpi.totalMp),
+        fmtNum(kpi.totalHadir),
+        fmtNum(kpi.totalAbsent),
+        `${Number(kpi.attendanceRate || 0).toFixed(1)}%`,
+        fmtNum(kpi.totalOutput),
+        fmtNum(kpi.totalWos),
+        fmtNum(kpi.totalDowntime)
+      ]],
+      footStyles: { fillColor: [239, 246, 255], textColor: [15, 23, 42], fontStyle: 'bold', halign: 'right' }
+    });
+
+    curY = (doc.lastAutoTable?.finalY || curY + 24) + 7;
+
+    // 5. Table 2: Ringkasan Per Shift (if available)
+    if (shiftSummary.length > 0) {
+      if (curY > pageH - 42) {
+        doc.addPage();
+        curY = 16;
+      }
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(9.5);
+      doc.setTextColor(15, 23, 42);
+      doc.text('2. Ringkasan Per Shift', marginX, curY);
+
+      autoTable(doc, {
+        startY: curY + 2,
+        margin: { left: marginX, right: marginX },
+        theme: 'grid',
+        styles: { font: 'helvetica', fontSize: 8, cellPadding: 2, textColor: [30, 41, 59], lineColor: [226, 232, 240] },
+        headStyles: { fillColor: [51, 65, 85], textColor: 255, fontStyle: 'bold', halign: 'center' },
+        alternateRowStyles: { fillColor: [248, 250, 252] },
+        columnStyles: {
+          0: { fontStyle: 'bold', halign: 'left' },
+          1: { halign: 'right' },
+          2: { halign: 'right' },
+          3: { halign: 'right' },
+          4: { halign: 'right', fontStyle: 'bold' },
+          5: { halign: 'right', fontStyle: 'bold', textColor: [29, 78, 216] },
+          6: { halign: 'right' },
+          7: { halign: 'right' }
+        },
+        head: [['Shift', 'MP', 'Hadir', 'Tidak Hadir', 'Kehadiran %', 'Output (Pcs)', 'WOS', 'Downtime (Mnt)']],
+        body: shiftSummary.map((s) => [
+          s.shift,
+          fmtNum(s.mpCount),
+          fmtNum(s.hadir),
+          fmtNum(s.absent),
+          `${Number(s.attRate || 0).toFixed(1)}%`,
+          fmtNum(s.output),
+          fmtNum(s.wos),
+          fmtNum(s.downtime)
+        ])
+      });
+
+      curY = (doc.lastAutoTable?.finalY || curY + 20) + 7;
+    }
+
+    // 6. Table 3: Daftar Ketidakhadiran MP
+    if (curY > pageH - 42) {
+      doc.addPage();
+      curY = 16;
+    }
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.setTextColor(15, 23, 42);
+    doc.text(`3. Daftar Ketidakhadiran Manpower (${absences.length} catatan)`, marginX, curY);
+
+    autoTable(doc, {
+      startY: curY + 2,
+      margin: { left: marginX, right: marginX },
+      theme: 'grid',
+      styles: { font: 'helvetica', fontSize: 7.8, cellPadding: 2, textColor: [30, 41, 59], lineColor: [226, 232, 240] },
+      headStyles: { fillColor: [30, 41, 59], textColor: 255, fontStyle: 'bold', halign: 'center' },
+      alternateRowStyles: { fillColor: [248, 250, 252] },
+      columnStyles: {
+        0: { halign: 'center', cellWidth: 10 },
+        1: { halign: 'center', cellWidth: 26 },
+        2: { halign: 'left', cellWidth: 28 },
+        3: { fontStyle: 'bold', halign: 'left' },
+        4: { halign: 'left', cellWidth: 32 },
+        5: { halign: 'left', cellWidth: 34 },
+        6: { halign: 'center', cellWidth: 22 },
+        7: { halign: 'center', fontStyle: 'bold', textColor: [153, 27, 27], cellWidth: 28 }
+      },
+      head: [['No', 'Tanggal', 'NIK', 'Nama Manpower', 'Line', 'Section', 'Shift', 'Status']],
+      body: absences.length === 0
+        ? [['-', '-', '-', 'Nihil — Tidak ada ketidakhadiran MP tercatat pada periode ini.', '-', '-', '-', '-']]
+        : absences.slice(0, 150).map((a, idx) => [
+            String(idx + 1),
+            a.dateLabel || a.date || '-',
+            a.nik || '-',
+            a.name || '-',
+            a.line || '-',
+            a.section || '-',
+            a.shift || '-',
+            `${a.status || '-'} (${a.statusLabel || '-'})`
+          ])
+    });
+
+    // Page footers
+    const pageCount = doc.internal.getNumberOfPages();
+    for (let p = 1; p <= pageCount; p++) {
+      doc.setPage(p);
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7.5);
+      doc.setTextColor(100, 116, 139);
+      doc.text('Production Attendance & Achievement Monitoring · Resume Eksekutif', marginX, pageH - 6);
+      doc.text(`Halaman ${p} / ${pageCount}`, pageW - marginX, pageH - 6, { align: 'right' });
+    }
+
+    const rawPdfName = String(meta.filename || 'Resume_Laporan_Produksi.pdf')
+      .replace(/\.xlsx$/i, '.pdf')
+      .replace(/[^a-zA-Z0-9._-]/g, '_');
+    const safePdfName = rawPdfName.endsWith('.pdf') ? rawPdfName : `${rawPdfName}.pdf`;
+
+    const pdfBuffer = Buffer.from(doc.output('arraybuffer'));
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${safePdfName}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(pdfBuffer);
+  } catch (err) {
+    console.error('PDF export error:', err);
+    res.status(500).json({ ok: false, error: 'Gagal membuat file PDF laporan.' });
+  }
+});
+
+const noCacheStaticOpts = {
+  etag: false,
+  lastModified: false,
+  maxAge: 0,
+  setHeaders: (res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+  }
+};
+
+app.get('/adm/leader.html', (_req, res) => {
+  res.redirect(302, '/index.html');
+});
+
+app.use('/assets', express.static(path.join(__dirname, 'assets'), noCacheStaticOpts));
+app.use('/abs', express.static(path.join(__dirname, 'abs'), noCacheStaticOpts));
+app.use('/ach', express.static(path.join(__dirname, 'ach'), noCacheStaticOpts));
+app.use('/adm', express.static(path.join(__dirname, 'adm'), noCacheStaticOpts));
+
+app.get('/config.js', (_req, res) => {
+  res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.sendFile(path.join(__dirname, 'config.js'));
+});
+
+app.get('/schema.sql', (_req, res) => {
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.sendFile(path.join(__dirname, 'schema.sql'));
+});
+
+app.get(['/', '/index.html'], (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.sendFile(path.join(__dirname, 'index.html'));
+});
+
+app.get('/line.html', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.sendFile(path.join(__dirname, 'line.html'));
+});
+
+app.use((_req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.status(404).sendFile(path.join(__dirname, 'index.html'));
+});
+
+app.listen(PORT, HOST, () => {
+  console.log(`Server listening on http://${HOST}:${PORT}`);
+});

@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Distribusi MP — Master Database &amp; Sinkronisasi Line</title>
+  <meta name="description" content="Manajemen CRUD Master Database MP terhubung Google Sheets dengan riwayat perubahan NIK, mutasi Line/Section tanpa overwrite data, dan broadcast sync ke seluruh line.">
+  <link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body class="theme-adm">
+  <script src="../config.js"></script>
+  <script>
+    window.DISTRIBUSI_CONFIG = {
+      scriptUrl: (window.MONITORING_CONFIG && window.MONITORING_CONFIG.supabaseUrl) || ''
+    };
+  </script>
+  <script src="../assets/js/firebase-sync.bundle.js"></script>
+  <script src="../assets/js/common.js"></script>
+  <script src="../assets/js/distribusi.js"></script>
+</body>
+</html>

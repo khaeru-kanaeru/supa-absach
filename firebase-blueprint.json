@@ -1,0 +1,57 @@
+{
+  "entities": {
+    "LineTarget": {
+      "title": "LineTarget",
+      "description": "Konfigurasi target proses produksi (Target Utama per Section & Matrix % Masa Kerja) yang berlaku bersama untuk satu line produksi di semua perangkat.",
+      "type": "object",
+      "properties": {
+        "line": {
+          "type": "string",
+          "description": "Nama line produksi kanonik",
+          "enum": [
+            "ACCESSORIES",
+            "CAT",
+            "CRIMPING",
+            "CUTTING",
+            "JOINTING",
+            "MVVS",
+            "SMV",
+            "WIRE COLLECT"
+          ],
+          "minLength": 2,
+          "maxLength": 32
+        },
+        "main": {
+          "type": "object",
+          "description": "Peta target harian per section ({ [sectionName]: { output: number, wos: number } })"
+        },
+        "matrix": {
+          "type": "object",
+          "description": "Peta faktor persentase masa kerja per section ({ [sectionName]: { lt1m, 1_3m, 4_6m, 6_12m, gt1y } })"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan server (serverTimestamp)"
+        },
+        "updatedBy": {
+          "type": "string",
+          "description": "Label perangkat/modul yang memperbarui target",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "version": {
+          "type": "number",
+          "description": "Nomor revisi target line"
+        }
+      },
+      "required": ["line", "main", "matrix", "updatedAt", "version"]
+    }
+  },
+  "firestore": {
+    "/line_targets/{lineId}": {
+      "schema": { "$ref": "#/entities/LineTarget" },
+      "description": "Dokumen konfigurasi Target Proses bersama untuk masing-masing dari 8 line produksi."
+    }
+  }
+}

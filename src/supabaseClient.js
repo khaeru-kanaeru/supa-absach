@@ -1,0 +1,1136 @@
+import { createClient } from '@supabase/supabase-js';
+
+const CANONICAL_LINES = [
+  'ACCESSORIES',
+  'CAT',
+  'CRIMPING',
+  'CUTTING',
+  'JOINTING',
+  'MVVS',
+  'SMV',
+  'WIRE COLLECT'
+];
+
+const LINE_ALIAS_MAP = {
+  ACC: 'ACCESSORIES',
+  ACCESSORIES: 'ACCESSORIES',
+  CAT: 'CAT',
+  CRIMP: 'CRIMPING',
+  CRIMPING: 'CRIMPING',
+  CUT: 'CUTTING',
+  CUTTING: 'CUTTING',
+  JOINT: 'JOINTING',
+  JOINTING: 'JOINTING',
+  MVVS: 'MVVS',
+  SMV: 'SMV',
+  WC: 'WIRE COLLECT',
+  'WIRE COLLECT': 'WIRE COLLECT',
+  WIRE_COLLECT: 'WIRE COLLECT',
+  WIRECOLLECT: 'WIRE COLLECT'
+};
+
+const TENURE_KEYS = ['lt1m', '1_3m', '4_6m', '6_12m', 'gt1y'];
+const DEFAULT_TENURE_PCT = {
+  lt1m: 70,
+  '1_3m': 80,
+  '4_6m': 90,
+  '6_12m': 95,
+  gt1y: 100
+};
+
+function canonicalLineName(raw) {
+  const s = String(raw || '').trim().toUpperCase().replace(/^LINE\s+/, '');
+  if (!s) return '';
+  return LINE_ALIAS_MAP[s] || s;
+}
+
+function getRuntimeConfig() {
+  const globalObj = typeof window !== 'undefined' ? window : globalThis;
+  const cfg = (globalObj && globalObj.MONITORING_CONFIG) || {};
+  const url = String(cfg.supabaseUrl || globalObj.SUPABASE_URL || 'YOUR_SUPABASE_PROJECT_URL').trim();
+  const anonKey = String(cfg.supabaseAnonKey || globalObj.SUPABASE_ANON_KEY || 'YOUR_SUPABASE_ANON_KEY').trim();
+  const tables = cfg.tables || {
+    manpower: 'manpower',
+    nikHistory: 'mp_nik_history',
+    attendance: 'attendance_records',
+    achievements: 'achievement_records',
+    lineTargets: 'line_targets',
+    transferLogs: 'mp_transfer_logs'
+  };
+  return { url, anonKey, tables };
+}
+
+function isSupabaseConfigured() {
+  const { url, anonKey } = getRuntimeConfig();
+  if (!url || url === 'YOUR_SUPABASE_PROJECT_URL') return false;
+  if (!anonKey || anonKey === 'YOUR_SUPABASE_ANON_KEY') return false;
+  return /^https?:\/\/[a-z0-9.-]+/i.test(url) && anonKey.length > 20;
+}
+
+let _supabaseInstance = null;
+let _supabaseConfigSignature = '';
+
+function getSupabaseClient() {
+  if (!isSupabaseConfigured()) return null;
+  const { url, anonKey } = getRuntimeConfig();
+  const sig = `${url}|${anonKey}`;
+  if (_supabaseInstance && _supabaseConfigSignature === sig) {
+    return _supabaseInstance;
+  }
+  _supabaseInstance = createClient(url, anonKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false
+    },
+    realtime: {
+      params: {
+        eventsPerSecond: 10
+      }
+    }
+  });
+  _supabaseConfigSignature = sig;
+  return _supabaseInstance;
+}
+
+function createUnconfiguredError() {
+  const err = new Error(
+    'Kredensial Supabase belum diisi di config.js (SUPABASE_URL & SUPABASE_ANON_KEY masih placeholder).'
+  );
+  err.unconfigured = true;
+  return err;
+}
+
+function formatSupabaseError(error, contextLabel) {
+  const msg = (error && (error.message || error.details || error.hint))
+    ? `${error.message}${error.details ? ` (${error.details})` : ''}`
+    : String(error || 'Unknown Supabase error');
+  const wrapped = new Error(`[Supabase ${contextLabel}] ${msg}`);
+  wrapped.cause = error;
+  return wrapped;
+}
+
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+function toIsoDate(year, month, day) {
+  const y = Number(year);
+  const m = Number(month);
+  const d = Number(day);
+  if (!y || !m || !d) return null;
+  return `${y}-${pad2(m)}-${pad2(d)}`;
+}
+
+function normalizeDateOrNull(raw) {
+  if (!raw) return null;
+  const s = String(raw).trim();
+  if (!s) return null;
+  const isoMatch = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (isoMatch) {
+    return `${isoMatch[1]}-${pad2(isoMatch[2])}-${pad2(isoMatch[3])}`;
+  }
+  const d = new Date(s);
+  if (isNaN(d.getTime())) return null;
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+/* ============================================================================
+ * 1. MASTER MANPOWER & RIWAYAT NIK MAPPERS + QUERIES
+ * ============================================================================ */
+function mapDbRowToManpower(row) {
+  if (!row || typeof row !== 'object') return null;
+  const nik = String(row.nik || '').trim();
+  if (!nik) return null;
+  const proses = String(row.proses || 'DIRECT').trim().toUpperCase() || 'DIRECT';
+  return {
+    nik,
+    mpId: row.mp_id ? String(row.mp_id).trim() : undefined,
+    name: String(row.name || '').trim(),
+    line: canonicalLineName(row.line) || String(row.line || '').trim(),
+    section: String(row.section || '-').trim() || '-',
+    shift: String(row.shift || 'Shift A').trim() || 'Shift A',
+    proses,
+    kategori: proses,
+    joinDate: row.join_date ? String(row.join_date).slice(0, 10) : '',
+    oldNik: row.old_nik ? String(row.old_nik).trim() : '',
+    nikChangeDate: row.nik_change_date ? String(row.nik_change_date).slice(0, 10) : '',
+    explicitLine: Boolean(row.explicit_line)
+  };
+}
+
+function mapManpowerToDbRow(mp) {
+  const nik = String(mp?.nik || '').trim();
+  if (!nik) return null;
+  const name = String(mp?.name || mp?.nama || '').trim() || nik;
+  const line = canonicalLineName(mp?.line) || String(mp?.line || '').trim() || 'ACCESSORIES';
+  const section = String(mp?.section || '-').trim() || '-';
+  const shift = String(mp?.shift || 'Shift A').trim() || 'Shift A';
+  const proses = String(mp?.proses || mp?.kategori || 'DIRECT').trim().toUpperCase() || 'DIRECT';
+  return {
+    nik,
+    mp_id: mp?.mpId ? String(mp.mpId).trim() : null,
+    name,
+    line,
+    section,
+    shift,
+    proses,
+    join_date: normalizeDateOrNull(mp?.joinDate),
+    old_nik: mp?.oldNik ? String(mp.oldNik).trim() : null,
+    nik_change_date: normalizeDateOrNull(mp?.nikChangeDate),
+    explicit_line: Boolean(mp?.explicitLine)
+  };
+}
+
+async function fetchMasterManpower() {
+  const supabase = getSupabaseClient();
+  if (!supabase) throw createUnconfiguredError();
+  const { tables } = getRuntimeConfig();
+
+  const { data, error } = await supabase
+    .from(tables.manpower)
+    .select('*')
+    .order('line', { ascending: true })
+    .order('shift', { ascending: true })
+    .order('name', { ascending: true });
+
+  if (error) {
+    throw formatSupabaseError(error, 'fetchMasterManpower');
+  }
+
+  return (data || []).map(mapDbRowToManpower).filter(Boolean);
+}
+
+async function overwriteMasterManpower(records, nikHistoryMap) {
+  const supabase = getSupabaseClient();
+  if (!supabase) throw createUnconfiguredError();
+  const { tables } = getRuntimeConfig();
+
+  const dbRows = (records || []).map(mapManpowerToDbRow).filter(Boolean);
+  if (dbRows.length === 0) {
+    return { ok: true, count: 0 };
+  }
+
+  // Upsert all active manpower rows in chunks of 500
+  const chunkSize = 500;
+  for (let i = 0; i < dbRows.length; i += chunkSize) {
+    const chunk = dbRows.slice(i, i + chunkSize);
+    const { error: upsertErr } = await supabase
+      .from(tables.manpower)
+      .upsert(chunk, { onConflict: 'nik' });
+    if (upsertErr) {
+      throw formatSupabaseError(upsertErr, 'overwriteMasterManpower:upsert');
+    }
+  }
+
+  // Remove rows in database whose NIK is no longer in the authoritative master list
+  const activeNikSet = new Set(dbRows.map((r) => r.nik));
+  const { data: existingRows, error: listErr } = await supabase
+    .from(tables.manpower)
+    .select('nik');
+
+  if (!listErr && Array.isArray(existingRows)) {
+    const niksToDelete = existingRows
+      .map((r) => String(r.nik || '').trim())
+      .filter((n) => n && !activeNikSet.has(n));
+
+    for (let i = 0; i < niksToDelete.length; i += 200) {
+      const delChunk = niksToDelete.slice(i, i + 200);
+      await supabase.from(tables.manpower).delete().in('nik', delChunk);
+    }
+  }
+
+  // Sync NIK change history if provided
+  if (nikHistoryMap && typeof nikHistoryMap === 'object') {
+    const historyRows = [];
+    const seenPairs = new Set();
+    Object.values(nikHistoryMap).forEach((rec) => {
+      if (!rec || !Array.isArray(rec.history)) return;
+      const mpId = String(rec.mpId || rec.currentNik || '').trim();
+      rec.history.forEach((h) => {
+        const oldNik = String(h?.oldNik || '').trim();
+        const newNik = String(h?.newNik || '').trim();
+        if (!oldNik || !newNik || oldNik === newNik) return;
+        const pairKey = `${oldNik}__${newNik}`;
+        if (seenPairs.has(pairKey)) return;
+        seenPairs.add(pairKey);
+        historyRows.push({
+          mp_id: mpId || newNik,
+          old_nik: oldNik,
+          new_nik: newNik,
+          change_date: normalizeDateOrNull(h.changeDate),
+          reason: String(h.reason || 'Perubahan / Perpanjangan Kontrak').trim()
+        });
+      });
+    });
+
+    if (historyRows.length > 0) {
+      await supabase
+        .from(tables.nikHistory)
+        .upsert(historyRows, { onConflict: 'old_nik,new_nik' });
+    }
+  }
+
+  return { ok: true, count: dbRows.length };
+}
+
+/* ============================================================================
+ * 2. ATTENDANCE RECORDS MAPPERS + QUERIES
+ * ============================================================================ */
+function mapAttendanceRowsToUiPayload(canonLine, year, month, rows) {
+  const attendance = {};
+  (rows || []).forEach((row) => {
+    const nik = String(row.nik || '').trim();
+    const day = Number(row.day);
+    const status = String(row.status ?? '').trim();
+    if (!nik || !day || !status) return;
+    if (!attendance[nik]) attendance[nik] = {};
+    attendance[nik][day] = status;
+  });
+
+  return {
+    ok: true,
+    status: 'success',
+    line: canonLine,
+    year: year ? Number(year) : null,
+    month: month ? Number(month) : null,
+    sheet: (year && month) ? `ABSENSI_${year}_${pad2(month)}` : null,
+    attendance
+  };
+}
+
+async function resolveLatestYearMonthForTable(tableName, canonLine) {
+  const supabase = getSupabaseClient();
+  if (!supabase) throw createUnconfiguredError();
+
+  const { data, error } = await supabase
+    .from(tableName)
+    .select('year, month')
+    .eq('line', canonLine)
+    .order('year', { ascending: false })
+    .order('month', { ascending: false })
+    .limit(1);
+
+  if (error) {
+    throw formatSupabaseError(error, `resolveLatestYearMonth:${tableName}`);
+  }
+  if (Array.isArray(data) && data.length > 0 && data[0].year && data[0].month) {
+    return { year: Number(data[0].year), month: Number(data[0].month) };
+  }
+  return null;
+}
+
+async function fetchAttendanceMonth(line, year, month) {
+  const supabase = getSupabaseClient();
+  if (!supabase) throw createUnconfiguredError();
+  const { tables } = getRuntimeConfig();
+  const canon = canonicalLineName(line) || String(line || '').trim();
+
+  let targetY = year ? Number(year) : null;
+  let targetM = month ? Number(month) : null;
+
+  if (!targetY || !targetM) {
+    const latest = await resolveLatestYearMonthForTable(tables.attendance, canon);
+    if (!latest) {
+      const now = new Date();
+      return mapAttendanceRowsToUiPayload(canon, now.getFullYear(), now.getMonth() + 1, []);
+    }
+    targetY = latest.year;
+    targetM = latest.month;
+  }
+
+  const { data, error } = await supabase
+    .from(tables.attendance)
+    .select('nik, day, status, name, section, shift, mode')
+    .eq('line', canon)
+    .eq('year', targetY)
+    .eq('month', targetM);
+
+  if (error) {
+    throw formatSupabaseError(error, 'fetchAttendanceMonth');
+  }
+
+  return mapAttendanceRowsToUiPayload(canon, targetY, targetM, data || []);
+}
+
+async function saveBatchAttendance(payload) {
+  const supabase = getSupabaseClient();
+  if (!supabase) throw createUnconfiguredError();
+  const { tables } = getRuntimeConfig();
+
+  const canon = canonicalLineName(payload?.line) || String(payload?.line || '').trim();
+  const year = Number(payload?.year);
+  const month = Number(payload?.month);
+  const defaultDay = payload?.day ? Number(payload.day) : null;
+  const entries = Array.isArray(payload?.entries) ? payload.entries : [];
+
+  if (!canon || !year || !month) {
+    throw new Error('Parameter line, year, atau month tidak lengkap untuk simpan absensi.');
+  }
+
+  const toUpsert = [];
+  const toDeleteByDay = new Map();
+
+  entries.forEach((item) => {
+    const nik = String(item?.nik || '').trim();
+    const day = Number(item?.day || defaultDay);
+    if (!nik || !day || day < 1 || day > 31) return;
+
+    const status = String(item?.status ?? '').trim();
+    if (!status) {
+      if (!toDeleteByDay.has(day)) toDeleteByDay.set(day, []);
+      toDeleteByDay.get(day).push(nik);
+      return;
+    }
+
+    toUpsert.push({
+      line: canon,
+      nik,
+      year,
+      month,
+      day,
+      work_date: toIsoDate(year, month, day),
+      status,
+      name: item?.name ? String(item.name).trim() : null,
+      section: item?.section ? String(item.section).trim() : '-',
+      shift: item?.shift ? String(item.shift).trim() : 'Shift A',
+      mode: item?.mode ? String(item.mode).trim() : 'HKW'
+    });
+  });
+
+  if (toUpsert.length > 0) {
+    const { error: upsertErr } = await supabase
+      .from(tables.attendance)
+      .upsert(toUpsert, { onConflict: 'line,nik,year,month,day' });
+    if (upsertErr) {
+      throw formatSupabaseError(upsertErr, 'saveBatchAttendance:upsert');
+    }
+  }
+
+  for (const [day, niks] of toDeleteByDay.entries()) {
+    if (niks.length > 0) {
+      const { error: delErr } = await supabase
+        .from(tables.attendance)
+        .delete()
+        .eq('line', canon)
+        .eq('year', year)
+        .eq('month', month)
+        .eq('day', day)
+        .in('nik', niks);
+      if (delErr) {
+        throw formatSupabaseError(delErr, 'saveBatchAttendance:delete');
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    status: 'success',
+    upserted: toUpsert.length,
+    deleted: Array.from(toDeleteByDay.values()).reduce((acc, arr) => acc + arr.length, 0)
+  };
+}
+
+/* ============================================================================
+ * 3. ACHIEVEMENT RECORDS MAPPERS + QUERIES
+ * ============================================================================ */
+function mapAchievementRowsToUiPayload(canonLine, year, month, rows) {
+  const OUTPUT = {};
+  const WOS = {};
+  const DOWNTIME = {};
+  const STATUS = {};
+
+  (rows || []).forEach((row) => {
+    const nik = String(row.nik || '').trim();
+    const day = Number(row.day);
+    if (!nik || !day) return;
+
+    const status = String(row.status || '').trim().toUpperCase();
+    if (status === 'LIBUR') {
+      if (!STATUS[nik]) STATUS[nik] = {};
+      STATUS[nik][day] = 'LIBUR';
+      return;
+    }
+
+    if (row.output !== null && row.output !== undefined && row.output !== '') {
+      if (!OUTPUT[nik]) OUTPUT[nik] = {};
+      OUTPUT[nik][day] = Number(row.output);
+    }
+    if (row.wos !== null && row.wos !== undefined && row.wos !== '') {
+      if (!WOS[nik]) WOS[nik] = {};
+      WOS[nik][day] = Number(row.wos);
+    }
+    if (row.downtime !== null && row.downtime !== undefined && row.downtime !== '') {
+      if (!DOWNTIME[nik]) DOWNTIME[nik] = {};
+      DOWNTIME[nik][day] = Number(row.downtime);
+    }
+  });
+
+  return {
+    ok: true,
+    success: true,
+    line: canonLine,
+    year: year ? Number(year) : null,
+    month: month ? Number(month) : null,
+    sheet: (year && month) ? `ACHIEVEMENT_${year}_${pad2(month)}` : null,
+    achievements: {
+      OUTPUT,
+      WOS,
+      DOWNTIME,
+      STATUS
+    }
+  };
+}
+
+async function fetchAchievementsMonth(line, year, month) {
+  const supabase = getSupabaseClient();
+  if (!supabase) throw createUnconfiguredError();
+  const { tables } = getRuntimeConfig();
+  const canon = canonicalLineName(line) || String(line || '').trim();
+
+  let targetY = year ? Number(year) : null;
+  let targetM = month ? Number(month) : null;
+
+  if (!targetY || !targetM) {
+    const latest = await resolveLatestYearMonthForTable(tables.achievements, canon);
+    if (!latest) {
+      const now = new Date();
+      return mapAchievementRowsToUiPayload(canon, now.getFullYear(), now.getMonth() + 1, []);
+    }
+    targetY = latest.year;
+    targetM = latest.month;
+  }
+
+  const { data, error } = await supabase
+    .from(tables.achievements)
+    .select('nik, day, output, wos, downtime, status, name, section, shift, mode')
+    .eq('line', canon)
+    .eq('year', targetY)
+    .eq('month', targetM);
+
+  if (error) {
+    throw formatSupabaseError(error, 'fetchAchievementsMonth');
+  }
+
+  return mapAchievementRowsToUiPayload(canon, targetY, targetM, data || []);
+}
+
+async function saveBatchAchievements(payload) {
+  const supabase = getSupabaseClient();
+  if (!supabase) throw createUnconfiguredError();
+  const { tables } = getRuntimeConfig();
+
+  const canon = canonicalLineName(payload?.line) || String(payload?.line || '').trim();
+  const year = Number(payload?.year);
+  const month = Number(payload?.month);
+  const defaultDay = payload?.day ? Number(payload.day) : null;
+  const records = Array.isArray(payload?.records)
+    ? payload.records
+    : (Array.isArray(payload?.entries) ? payload.entries : []);
+
+  if (!canon || !year || !month) {
+    throw new Error('Parameter line, year, atau month tidak lengkap untuk simpan achievement.');
+  }
+
+  const toUpsert = [];
+  const toDeleteByDay = new Map();
+
+  records.forEach((item) => {
+    const nik = String(item?.nik || '').trim();
+    const day = Number(item?.day || defaultDay);
+    if (!nik || !day || day < 1 || day > 31) return;
+
+    const status = String(item?.status || '').trim().toUpperCase();
+    const hasOut = item?.output !== undefined && item?.output !== null && item?.output !== '';
+    const hasWos = item?.wos !== undefined && item?.wos !== null && item?.wos !== '';
+    const hasDt = item?.downtime !== undefined && item?.downtime !== null && item?.downtime !== '';
+
+    if (!status && !hasOut && !hasWos && !hasDt) {
+      if (!toDeleteByDay.has(day)) toDeleteByDay.set(day, []);
+      toDeleteByDay.get(day).push(nik);
+      return;
+    }
+
+    toUpsert.push({
+      line: canon,
+      nik,
+      year,
+      month,
+      day,
+      work_date: toIsoDate(year, month, day),
+      output: hasOut ? Number(item.output) || 0 : 0,
+      wos: hasWos ? Number(item.wos) || 0 : 0,
+      downtime: hasDt ? Number(item.downtime) || 0 : 0,
+      status,
+      name: item?.name ? String(item.name).trim() : null,
+      section: item?.section ? String(item.section).trim() : '-',
+      shift: item?.shift ? String(item.shift).trim() : 'Shift A',
+      mode: item?.mode ? String(item.mode).trim() : 'HKW'
+    });
+  });
+
+  if (toUpsert.length > 0) {
+    const { error: upsertErr } = await supabase
+      .from(tables.achievements)
+      .upsert(toUpsert, { onConflict: 'line,nik,year,month,day' });
+    if (upsertErr) {
+      throw formatSupabaseError(upsertErr, 'saveBatchAchievements:upsert');
+    }
+  }
+
+  for (const [day, niks] of toDeleteByDay.entries()) {
+    if (niks.length > 0) {
+      const { error: delErr } = await supabase
+        .from(tables.achievements)
+        .delete()
+        .eq('line', canon)
+        .eq('year', year)
+        .eq('month', month)
+        .eq('day', day)
+        .in('nik', niks);
+      if (delErr) {
+        throw formatSupabaseError(delErr, 'saveBatchAchievements:delete');
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    success: true,
+    upserted: toUpsert.length,
+    deleted: Array.from(toDeleteByDay.values()).reduce((acc, arr) => acc + arr.length, 0)
+  };
+}
+
+/* ============================================================================
+ * 4. LINE TARGETS & TENURE MATRIX (RELATIONAL ROWS <-> UI OBJECT MAPPER)
+ * ============================================================================ */
+function sanitizeMainMap(rawMain) {
+  const out = {};
+  if (!rawMain || typeof rawMain !== 'object' || Array.isArray(rawMain)) return out;
+  const keys = Object.keys(rawMain).slice(0, 100);
+  for (const k of keys) {
+    const sec = String(k || '').trim().slice(0, 64);
+    if (!sec || sec === '-') continue;
+    const item = rawMain[k];
+    if (!item || typeof item !== 'object') continue;
+    const output = Number(item.output);
+    const wos = Number(item.wos);
+    out[sec] = {
+      output: Number.isFinite(output) && output >= 0 ? output : 0,
+      wos: Number.isFinite(wos) && wos >= 0 ? wos : 0
+    };
+  }
+  return out;
+}
+
+function sanitizeMatrixMap(rawMatrix) {
+  const out = {};
+  if (!rawMatrix || typeof rawMatrix !== 'object' || Array.isArray(rawMatrix)) return out;
+  const keys = Object.keys(rawMatrix).slice(0, 100);
+  for (const k of keys) {
+    const sec = String(k || '').trim().slice(0, 64);
+    if (!sec || sec === '-') continue;
+    const item = rawMatrix[k];
+    if (!item || typeof item !== 'object') continue;
+    const row = {};
+    for (const bk of TENURE_KEYS) {
+      if (item[bk] !== undefined && item[bk] !== '') {
+        const val = Number(item[bk]);
+        if (Number.isFinite(val)) {
+          row[bk] = Math.max(0, Math.min(200, val));
+        }
+      }
+    }
+    if (Object.keys(row).length > 0) {
+      out[sec] = row;
+    }
+  }
+  return out;
+}
+
+function mapLineTargetRowsToConfig(canonLine, rows) {
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return {
+      exists: false,
+      line: canonLine,
+      main: {},
+      matrix: {},
+      version: 0,
+      updatedAtIso: null,
+      updatedBy: null
+    };
+  }
+
+  const main = {};
+  const matrix = {};
+  let maxVersion = 1;
+  let latestUpdatedAt = null;
+  let latestUpdatedBy = null;
+
+  rows.forEach((row) => {
+    const sec = String(row.section || '').trim();
+    if (!sec || sec === '-') return;
+    main[sec] = {
+      output: Number.isFinite(Number(row.target_output)) ? Number(row.target_output) : 0,
+      wos: Number.isFinite(Number(row.target_wos)) ? Number(row.target_wos) : 0
+    };
+    matrix[sec] = {
+      lt1m: Number.isFinite(Number(row.pct_lt1m)) ? Number(row.pct_lt1m) : DEFAULT_TENURE_PCT.lt1m,
+      '1_3m': Number.isFinite(Number(row.pct_1_3m)) ? Number(row.pct_1_3m) : DEFAULT_TENURE_PCT['1_3m'],
+      '4_6m': Number.isFinite(Number(row.pct_4_6m)) ? Number(row.pct_4_6m) : DEFAULT_TENURE_PCT['4_6m'],
+      '6_12m': Number.isFinite(Number(row.pct_6_12m)) ? Number(row.pct_6_12m) : DEFAULT_TENURE_PCT['6_12m'],
+      gt1y: Number.isFinite(Number(row.pct_gt1y)) ? Number(row.pct_gt1y) : DEFAULT_TENURE_PCT.gt1y
+    };
+    const v = Number(row.version) || 1;
+    if (v > maxVersion) maxVersion = v;
+    if (row.updated_at && (!latestUpdatedAt || row.updated_at > latestUpdatedAt)) {
+      latestUpdatedAt = row.updated_at;
+      latestUpdatedBy = row.updated_by || latestUpdatedBy;
+    }
+  });
+
+  return {
+    exists: Object.keys(main).length > 0 || Object.keys(matrix).length > 0,
+    line: canonLine,
+    main,
+    matrix,
+    version: maxVersion,
+    updatedAtIso: latestUpdatedAt,
+    updatedBy: latestUpdatedBy
+  };
+}
+
+async function fetchLineTarget(line) {
+  const canon = canonicalLineName(line);
+  if (!CANONICAL_LINES.includes(canon)) return null;
+  const supabase = getSupabaseClient();
+  if (!supabase) return null;
+  const { tables } = getRuntimeConfig();
+
+  const { data, error } = await supabase
+    .from(tables.lineTargets)
+    .select('*')
+    .eq('line', canon)
+    .order('section', { ascending: true });
+
+  if (error) {
+    throw formatSupabaseError(error, `fetchLineTarget:${canon}`);
+  }
+
+  return mapLineTargetRowsToConfig(canon, data || []);
+}
+
+async function fetchAllLineTargets() {
+  const supabase = getSupabaseClient();
+  if (!supabase) return {};
+  const { tables } = getRuntimeConfig();
+
+  const { data, error } = await supabase
+    .from(tables.lineTargets)
+    .select('*')
+    .order('line', { ascending: true })
+    .order('section', { ascending: true });
+
+  if (error) {
+    throw formatSupabaseError(error, 'fetchAllLineTargets');
+  }
+
+  const rowsByLine = new Map();
+  (data || []).forEach((row) => {
+    const canon = canonicalLineName(row.line);
+    if (!canon) return;
+    if (!rowsByLine.has(canon)) rowsByLine.set(canon, []);
+    rowsByLine.get(canon).push(row);
+  });
+
+  const out = {};
+  CANONICAL_LINES.forEach((line) => {
+    const parsed = mapLineTargetRowsToConfig(line, rowsByLine.get(line) || []);
+    if (parsed.exists) {
+      out[line] = parsed;
+    }
+  });
+  return out;
+}
+
+async function saveLineTarget(line, cfg, meta) {
+  const canon = canonicalLineName(line);
+  if (!CANONICAL_LINES.includes(canon)) {
+    throw new Error(`Line tidak valid untuk target server: ${line}`);
+  }
+  const supabase = getSupabaseClient();
+  if (!supabase) throw createUnconfiguredError();
+  const { tables } = getRuntimeConfig();
+
+  const cleanMain = sanitizeMainMap(cfg && cfg.main);
+  const cleanMatrix = sanitizeMatrixMap(cfg && cfg.matrix);
+  const allSections = Array.from(new Set([...Object.keys(cleanMain), ...Object.keys(cleanMatrix)]));
+
+  const updatedByRaw = (meta && meta.updatedBy) ? String(meta.updatedBy) : 'Monitoring Line';
+  const updatedBy = updatedByRaw.trim().slice(0, 80) || 'Monitoring Line';
+
+  const { data: existingRows } = await supabase
+    .from(tables.lineTargets)
+    .select('section, version')
+    .eq('line', canon);
+
+  let maxPrevVersion = 0;
+  const existingSections = [];
+  (existingRows || []).forEach((r) => {
+    if (r.section) existingSections.push(String(r.section));
+    const v = Number(r.version) || 0;
+    if (v > maxPrevVersion) maxPrevVersion = v;
+  });
+
+  const nextVersion = maxPrevVersion + 1;
+  const rowsToUpsert = allSections.map((sec) => {
+    const m = cleanMain[sec] || { output: 0, wos: 0 };
+    const mat = cleanMatrix[sec] || {};
+    return {
+      line: canon,
+      section: sec,
+      target_output: Number.isFinite(Number(m.output)) ? Number(m.output) : 0,
+      target_wos: Number.isFinite(Number(m.wos)) ? Number(m.wos) : 0,
+      pct_lt1m: mat.lt1m !== undefined ? Number(mat.lt1m) : DEFAULT_TENURE_PCT.lt1m,
+      pct_1_3m: mat['1_3m'] !== undefined ? Number(mat['1_3m']) : DEFAULT_TENURE_PCT['1_3m'],
+      pct_4_6m: mat['4_6m'] !== undefined ? Number(mat['4_6m']) : DEFAULT_TENURE_PCT['4_6m'],
+      pct_6_12m: mat['6_12m'] !== undefined ? Number(mat['6_12m']) : DEFAULT_TENURE_PCT['6_12m'],
+      pct_gt1y: mat.gt1y !== undefined ? Number(mat.gt1y) : DEFAULT_TENURE_PCT.gt1y,
+      version: nextVersion,
+      updated_by: updatedBy
+    };
+  });
+
+  if (rowsToUpsert.length > 0) {
+    const { error: upsertErr } = await supabase
+      .from(tables.lineTargets)
+      .upsert(rowsToUpsert, { onConflict: 'line,section' });
+    if (upsertErr) {
+      throw formatSupabaseError(upsertErr, `saveLineTarget:${canon}`);
+    }
+  }
+
+  const activeSecSet = new Set(allSections);
+  const removedSections = existingSections.filter((s) => !activeSecSet.has(s));
+  if (removedSections.length > 0) {
+    await supabase
+      .from(tables.lineTargets)
+      .delete()
+      .eq('line', canon)
+      .in('section', removedSections);
+  }
+
+  return {
+    ok: true,
+    line: canon,
+    main: cleanMain,
+    matrix: cleanMatrix,
+    version: nextVersion,
+    updatedBy
+  };
+}
+
+/* ============================================================================
+ * 5. UNIFIED QUERY & MUTATION ROUTER (DROP-IN FOR LEGACY gsheetGet / gsheetPost)
+ * ============================================================================ */
+async function executeQuery(_target, params) {
+  const p = params || {};
+  const action = String(p.action || '').trim();
+
+  if (action === 'getManpower') {
+    const data = await fetchMasterManpower();
+    return { ok: true, status: 'success', data };
+  }
+
+  if (action === 'getAttendance') {
+    return fetchAttendanceMonth(p.line, p.year, p.month);
+  }
+
+  if (action === 'getAchievements') {
+    return fetchAchievementsMonth(p.line, p.year, p.month);
+  }
+
+  throw new Error(`Action query Supabase tidak dikenali: ${action || '(kosong)'}`);
+}
+
+async function executeMutation(target, payload) {
+  const body = payload || {};
+  const action = String(body.action || '').trim();
+
+  if (action === 'overwriteMaster') {
+    return overwriteMasterManpower(body.data || [], body.nikHistory || {});
+  }
+
+  if (action === 'saveBatchAttendance' || body.altAction === 'saveAttendance' || (target === 'abs' && Array.isArray(body.entries))) {
+    return saveBatchAttendance(body);
+  }
+
+  if (action === 'saveBatchAchievements' || body.altAction === 'saveAchievements' || (target === 'ach' && Array.isArray(body.records))) {
+    return saveBatchAchievements(body);
+  }
+
+  throw new Error(`Action mutasi Supabase tidak dikenali: ${action || target}`);
+}
+
+/* ============================================================================
+ * 6. SUPABASE REALTIME SUBSCRIPTIONS (postgres_changes + AUTO FALLBACK REFRESH)
+ * ============================================================================ */
+function subscribeLineTarget(line, onUpdate, onError) {
+  const canon = canonicalLineName(line);
+  if (!CANONICAL_LINES.includes(canon)) return () => {};
+  const supabase = getSupabaseClient();
+  if (!supabase) return () => {};
+  const { tables } = getRuntimeConfig();
+
+  let disposed = false;
+  let debounceTimer = null;
+
+  const pullAndEmit = async () => {
+    if (disposed) return;
+    try {
+      const parsed = await fetchLineTarget(canon);
+      if (!disposed && parsed && typeof onUpdate === 'function') {
+        onUpdate({ ...parsed, fromCache: false, hasPendingWrites: false });
+      }
+    } catch (err) {
+      if (!disposed && typeof onError === 'function') {
+        onError(err);
+      }
+    }
+  };
+
+  // Initial fetch
+  pullAndEmit();
+
+  const channelName = `realtime_line_targets_${canon.replace(/\s+/g, '_')}_${Date.now().toString(36)}`;
+  const channel = supabase
+    .channel(channelName)
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: tables.lineTargets,
+        filter: `line=eq.${canon}`
+      },
+      () => {
+        if (disposed) return;
+        if (debounceTimer) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(pullAndEmit, 160);
+      }
+    )
+    .subscribe((status, err) => {
+      if (disposed) return;
+      if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+        if (typeof onError === 'function' && err) onError(err);
+        setTimeout(pullAndEmit, 2500);
+      }
+    });
+
+  return () => {
+    disposed = true;
+    if (debounceTimer) clearTimeout(debounceTimer);
+    try {
+      supabase.removeChannel(channel);
+    } catch (_e) { /* ignore */ }
+  };
+}
+
+function subscribeAllLineTargets(onLineUpdate, onError) {
+  const supabase = getSupabaseClient();
+  if (!supabase) return () => {};
+  const { tables } = getRuntimeConfig();
+
+  let disposed = false;
+  const pendingLines = new Set();
+  let debounceTimer = null;
+
+  const flushLines = async () => {
+    if (disposed || pendingLines.size === 0) return;
+    const lines = Array.from(pendingLines);
+    pendingLines.clear();
+    for (const canon of lines) {
+      try {
+        const parsed = await fetchLineTarget(canon);
+        if (!disposed && parsed && typeof onLineUpdate === 'function') {
+          onLineUpdate(parsed);
+        }
+      } catch (err) {
+        if (!disposed && typeof onError === 'function') onError(err);
+      }
+    }
+  };
+
+  const channelName = `realtime_all_line_targets_${Date.now().toString(36)}`;
+  const channel = supabase
+    .channel(channelName)
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: tables.lineTargets
+      },
+      (payload) => {
+        if (disposed) return;
+        const rawLine = (payload?.new && payload.new.line) || (payload?.old && payload.old.line);
+        const canon = canonicalLineName(rawLine);
+        if (canon && CANONICAL_LINES.includes(canon)) {
+          pendingLines.add(canon);
+        } else {
+          CANONICAL_LINES.forEach((l) => pendingLines.add(l));
+        }
+        if (debounceTimer) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(flushLines, 200);
+      }
+    )
+    .subscribe((status, err) => {
+      if (disposed) return;
+      if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+        if (typeof onError === 'function' && err) onError(err);
+      }
+    });
+
+  return () => {
+    disposed = true;
+    if (debounceTimer) clearTimeout(debounceTimer);
+    try {
+      supabase.removeChannel(channel);
+    } catch (_e) { /* ignore */ }
+  };
+}
+
+/**
+ * Subscribes to Supabase Realtime `postgres_changes` on manpower, attendance_records,
+ * and achievement_records with automatic fallback refresh if the connection drops.
+ */
+function subscribeRealtimeTables(options) {
+  const opts = options || {};
+  const supabase = getSupabaseClient();
+  if (!supabase) return { stop: () => {}, isActive: false };
+
+  const { tables } = getRuntimeConfig();
+  const canonLine = opts.line ? (canonicalLineName(opts.line) || opts.line) : '';
+  const onTableChange = typeof opts.onTableChange === 'function' ? opts.onTableChange : () => {};
+  const onReconnect = typeof opts.onReconnect === 'function' ? opts.onReconnect : () => {};
+
+  let disposed = false;
+  let hadDisconnect = false;
+  let debounceTimer = null;
+  const changedKinds = new Set();
+
+  const flushChanges = () => {
+    if (disposed || changedKinds.size === 0) return;
+    const batch = Array.from(changedKinds);
+    changedKinds.clear();
+    onTableChange({
+      kinds: batch,
+      line: canonLine,
+      masterChanged: batch.includes('manpower'),
+      absChanged: batch.includes('attendance'),
+      achChanged: batch.includes('achievements')
+    });
+  };
+
+  const queueKind = (kind) => {
+    if (disposed) return;
+    changedKinds.add(kind);
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(flushChanges, 220);
+  };
+
+  const channelName = `realtime_prod_${(canonLine || 'global').replace(/\s+/g, '_')}_${Date.now().toString(36)}`;
+  let channel = supabase.channel(channelName);
+
+  channel = channel.on(
+    'postgres_changes',
+    { event: '*', schema: 'public', table: tables.manpower },
+    () => queueKind('manpower')
+  );
+
+  const lineFilter = canonLine ? `line=eq.${canonLine}` : undefined;
+
+  channel = channel.on(
+    'postgres_changes',
+    lineFilter
+      ? { event: '*', schema: 'public', table: tables.attendance, filter: lineFilter }
+      : { event: '*', schema: 'public', table: tables.attendance },
+    () => queueKind('attendance')
+  );
+
+  channel = channel.on(
+    'postgres_changes',
+    lineFilter
+      ? { event: '*', schema: 'public', table: tables.achievements, filter: lineFilter }
+      : { event: '*', schema: 'public', table: tables.achievements },
+    () => queueKind('achievements')
+  );
+
+  channel.subscribe((status) => {
+    if (disposed) return;
+    if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+      hadDisconnect = true;
+    } else if (status === 'SUBSCRIBED' && hadDisconnect) {
+      hadDisconnect = false;
+      onReconnect();
+    }
+  });
+
+  return {
+    isActive: true,
+    stop: () => {
+      disposed = true;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      try {
+        supabase.removeChannel(channel);
+      } catch (_e) { /* ignore */ }
+    }
+  };
+}
+
+async function testConnection() {
+  if (!isSupabaseConfigured()) {
+    return { ok: false, configured: false, reason: 'Kredensial Supabase masih menggunakan placeholder di config.js.' };
+  }
+  const supabase = getSupabaseClient();
+  const { tables } = getRuntimeConfig();
+  try {
+    const { error } = await supabase.from(tables.lineTargets).select('line').limit(1);
+    if (error) {
+      return { ok: false, configured: true, error: error.message };
+    }
+    return { ok: true, configured: true };
+  } catch (err) {
+    return { ok: false, configured: true, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+const SupabaseSyncApi = {
+  CANONICAL_LINES,
+  canonicalLineName,
+  isSupabaseConfigured,
+  getSupabaseClient,
+  fetchMasterManpower,
+  overwriteMasterManpower,
+  fetchAttendanceMonth,
+  saveBatchAttendance,
+  fetchAchievementsMonth,
+  saveBatchAchievements,
+  fetchLineTarget,
+  fetchAllLineTargets,
+  saveLineTarget,
+  subscribeLineTarget,
+  subscribeAllLineTargets,
+  subscribeRealtimeTables,
+  executeQuery,
+  executeMutation,
+  testConnection
+};
+
+if (typeof window !== 'undefined') {
+  window.SupabaseSync = SupabaseSyncApi;
+  // Backward-compatible alias so any module referencing FirebaseTargetSync works seamlessly
+  window.FirebaseTargetSync = SupabaseSyncApi;
+}
+
+export default SupabaseSyncApi;

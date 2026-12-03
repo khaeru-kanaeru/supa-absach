@@ -1,0 +1,77 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidLineId(lineId) {
+      return isValidId(lineId) && lineId in [
+        'ACCESSORIES',
+        'CAT',
+        'CRIMPING',
+        'CUTTING',
+        'JOINTING',
+        'MVVS',
+        'SMV',
+        'WIRE_COLLECT'
+      ];
+    }
+
+    function expectedLineNameForId(lineId) {
+      return lineId == 'WIRE_COLLECT' ? 'WIRE COLLECT' : lineId;
+    }
+
+    function isValidLineTarget(data, lineId) {
+      return data.keys().hasAll(['line', 'main', 'matrix', 'updatedAt', 'version'])
+        && data.keys().hasOnly(['line', 'main', 'matrix', 'updatedAt', 'updatedBy', 'version'])
+        && data.line is string
+        && data.line.size() >= 2
+        && data.line.size() <= 32
+        && data.line == expectedLineNameForId(lineId)
+        && data.main is map
+        && data.main.size() <= 100
+        && data.matrix is map
+        && data.matrix.size() <= 100
+        && data.updatedAt is timestamp
+        && data.version is number
+        && data.version >= 1
+        && (!data.keys().hasAny(['updatedBy']) || (data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 80));
+    }
+
+    // Startup connectivity check document
+    match /test/{docId} {
+      allow get: if isValidId(docId) && docId == 'connection';
+      allow list, write: if false;
+    }
+
+    // Shared Line Target configuration across all devices
+    match /line_targets/{lineId} {
+      allow get: if isValidLineId(lineId);
+      allow list: if false;
+      allow create: if isValidLineId(lineId)
+        && isValidLineTarget(incoming(), lineId)
+        && incoming().updatedAt == request.time;
+      allow update: if isValidLineId(lineId)
+        && isValidLineTarget(incoming(), lineId)
+        && incoming().updatedAt == request.time
+        && incoming().line == existing().line
+        && incoming().diff(existing()).affectedKeys().hasOnly(['main', 'matrix', 'updatedAt', 'updatedBy', 'version']);
+      allow delete: if false;
+    }
+  }
+}

@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Monitoring Achievements — Line WIRE COLLECT</title>
+  <meta name="description" content="Sistem monitoring achievement produksi Line WIRE COLLECT dengan Target Proses, Matrix Masa Kerja, grafik interaktif, dan dossier per manpower.">
+  <link rel="stylesheet" href="../assets/css/styles.css">
+</head>
+<body class="theme-ach">
+  <script src="../config.js"></script>
+  <script>
+    window.APP_CONFIG = {
+      line: 'WIRE COLLECT',
+      scriptUrl: (window.MONITORING_CONFIG && window.MONITORING_CONFIG.supabaseUrl) || ''
+    };
+  </script>
+  <script src="../assets/js/firebase-sync.bundle.js"></script>
+  <script src="../assets/js/common.js"></script>
+  <script src="../assets/js/achievement.js"></script>
+</body>
+</html>

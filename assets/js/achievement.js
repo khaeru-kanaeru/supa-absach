@@ -1,0 +1,3638 @@
+(function () {
+  'use strict';
+
+  const C = window.MonitoringCommon;
+  const CFG = window.APP_CONFIG || {
+    line: 'ACCESSORIES',
+    scriptUrl: ''
+  };
+
+  const ACTIVE_LINE = CFG.line;
+  const SCRIPT_URL = (window.MONITORING_CONFIG && window.MONITORING_CONFIG.supabaseUrl) || CFG.scriptUrl || C.DEFAULT_GSHEET_ACH_URL;
+  const STORE_PREFIX = 'achievements';
+  const URL_PARAMS = new URLSearchParams(window.location.search);
+  const APP_MODE = URL_PARAMS.get('mode') === 'leader' ? 'leader' : 'line';
+  const IS_LEADER = APP_MODE === 'leader';
+  const IS_EMBEDDED = URL_PARAMS.get('embedded') === '1';
+  const IS_WIRE_COLLECT = C.canonicalLineName(ACTIVE_LINE) === 'WIRE COLLECT';
+  const WC_SHIFT_ROWS = [
+    { nik: 'WC_SHIFT_A', mpId: 'WC_SHIFT_A', name: 'Wire Collect Shift A', section: 'WIRE COLLECT', shift: 'Shift A', line: 'WIRE COLLECT', proses: 'DIRECT', joinDate: '', isVirtualShift: true },
+    { nik: 'WC_SHIFT_B', mpId: 'WC_SHIFT_B', name: 'Wire Collect Shift B', section: 'WIRE COLLECT', shift: 'Shift B', line: 'WIRE COLLECT', proses: 'DIRECT', joinDate: '', isVirtualShift: true }
+  ];
+  const syncedAttMonths = new Set();
+
+  let currentMetric = IS_WIRE_COLLECT ? 'OUTPUT' : 'ALL';
+  let currentShift = 'ALL'; // Default All Shift
+  let currentYear = new Date().getFullYear();
+  let currentMonth = new Date().getMonth() + 1;
+  let pickerYear = currentYear;
+  let activeView = 'grid';
+  let activeTargetSubTab = 'main';
+
+  let masterManpowerPool = [];
+  let lineManpowerList = [];
+  let monthDataCache = {}; // { 'YYYY_MM': { OUTPUT: {}, WOS: {}, DOWNTIME: {}, STATUS: {} } }
+  let pendingDeleteNik = null;
+
+  // Target Proses Config: { main: { [section]: { output: num, wos: num } }, matrix: { [section]: { lt1m, 1_3m, 4_6m, 6_12m, gt1y } } }
+  let targetConfig = { main: {}, matrix: {} };
+
+  // Input / CC State
+  let inputModeType = 'HKW';
+  let ccSelectedNiks = new Set();
+  let ccSourceTab = 'line';
+  let activeDossierMp = null;
+  let pendingGridEntrance = true;
+  let lastRenderedMpCount = 0;
+  let gridAnimTimer = null;
+
+  /* ================= STORAGE & HELPERS ================= */
+  function emptyMonthObj() {
+    return { OUTPUT: {}, WOS: {}, DOWNTIME: {}, STATUS: {} };
+  }
+
+  function getMonthKey(y, m) {
+    return `${y}_${C.pad2(m)}`;
+  }
+
+  function getMonthData(y, m) {
+    const mk = getMonthKey(y, m);
+    if (!monthDataCache[mk]) {
+      const loaded = C.loadMonthStore(STORE_PREFIX, ACTIVE_LINE, y, m, emptyMonthObj);
+      monthDataCache[mk] = {
+        OUTPUT: loaded.OUTPUT || {},
+        WOS: loaded.WOS || {},
+        DOWNTIME: loaded.DOWNTIME || {},
+        STATUS: loaded.STATUS || {}
+      };
+    }
+    return monthDataCache[mk];
+  }
+
+  function notifyParent(payload) {
+    if (C && typeof C.isSameOriginParent === 'function' ? C.isSameOriginParent() : (window.parent && window.parent !== window)) {
+      try {
+        const targetOrigin = (window.location.origin && window.location.origin !== 'null') ? window.location.origin : '*';
+        window.parent.postMessage(payload, targetOrigin);
+      } catch (_e) { /* ignore */ }
+    }
+  }
+
+  function findMpByNik(list, nik) {
+    if (!nik || !Array.isArray(list)) return null;
+    const exact = list.find(m => m && m.nik === nik);
+    if (exact) return exact;
+    const norm = C.normalizeNikKey(nik);
+    if (!norm) return null;
+    return list.find(m => m && C.normalizeNikKey(m.nik) === norm) || null;
+  }
+
+  function saveMonthData(y, m) {
+    const mk = getMonthKey(y, m);
+    C.saveMonthStore(STORE_PREFIX, ACTIVE_LINE, y, m, monthDataCache[mk] || emptyMonthObj());
+  }
+
+  function getMetricVal(metric, mp, y, m, d) {
+    const data = getMonthData(y, m);
+    const val = C.resolveMpDayValue(data[metric], mp, d);
+    return val === '' ? undefined : val;
+  }
+
+  function isDayLibur(mp, y, m, d) {
+    const data = getMonthData(y, m);
+    return C.resolveMpDayValue(data.STATUS, mp, d) === 'LIBUR';
+  }
+
+  function setDayValues(nik, y, m, d, outVal, wosVal, dtVal, liburFlag) {
+    const data = getMonthData(y, m);
+    ['OUTPUT', 'WOS', 'DOWNTIME', 'STATUS'].forEach(k => {
+      if (!data[k][nik]) data[k][nik] = {};
+    });
+
+    if (liburFlag) {
+      data.STATUS[nik][d] = 'LIBUR';
+      delete data.OUTPUT[nik][d];
+      delete data.WOS[nik][d];
+      delete data.DOWNTIME[nik][d];
+      return;
+    }
+
+    delete data.STATUS[nik][d];
+    if (outVal === '' || outVal === null || outVal === undefined) delete data.OUTPUT[nik][d];
+    else data.OUTPUT[nik][d] = Number(outVal);
+
+    if (wosVal === '' || wosVal === null || wosVal === undefined) delete data.WOS[nik][d];
+    else data.WOS[nik][d] = Number(wosVal);
+
+    if (dtVal === '' || dtVal === null || dtVal === undefined) delete data.DOWNTIME[nik][d];
+    else data.DOWNTIME[nik][d] = Number(dtVal);
+  }
+
+  function loadTargetConfig() {
+    try {
+      const raw = C.safeGetItem(`target_proses_${ACTIVE_LINE}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        targetConfig = { main: parsed.main || {}, matrix: parsed.matrix || {} };
+      }
+    } catch (e) {
+      targetConfig = { main: {}, matrix: {} };
+    }
+  }
+
+  function saveTargetConfig() {
+    try {
+      C.safeSetItem(`target_proses_${ACTIVE_LINE}`, JSON.stringify(targetConfig));
+    } catch (e) { /* ignore */ }
+  }
+
+  function applyCloudTargetConfig(nextCfg, skipParentNotify) {
+    if (!nextCfg || typeof nextCfg !== 'object') return;
+    targetConfig = {
+      main: (nextCfg.main && typeof nextCfg.main === 'object') ? nextCfg.main : {},
+      matrix: (nextCfg.matrix && typeof nextCfg.matrix === 'object') ? nextCfg.matrix : {}
+    };
+    saveTargetConfig();
+    if (!skipParentNotify) {
+      notifyParent({ type: 'targetConfigUpdated', sourceModule: 'ach', line: ACTIVE_LINE, targetConfig, fromCloud: true });
+    }
+    if (document.getElementById('targetMainReadonlyBody')) {
+      renderTargetViews();
+      renderTable();
+      if (activeView === 'charts') renderDashboardCharts();
+      if (activeView === 'dossier') renderDossierTable();
+    }
+  }
+
+  async function syncTargetConfigToCloud(actionLabel) {
+    if (!C || typeof C.saveLineTargetConfig !== 'function') {
+      saveTargetConfig();
+      return { ok: true, localOnly: true };
+    }
+    return C.saveLineTargetConfig(ACTIVE_LINE, targetConfig, {
+      updatedBy: actionLabel || `Achievement (${ACTIVE_LINE})`
+    });
+  }
+
+  function getAllSections() {
+    const set = new Set();
+    lineManpowerList.forEach(mp => { if (mp.section && mp.section !== '-') set.add(mp.section); });
+    Object.keys(targetConfig.main || {}).forEach(s => { if (s && s !== '-') set.add(s); });
+    Object.keys(targetConfig.matrix || {}).forEach(s => { if (s && s !== '-') set.add(s); });
+    return Array.from(set).sort();
+  }
+
+  function getSectionMainTarget(section) {
+    const t = targetConfig.main[section];
+    return {
+      output: t && Number(t.output) > 0 ? Number(t.output) : 0,
+      wos: t && Number(t.wos) > 0 ? Number(t.wos) : 0
+    };
+  }
+
+  function getSectionMatrixRow(section) {
+    const row = targetConfig.matrix[section] || {};
+    const out = {};
+    C.TENURE_BUCKETS.forEach(b => {
+      out[b.key] = row[b.key] !== undefined && row[b.key] !== '' ? Number(row[b.key]) : b.defaultPct;
+    });
+    return out;
+  }
+
+  function getEffectiveTargetForMp(mp) {
+    const sec = mp.section || '-';
+    const base = getSectionMainTarget(sec);
+    const tenure = C.calculateTenure(mp.joinDate);
+    const matrixRow = getSectionMatrixRow(sec);
+    const factorPct = matrixRow[tenure.bucketKey] ?? 100;
+    const factor = factorPct / 100;
+
+    return {
+      section: sec,
+      tenure,
+      factorPct,
+      baseOutput: base.output,
+      baseWos: base.wos,
+      effOutput: base.output > 0 ? Math.round(base.output * factor) : 0,
+      effWos: base.wos > 0 ? Math.round(base.wos * factor) : 0
+    };
+  }
+
+  function getAttainmentClass(actual, effTarget) {
+    if (actual === undefined || actual === '' || !effTarget || effTarget <= 0) return '';
+    const pct = (Number(actual) / effTarget) * 100;
+    if (pct >= 91) return 'ach-green';
+    if (pct >= 71) return 'ach-orange';
+    return 'ach-red';
+  }
+
+  function getAttainmentColorHex(pct) {
+    if (pct === null) return '#64748b';
+    if (pct >= 91) return '#15803d';
+    if (pct >= 71) return '#c2410c';
+    return '#b91c1c';
+  }
+
+  function getCcPersistKey(dateVal) {
+    return `cc_sel_ach_${ACTIVE_LINE}_${dateVal}`;
+  }
+
+  function loadCcSelection(dateVal) {
+    try {
+      const raw = C.safeGetItem(getCcPersistKey(dateVal));
+      if (raw) {
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) return new Set(arr);
+      }
+    } catch (e) { /* ignore */ }
+    return new Set();
+  }
+
+  function saveCcSelection(dateVal) {
+    try {
+      C.safeSetItem(getCcPersistKey(dateVal), JSON.stringify(Array.from(ccSelectedNiks)));
+    } catch (e) { /* ignore */ }
+  }
+
+  function getActiveManpower() {
+    const q = (document.getElementById('searchInput')?.value || '').trim().toLowerCase();
+    if (IS_WIRE_COLLECT) {
+      return WC_SHIFT_ROWS.filter(row => {
+        if (currentShift !== 'ALL' && row.shift !== currentShift) return false;
+        if (q && !`${row.name} ${row.shift}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+    }
+    return lineManpowerList.filter(mp => {
+      if (!C.matchesShiftFilter(mp.shift, currentShift)) return false;
+      if (q && !`${mp.name} ${mp.nik} ${mp.section || ''}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }
+
+  /* ================= BUILD APP DOM ================= */
+  function buildAppDom() {
+    document.body.className = 'theme-ach';
+    const lineCode = C.getLineCode(ACTIVE_LINE);
+    const modeQs = IS_LEADER ? '?mode=leader' : '';
+
+    document.body.innerHTML = `
+      ${!IS_EMBEDDED ? `
+        <header class="app-header">
+          <div class="header-brand">
+            <div class="brand-badge" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
+            </div>
+            <div class="brand-titles">
+              <h1 class="brand-title">LINE ${C.escapeHtml(ACTIVE_LINE)}</h1>
+              <p class="brand-sub" id="lineHeaderBadge">Achievement Monitoring${IS_LEADER ? ' · View Only' : ''}</p>
+            </div>
+          </div>
+
+          <div class="header-center">
+            <div class="module-switch" role="tablist" aria-label="Pilih Modul">
+              <a href="${C.appUrl(`line.html?line=${lineCode}&module=abs${IS_LEADER ? '&mode=leader' : ''}`)}" class="module-switch-btn" title="Beralih ke Absensi Line ${C.escapeHtml(ACTIVE_LINE)}">Absensi</a>
+              <span class="module-switch-btn active-ach" aria-current="page">Achievements</span>
+            </div>
+            <nav class="nav-tabs" aria-label="Tampilan">
+              <button type="button" class="nav-tab active" data-view="grid" id="tabBtnGrid">Sheet Grid</button>
+              <button type="button" class="nav-tab" data-view="charts" id="tabBtnCharts">Insights &amp; Grafik</button>
+              <button type="button" class="nav-tab" data-view="dossier" id="tabBtnDossier">Dossier MP</button>
+              <button type="button" class="nav-tab" data-view="target" id="tabBtnTarget">Target Proses</button>
+            </nav>
+          </div>
+
+          <div class="header-right">
+            <button type="button" class="btn btn-sm" id="btnForceRefreshLine" title="Force Refresh: Tarik paksa data terbaru langsung dari Google Sheets (abaikan cache sesi)">
+              ${C.ICONS.refresh}
+              <span>Force Refresh</span>
+            </button>
+            ${IS_LEADER
+              ? `<span class="badge-viewonly" title="Akses Leader hanya lihat">View Only</span>`
+              : `<button type="button" class="btn btn-sm" id="btnOpenMpMgmt">${C.ICONS.users}<span>Manajemen MP</span></button>`
+            }
+          </div>
+        </header>
+      ` : ''}
+
+      <section class="app-toolbar" id="mainToolbar">
+        <div class="toolbar-group">
+          ${IS_WIRE_COLLECT ? `
+            <div class="segmented" id="metricSegmented">
+              <button type="button" class="seg-btn active" data-metric="OUTPUT">Output Per Shift</button>
+            </div>
+          ` : `
+            <div class="segmented" id="metricSegmented">
+              <button type="button" class="seg-btn active" data-metric="ALL">ALL</button>
+              <button type="button" class="seg-btn" data-metric="OUTPUT">Output</button>
+              <button type="button" class="seg-btn" data-metric="WOS">WOS</button>
+              <button type="button" class="seg-btn" data-metric="DOWNTIME">Downtime</button>
+            </div>
+          `}
+
+          <span class="toolbar-divider"></span>
+
+          <select id="shiftFilter" class="ctrl-select" aria-label="Filter Shift">
+            <option value="ALL" selected>All Shift</option>
+            <option value="Shift A">Shift A</option>
+            <option value="Shift B">Shift B</option>
+            ${IS_WIRE_COLLECT ? '' : '<option value="Non-shift">Non-shift</option>'}
+          </select>
+
+          <div class="month-picker-wrap" id="monthPickerWrapper">
+            <button type="button" class="btn" id="monthPickerBtn">
+              ${C.ICONS.calendar}
+              <span id="monthPickerLabel">${C.MONTH_LABELS[currentMonth - 1]} ${currentYear}</span>
+            </button>
+            <div class="month-popover hidden" id="monthPickerPopover">
+              <div class="month-popover-head">
+                <button type="button" class="month-year-btn" id="btnPrevYear">${C.ICONS.chevronLeft}</button>
+                <span class="month-year-label mono" id="pickerYearDisplay">${currentYear}</span>
+                <button type="button" class="month-year-btn" id="btnNextYear">${C.ICONS.chevronRight}</button>
+              </div>
+              <div class="month-grid" id="monthGridContainer"></div>
+            </div>
+          </div>
+
+          <div class="search-box">
+            ${C.ICONS.search}
+            <input type="text" id="searchInput" class="ctrl-input" placeholder="Cari MP..." title="Cari NIK, Nama, atau Section">
+          </div>
+        </div>
+
+        <div class="toolbar-group toolbar-actions">
+          <button type="button" class="btn btn-icon-only" id="btnExportCsv" title="Ekspor CSV" aria-label="Ekspor CSV">${C.ICONS.excel}</button>
+          ${!IS_LEADER ? `
+            <span class="toolbar-divider"></span>
+            <button type="button" class="btn btn-secondary" id="btnOpenBulkEdit" title="Edit Achievement">${C.ICONS.edit}<span>Edit</span></button>
+            <button type="button" class="btn btn-primary" id="btnOpenInputChoice" title="Input Achievement">${C.ICONS.plus}<span>Input</span></button>
+          ` : ''}
+        </div>
+      </section>
+
+      <!-- VIEW 1: SHEET GRID -->
+      <main class="view-pane" id="viewGrid">
+        <div class="view-scroll custom-scroll" id="gridScrollContainer">
+          <table class="sheet-table" id="achievementTable">
+            <thead id="tableHeader"></thead>
+            <tbody id="tableBody"></tbody>
+            <tfoot id="tableFooter"></tfoot>
+          </table>
+          <div id="gridEmptyState" class="empty-state hidden">
+            <div class="empty-state-title">Belum ada data Manpower DIRECT di Line ${C.escapeHtml(ACTIVE_LINE)}</div>
+            <div class="empty-state-desc">${IS_LEADER
+              ? 'Belum ada data achievement atau daftar manpower yang tercatat untuk line ini.'
+              : 'Data manpower sedang dimuat atau belum tersedia di line ini. Gunakan Manajemen MP untuk menambah operator.'}</div>
+          </div>
+        </div>
+
+        <button type="button" class="floating-today-btn is-hidden" id="floatingTodayBtn" title="Geser ke tanggal hari ini">
+          ${C.ICONS.today}
+          <span>Today</span>
+        </button>
+
+        <footer class="status-footer">
+          <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
+            <span>Total Manpower: <strong class="mono" id="footerTotalMP">0</strong></span>
+            <span style="color:#cbd5e1;">|</span>
+            <div class="legend-inline">
+              <span class="legend-item"><span class="legend-swatch" style="background:#dcfce7;border:1px solid #86efac;"></span>&ge; 91% Target</span>
+              <span class="legend-item"><span class="legend-swatch" style="background:#ffedd5;border:1px solid #fdba74;"></span>71–90% Target</span>
+              <span class="legend-item"><span class="legend-swatch" style="background:#fee2e2;border:1px solid #fca5a5;"></span>&le; 70% Target</span>
+              <span class="legend-item"><span class="legend-swatch" style="background:#f1f5f9;border:1px solid #cbd5e1;"></span>L Libur (Non-CC)</span>
+            </div>
+          </div>
+          <div style="font-size:11px;color:#64748b;">Hover sel nilai / NIK / Nama MP untuk detail</div>
+        </footer>
+      </main>
+
+      <!-- VIEW 2: INSIGHTS & GRAFIK -->
+      <main class="view-pane hidden" id="viewCharts">
+        <div class="page-scroll custom-scroll">
+          <div class="page-container">
+            <div class="kpi-grid">
+              <div class="kpi-card">
+                <span class="kpi-label">Total Output (Pcs)</span>
+                <span class="kpi-value tabular" style="color:#2563eb;" id="kpiTotalOutput">0</span>
+                <span class="kpi-sub">Akumulasi produksi fisik bulan ini</span>
+              </div>
+              <div class="kpi-card">
+                <span class="kpi-label">Total WOS (Qty)</span>
+                <span class="kpi-value tabular" style="color:#4f46e5;" id="kpiTotalWos">0</span>
+                <span class="kpi-sub">Akumulasi standar kuantitas</span>
+              </div>
+              <div class="kpi-card">
+                <span class="kpi-label">Rasio Output vs WOS</span>
+                <span class="kpi-value tabular" style="color:#059669;" id="kpiEffRatio">0%</span>
+                <span class="kpi-sub">Pencapaian terhadap standar</span>
+              </div>
+              <div class="kpi-card">
+                <span class="kpi-label">Total Downtime (Menit)</span>
+                <span class="kpi-value tabular" style="color:#dc2626;" id="kpiTotalDowntime">0</span>
+                <span class="kpi-sub">Akumulasi stop line tercatat</span>
+              </div>
+            </div>
+
+            <div class="charts-row">
+              <div class="panel-card">
+                <div class="panel-head">
+                  <div>
+                    <h3 class="panel-title">Tren Harian Output vs WOS</h3>
+                    <p class="panel-desc">Perbandingan total produksi harian terhadap WOS</p>
+                  </div>
+                </div>
+                <div class="chart-stage" id="chartOutputWos"></div>
+              </div>
+              <div class="panel-card">
+                <div class="panel-head">
+                  <div>
+                    <h3 class="panel-title">Distribusi Pencapaian Target</h3>
+                    <p class="panel-desc">Proporsi pencapaian Output (&ge;91%, 71-90%, &le;70%)</p>
+                  </div>
+                </div>
+                <div class="chart-stage" id="chartTargetDist"></div>
+              </div>
+            </div>
+
+            <div class="charts-row-equal">
+              <div class="panel-card">
+                <div class="panel-head">
+                  <div>
+                    <h3 class="panel-title">Tren Downtime Harian (Menit)</h3>
+                    <p class="panel-desc">Fluktuasi kendala harian sepanjang bulan</p>
+                  </div>
+                </div>
+                <div class="chart-stage-sm" id="chartDowntime"></div>
+              </div>
+              <div class="panel-card">
+                <div class="panel-head">
+                  <div>
+                    <h3 class="panel-title">Top 10 Output Manpower</h3>
+                    <p class="panel-desc">Peringkat akumulasi output tertinggi bulan ini</p>
+                  </div>
+                </div>
+                <div class="chart-stage-sm" id="chartTopPerformers"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </main>
+
+      <!-- VIEW 3: DOSSIER MP -->
+      <main class="view-pane hidden" id="viewDossier">
+        <div class="app-toolbar">
+          <div class="toolbar-group">
+            <div style="display:flex;align-items:center;gap:6px;">
+              <span class="field-label">Dari</span>
+              <input type="date" id="dossierStartDate" class="ctrl-date">
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <span class="field-label">Sampai</span>
+              <input type="date" id="dossierEndDate" class="ctrl-date">
+            </div>
+            <select id="dossierShiftFilter" class="ctrl-select">
+              <option value="ALL">Semua Shift</option>
+              <option value="Shift A">Shift A</option>
+              <option value="Shift B">Shift B</option>
+              <option value="Non-shift">Non-shift</option>
+            </select>
+            <select id="dossierSectionFilter" class="ctrl-select">
+              <option value="ALL">Semua Section</option>
+            </select>
+            <div class="search-box">
+              ${C.ICONS.search}
+              <input type="text" id="dossierSearch" class="ctrl-input" placeholder="Cari Manpower...">
+            </div>
+          </div>
+          <div class="toolbar-group">
+            <button type="button" class="btn btn-success" id="btnExportDossierExcel">${C.ICONS.excel}<span>Ekspor Dossier Excel (.xls)</span></button>
+          </div>
+        </div>
+
+        <div class="page-scroll custom-scroll" style="display:flex;flex-direction:column;gap:16px;">
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <span class="kpi-label">Rata-Rata Output / Hari</span>
+              <span class="kpi-value tabular" style="color:#2563eb;font-size:21px;" id="dossierDailyAvgOut">0 Pcs/Hr</span>
+              <span class="kpi-sub">Klik 2x pada nama MP untuk grafik detail</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Rata-Rata Output / Minggu</span>
+              <span class="kpi-value tabular" style="color:#4f46e5;font-size:21px;" id="dossierWeeklyAvgOut">0 Pcs/Mgg</span>
+              <span class="kpi-sub">Total produksi per minggu</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Rasio Out / WOS</span>
+              <span class="kpi-value tabular" style="color:#059669;font-size:21px;" id="dossierAchRatio">0%</span>
+              <span class="kpi-sub">Efisiensi periode terpilih</span>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Rata-Rata Downtime / Hari</span>
+              <span class="kpi-value tabular" style="color:#dc2626;font-size:21px;" id="dossierDailyAvgDt">0 Mnt/Hr</span>
+              <span class="kpi-sub">Rata-rata harian periode</span>
+            </div>
+          </div>
+
+          <div class="data-table-wrap custom-scroll">
+            <table class="data-table" id="dossierTable">
+              <thead>
+                <tr>
+                  <th class="text-center" style="width:46px;">No</th>
+                  <th>NIK</th>
+                  <th>Nama Manpower <span style="font-weight:500;color:#64748b;">(Klik 2x untuk detail)</span></th>
+                  <th>Section</th>
+                  <th>Shift</th>
+                  <th class="text-center">Hari Kerja</th>
+                  <th class="text-right">Total Output</th>
+                  <th class="text-right">Total WOS</th>
+                  <th class="text-right">Total DT</th>
+                  <th class="text-right">Rata2/Hr</th>
+                  <th class="text-right">Rata2/Mgg</th>
+                  <th class="text-right">Rata2/Bln</th>
+                  <th class="text-center">Out/WOS</th>
+                  <th class="text-center">% Target</th>
+                </tr>
+              </thead>
+              <tbody id="dossierTableBody" class="tabular"></tbody>
+            </table>
+          </div>
+        </div>
+      </main>
+
+      <!-- VIEW 4: TARGET PROSES -->
+      <main class="view-pane hidden" id="viewTarget">
+        <div class="app-toolbar">
+          <div class="toolbar-group">
+            <div class="segmented">
+              <button type="button" class="seg-btn active" id="subTabTargetMain">Target Utama per Section</button>
+              <button type="button" class="seg-btn" id="subTabTargetMatrix">Matrix % Masa Kerja</button>
+            </div>
+          </div>
+          <div class="toolbar-group">
+            ${!IS_LEADER ? `
+              <button type="button" class="btn btn-primary" id="btnOpenTargetEditModal">${C.ICONS.edit}<span>Edit Target</span></button>
+              <button type="button" class="btn btn-primary hidden" id="btnOpenMatrixEditModal">${C.ICONS.edit}<span>Edit Matrix</span></button>
+            ` : `<span class="badge-viewonly">View Only</span>`}
+          </div>
+        </div>
+
+        <div class="page-scroll custom-scroll">
+          <div class="page-container">
+            <!-- Sub-tab 1: Main Target Read-only -->
+            <div id="targetMainPanel" class="panel-card">
+              <div class="panel-head">
+                <div>
+                  <h3 class="panel-title">Target Utama Output &amp; WOS — Line ${C.escapeHtml(ACTIVE_LINE)}</h3>
+                  <p class="panel-desc">Tabel bersifat read-only. Klik tombol Edit Target di kanan atas untuk mengubah nilai per section. Warna Sheet Grid otomatis mengikuti ambang &le;70% (Merah), 71-90% (Oranye), dan &ge;91% (Hijau).</p>
+                </div>
+              </div>
+              <div class="data-table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th class="text-center" style="width:52px;">No</th>
+                      <th>Section / Proses</th>
+                      <th class="text-right">Target Output (Pcs / Hari)</th>
+                      <th class="text-right">Target WOS (Qty / Hari)</th>
+                      <th class="text-center">Jumlah MP</th>
+                    </tr>
+                  </thead>
+                  <tbody id="targetMainReadonlyBody" class="tabular"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- Sub-tab 2: Matrix % Masa Kerja Read-only -->
+            <div id="targetMatrixPanel" class="panel-card hidden">
+              <div class="panel-head">
+                <div>
+                  <h3 class="panel-title">Matrix % Pencapaian Output &amp; WOS Berdasarkan Masa Kerja</h3>
+                  <p class="panel-desc">Menyesuaikan target efektif manpower sesuai lama bekerja (dihitung dari Join Date). Tabel read-only — klik Edit Matrix untuk mengubah persentase per section.</p>
+                </div>
+              </div>
+              <div class="data-table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th class="text-center" style="width:52px;">No</th>
+                      <th>Section / Proses</th>
+                      ${C.TENURE_BUCKETS.map(b => `<th class="text-center">${C.escapeHtml(b.label)}</th>`).join('')}
+                    </tr>
+                  </thead>
+                  <tbody id="targetMatrixReadonlyBody" class="tabular"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      </main>
+
+      <!-- MODAL: EDIT TARGET UTAMA (FLOATING MODAL + ENTER FLOW) -->
+      <div class="modal-backdrop hidden" id="editTargetModal">
+        <div class="modal-card">
+          <div class="modal-header">
+            <div>
+              <h2 class="modal-title">Edit Target Utama per Section</h2>
+              <p class="modal-subtitle">Tekan Enter untuk berpindah ke kolom sebelahnya (Output &rarr; WOS &rarr; baris selanjutnya).</p>
+            </div>
+            <button type="button" class="modal-close" id="btnCloseEditTarget" aria-label="Tutup">${C.ICONS.close}</button>
+          </div>
+          <div class="modal-controls" style="justify-content:space-between;">
+            <div style="display:flex;gap:8px;align-items:center;flex:1;">
+              <input type="text" id="newSectionNameInput" class="ctrl-input" placeholder="Tambah nama section baru (opsional)...">
+              <button type="button" class="btn btn-sm" id="btnAddCustomSection">${C.ICONS.plus}<span>Tambah Section</span></button>
+            </div>
+          </div>
+          <div class="modal-body flush custom-scroll" id="editTargetTableWrap" style="max-height:54vh;"></div>
+          <div class="modal-footer">
+            <span style="font-size:11.5px;color:#64748b;">Tutup lewat tombol × di kanan atas jika tidak jadi menyimpan.</span>
+            <button type="button" class="btn btn-primary" id="btnSaveTargetMain">${C.ICONS.save}<span>Simpan Target</span></button>
+          </div>
+        </div>
+      </div>
+
+      <!-- MODAL: EDIT MATRIX MASA KERJA (FLOATING MODAL + ENTER FLOW) -->
+      <div class="modal-backdrop hidden" id="editMatrixModal">
+        <div class="modal-card modal-lg">
+          <div class="modal-header">
+            <div>
+              <h2 class="modal-title">Edit Matrix % Masa Kerja per Section</h2>
+              <p class="modal-subtitle">Isi persentase target (0–200%). Tekan Enter untuk berpindah sel ke kanan lalu baris berikutnya.</p>
+            </div>
+            <button type="button" class="modal-close" id="btnCloseEditMatrix" aria-label="Tutup">${C.ICONS.close}</button>
+          </div>
+          <div class="modal-body flush custom-scroll" id="editMatrixTableWrap" style="max-height:58vh;"></div>
+          <div class="modal-footer">
+            <span style="font-size:11.5px;color:#64748b;">Contoh: 80 berarti target efektif = 80% dari Target Utama section.</span>
+            <button type="button" class="btn btn-primary" id="btnSaveTargetMatrix">${C.ICONS.save}<span>Simpan Matrix</span></button>
+          </div>
+        </div>
+      </div>
+
+      <!-- MODAL: PILIHAN MODE INPUT (HKW vs CC) -->
+      <div class="modal-backdrop hidden" id="modeChoiceModal">
+        <div class="modal-card modal-sm">
+          <div class="modal-header">
+            <div>
+              <h2 class="modal-title">Pilih Jenis Input Achievement</h2>
+              <p class="modal-subtitle">Tentukan apakah input untuk Hari Kerja Wajib atau Lembur (CC)</p>
+            </div>
+            <button type="button" class="modal-close" id="btnCloseModeChoice" aria-label="Tutup">${C.ICONS.close}</button>
+          </div>
+          <div class="modal-body">
+            <div class="mode-choice-grid">
+              <button type="button" class="mode-choice-card" id="btnChooseHkw">
+                <span class="mode-choice-title">HKW</span>
+                <span class="mode-choice-desc">Hari Kerja Wajib normal sesuai shift penempatan manpower pada line ini.</span>
+              </button>
+              <button type="button" class="mode-choice-card" id="btnChooseCc">
+                <span class="mode-choice-title">CC (Cash Carry)</span>
+                <span class="mode-choice-desc">Lembur khusus. Pilih peserta CC terlebih dahulu; sisa MP di line berstatus Libur.</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- MODAL: PILIH PESERTA CC -->
+      <div class="modal-backdrop hidden" id="ccSelectModal">
+        <div class="modal-card">
+          <div class="modal-header">
+            <div>
+              <h2 class="modal-title">Pilih Peserta CC (Cash Carry / Lembur)</h2>
+              <p class="modal-subtitle">Pilih manpower yang masuk lembur. Sisa MP di line otomatis berstatus Libur.</p>
+            </div>
+            <button type="button" class="modal-close" id="btnCloseCcSelect" aria-label="Tutup">${C.ICONS.close}</button>
+          </div>
+
+          <div class="modal-controls">
+            <div class="field-col">
+              <label class="field-label" for="ccDateInput">Tanggal CC</label>
+              <input type="date" id="ccDateInput" class="ctrl-date">
+            </div>
+            <div class="field-col">
+              <label class="field-label">Sumber MP</label>
+              <div class="segmented">
+                <button type="button" class="seg-btn active" id="ccTabLine">Line Ini</button>
+                <button type="button" class="seg-btn" id="ccTabDb">Dari Database MP</button>
+              </div>
+            </div>
+            <div class="field-col">
+              <label class="field-label" for="ccShiftFilter">Shift</label>
+              <select id="ccShiftFilter" class="ctrl-select">
+                <option value="ALL">Semua Shift</option>
+                <option value="Shift A">Shift A</option>
+                <option value="Shift B">Shift B</option>
+                <option value="Non-shift">Non-shift</option>
+              </select>
+            </div>
+            <div class="field-col">
+              <label class="field-label" for="ccSectionFilter">Section / Proses</label>
+              <select id="ccSectionFilter" class="ctrl-select">
+                <option value="ALL">Semua Section</option>
+              </select>
+            </div>
+            <div class="field-col" style="flex:1;min-width:170px;">
+              <label class="field-label" for="ccSearchInput">Cari Nama / NIK</label>
+              <input type="text" id="ccSearchInput" class="ctrl-input" style="min-width:0;width:100%;" placeholder="Ketik nama / NIK...">
+            </div>
+          </div>
+
+          <div style="padding:10px 20px;background:#f8fafc;border-bottom:1px solid var(--border-hairline);display:flex;align-items:center;justify-content:space-between;">
+            <label class="check-label">
+              <input type="checkbox" id="ccSelectAllCheckbox">
+              <span>Pilih Semua (Daftar Tampil)</span>
+            </label>
+            <span style="font-size:12px;color:#475569;">Terpilih: <strong class="mono" id="ccSelectedCount">0</strong> MP</span>
+          </div>
+
+          <div class="modal-body flush custom-scroll" id="ccListContainer" style="max-height:46vh;"></div>
+
+          <div class="modal-footer">
+            <span style="font-size:11.5px;color:#64748b;">Pilihan tersimpan otomatis jika modal tertutup.</span>
+            <button type="button" class="btn btn-primary" id="btnConfirmCcSelection">Konfirmasi Peserta CC &rarr;</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- MODAL: INPUT ACHIEVEMENT (CLEAN EXCEL CELLS + LEAN ENTER FLOW) -->
+      <div class="modal-backdrop hidden" id="inputModal">
+        <div class="modal-card modal-lg">
+          <div class="modal-header">
+            <div>
+              <h2 class="modal-title" id="achievementModalTitle">Input Achievement Produksi</h2>
+              <p class="modal-subtitle" id="achievementModalSubtitle">Tekan Enter untuk pindah cepat: Output &rarr; WOS &rarr; DT &rarr; baris MP selanjutnya.</p>
+            </div>
+            <button type="button" class="modal-close" id="btnCloseInputModal" aria-label="Tutup">${C.ICONS.close}</button>
+          </div>
+
+          <div class="modal-controls">
+            <div class="field-col">
+              <label class="field-label" for="modalDate">Tanggal Kerja</label>
+              <input type="date" id="modalDate" class="ctrl-date">
+            </div>
+            <div class="field-col" id="modalShiftWrap">
+              <label class="field-label" for="modalShift">Shift Penempatan</label>
+              <select id="modalShift" class="ctrl-select">
+                <option value="">-- Pilih Shift --</option>
+                <option value="Shift A">Shift A</option>
+                <option value="Shift B">Shift B</option>
+                <option value="Non-shift">Non-shift</option>
+              </select>
+            </div>
+            <div class="field-col" style="flex:1;min-width:170px;">
+              <label class="field-label" for="modalSearch">Cari Manpower</label>
+              <input type="text" id="modalSearch" class="ctrl-input" style="min-width:0;width:100%;" placeholder="Ketik nama / NIK...">
+            </div>
+            <div class="field-col hidden" id="btnEditCcWrap">
+              <label class="field-label">&nbsp;</label>
+              <button type="button" class="btn btn-secondary" id="btnBackToEditCc">${C.ICONS.users}<span>Edit Peserta CC</span></button>
+            </div>
+          </div>
+
+          <div class="gatekeeper-summary-bar hidden" id="achGatekeeperBar"></div>
+
+          <div class="modal-body flush custom-scroll" id="modalMpContainer" style="max-height:54vh;"></div>
+
+          <div class="modal-footer">
+            <span style="font-size:11.5px;color:#64748b;">Gatekeeper Absensi aktif: hanya MP Hadir (H) yang dapat diisi Achievement.</span>
+            <button type="button" class="btn btn-primary" id="btnSaveAchievements">${C.ICONS.save}<span>Simpan Nilai</span></button>
+          </div>
+        </div>
+      </div>
+
+      <!-- MODAL: ISI ABSENSI CEPAT (GATEKEEPER INLINE) -->
+      <div class="modal-backdrop hidden" id="quickAttGateModal">
+        <div class="modal-card modal-lg">
+          <div class="modal-header">
+            <div>
+              <h2 class="modal-title" id="quickAttTitle">Isi Absensi (Gatekeeper Achievement)</h2>
+              <p class="modal-subtitle" id="quickAttSub">Validasi kehadiran terlebih dahulu agar MP Hadir (H) terbuka untuk input Achievement.</p>
+            </div>
+            <button type="button" class="modal-close" id="btnCloseQuickAtt" aria-label="Tutup">${C.ICONS.close}</button>
+          </div>
+          <div style="padding:10px 20px;background:#f8fafc;border-bottom:1px solid var(--border-hairline);display:flex;align-items:center;justify-content:space-between;gap:12px;">
+            <label class="check-label">
+              <input type="checkbox" id="quickAttAllHadir">
+              <span>Hadir Semua (H)</span>
+            </label>
+            <span class="mono" style="font-size:11.5px;color:#475569;" id="quickAttInfoLabel"></span>
+          </div>
+          <div class="modal-body flush custom-scroll" id="quickAttTableWrap" style="max-height:52vh;"></div>
+          <div class="modal-footer">
+            <span style="font-size:11.5px;color:#64748b;">Tutup dengan × di kanan atas untuk membatalkan.</span>
+            <button type="button" class="btn btn-success" id="btnSaveQuickAtt">${C.ICONS.save}<span>Simpan Absensi &amp; Buka Achievement</span></button>
+          </div>
+        </div>
+      </div>
+
+      <!-- MODAL: EDIT MULTI-HARI ACHIEVEMENTS (EXCEL STYLE) -->
+      <div class="modal-backdrop hidden" id="bulkEditModal">
+        <div class="modal-card modal-xl">
+          <div class="modal-header">
+            <div>
+              <h2 class="modal-title">Edit Achievement Multi-Hari (Tampilan Spreadsheet)</h2>
+              <p class="modal-subtitle">Edit nilai Output, WOS, dan Downtime untuk banyak tanggal sekaligus. Tekan Enter untuk sel berikutnya.</p>
+            </div>
+            <button type="button" class="modal-close" id="btnCloseBulkEdit" aria-label="Tutup">${C.ICONS.close}</button>
+          </div>
+
+          <div class="modal-controls">
+            <div class="field-col">
+              <label class="field-label" for="bulkStartDate">Dari Tanggal</label>
+              <input type="date" id="bulkStartDate" class="ctrl-date">
+            </div>
+            <div class="field-col">
+              <label class="field-label" for="bulkEndDate">Sampai Tanggal</label>
+              <input type="date" id="bulkEndDate" class="ctrl-date">
+            </div>
+            <div class="field-col ${IS_WIRE_COLLECT ? 'hidden' : ''}">
+              <label class="field-label" for="bulkMetricFilter">Metrik</label>
+              <select id="bulkMetricFilter" class="ctrl-select">
+                ${IS_WIRE_COLLECT
+                  ? '<option value="OUTPUT" selected>Output Only</option>'
+                  : '<option value="ALL">ALL (Out / WOS / DT)</option><option value="OUTPUT">Output</option><option value="WOS">WOS</option><option value="DOWNTIME">Downtime</option>'}
+              </select>
+            </div>
+            <div class="field-col">
+              <label class="field-label" for="bulkShiftFilter">Shift</label>
+              <select id="bulkShiftFilter" class="ctrl-select">
+                <option value="ALL">Semua Shift</option>
+                <option value="Shift A">Shift A</option>
+                <option value="Shift B">Shift B</option>
+                ${IS_WIRE_COLLECT ? '' : '<option value="Non-shift">Non-shift</option>'}
+              </select>
+            </div>
+            <div class="field-col">
+              <label class="field-label" for="bulkSectionFilter">Section</label>
+              <select id="bulkSectionFilter" class="ctrl-select">
+                <option value="ALL">Semua Section</option>
+              </select>
+            </div>
+            <div class="field-col" style="flex:1;min-width:140px;">
+              <label class="field-label" for="bulkSearch">Cari</label>
+              <input type="text" id="bulkSearch" class="ctrl-input" style="min-width:0;width:100%;" placeholder="Nama / NIK...">
+            </div>
+          </div>
+
+          <div class="modal-body flush custom-scroll" id="bulkEditTableWrap" style="max-height:58vh;"></div>
+
+          <div class="modal-footer">
+            <span style="font-size:11.5px;color:#64748b;">Navigasi cepat: Enter &rarr; kanan &rarr; baris bawah.</span>
+            <button type="button" class="btn btn-primary" id="btnSaveBulkEdit">${C.ICONS.save}<span>Simpan Perubahan</span></button>
+          </div>
+        </div>
+      </div>
+
+      <!-- MODAL: INDIVIDUAL MP DOSSIER (DOUBLE CLICK) -->
+      <div class="modal-backdrop hidden" id="mpDossierModal">
+        <div class="modal-card modal-lg">
+          <div class="modal-header">
+            <div>
+              <h2 class="modal-title" id="mpDossierTitle">Dossier Personal Achievement</h2>
+              <p class="modal-subtitle" id="mpDossierSub"></p>
+            </div>
+            <button type="button" class="modal-close" id="btnCloseMpDossier" aria-label="Tutup">${C.ICONS.close}</button>
+          </div>
+
+          <div class="modal-controls">
+            <div class="field-col">
+              <label class="field-label" for="mpDossierPreset">Rentang Cepat</label>
+              <select id="mpDossierPreset" class="ctrl-select">
+                <option value="3m">3 Bulan Terakhir</option>
+                <option value="1y">1 Tahun Terakhir</option>
+                <option value="all">Seluruh Data MP</option>
+                <option value="custom">Rentang Kustom</option>
+              </select>
+            </div>
+            <div class="field-col">
+              <label class="field-label" for="mpDossierStart">Dari Tanggal</label>
+              <input type="date" id="mpDossierStart" class="ctrl-date">
+            </div>
+            <div class="field-col">
+              <label class="field-label" for="mpDossierEnd">Sampai Tanggal</label>
+              <input type="date" id="mpDossierEnd" class="ctrl-date">
+            </div>
+            <div style="margin-left:auto;display:flex;align-items:center;gap:8px;">
+              <button type="button" class="btn btn-success" id="btnExportIndividualExcel">${C.ICONS.excel}<span>Ekspor Excel MP</span></button>
+            </div>
+          </div>
+
+          <div class="modal-body custom-scroll" style="display:flex;flex-direction:column;gap:16px;">
+            <div class="kpi-grid" id="mpDossierKpis"></div>
+
+            <div class="panel-card" style="padding:16px;">
+              <div class="panel-head">
+                <div>
+                  <h3 class="panel-title">Grafik Output &amp; WOS Hari Demi Hari</h3>
+                  <p class="panel-desc">Pencapaian harian dibanding target efektif manpower</p>
+                </div>
+              </div>
+              <div class="chart-stage-sm" id="mpDossierChart"></div>
+            </div>
+
+            <div class="data-table-wrap custom-scroll" style="max-height:240px;">
+              <table class="data-table" id="mpDossierDetailTable">
+                <thead>
+                  <tr>
+                    <th>Tanggal</th>
+                    <th class="text-right">Output (Pcs)</th>
+                    <th class="text-right">WOS (Qty)</th>
+                    <th class="text-right">Downtime (Mnt)</th>
+                    <th class="text-center">% Target Out</th>
+                    <th class="text-center">% Target WOS</th>
+                  </tr>
+                </thead>
+                <tbody id="mpDossierDetailBody" class="tabular"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- MODAL: MANAJEMEN MANPOWER -->
+      <div class="modal-backdrop hidden" id="mpManagementModal">
+        <div class="modal-card">
+          <div class="modal-header">
+            <div>
+              <h2 class="modal-title">Manajemen Manpower Line ${C.escapeHtml(ACTIVE_LINE)}</h2>
+              <p class="modal-subtitle">Kelola daftar operator DIRECT, tarik dari Database MP, atau tautkan perubahan NIK</p>
+            </div>
+            <button type="button" class="modal-close" id="btnCloseMpMgmt" aria-label="Tutup">${C.ICONS.close}</button>
+          </div>
+
+          <div class="modal-controls" style="justify-content:space-between;align-items:center;">
+            <div class="segmented">
+              <button type="button" class="seg-btn active" id="mpTabCurrentBtn">Manpower Line Ini</button>
+              <button type="button" class="seg-btn" id="mpTabGdocsBtn">Tarik dari Database MP</button>
+              <button type="button" class="seg-btn" id="mpTabNikBtn">Riwayat / Tautkan NIK</button>
+            </div>
+          </div>
+
+          <div class="confirm-banner hidden" id="deleteConfirmBanner" style="flex-wrap:wrap;">
+            <span>Keluarkan <strong id="deleteTargetName"></strong> dari daftar line ini? Data historis tetap tersimpan.</span>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              <button type="button" class="btn btn-sm" id="btnCancelDeleteMp">Batal</button>
+              <button type="button" class="btn btn-sm" style="background:#fff;color:#b91c1c;border-color:#fca5a5;" id="btnExecDeleteAbs">Absensi Saja</button>
+              <button type="button" class="btn btn-sm" style="background:#fff;color:#4338ca;border-color:#c7d2fe;" id="btnExecDeleteAch">Achievements Saja</button>
+              <button type="button" class="btn btn-sm" style="background:#dc2626;color:#fff;border-color:#dc2626;" id="btnExecDeleteBoth">Keduanya</button>
+            </div>
+          </div>
+
+          <div class="modal-body custom-scroll" id="mpSubTabCurrent" style="max-height:52vh;">
+            <div style="display:flex;gap:8px;margin-bottom:12px;">
+              <input type="text" id="currentMpSearch" class="ctrl-input" style="flex:1;" placeholder="Cari nama / NIK...">
+              <select id="currentMpShiftFilter" class="ctrl-select">
+                <option value="ALL">Semua Shift</option>
+                <option value="Shift A">Shift A</option>
+                <option value="Shift B">Shift B</option>
+                <option value="Non-shift">Non-shift</option>
+              </select>
+            </div>
+            <div id="currentMpContainer"></div>
+          </div>
+
+          <div class="modal-body custom-scroll hidden" id="mpSubTabGdocs" style="max-height:52vh;">
+            <div style="margin-bottom:12px;">
+              <input type="text" id="gdocsMpSearch" class="ctrl-input" style="width:100%;" placeholder="Cari di Database MP...">
+            </div>
+            <div id="gdocsMpContainer"></div>
+          </div>
+
+          <div class="modal-body custom-scroll hidden" id="mpSubTabNik" style="max-height:52vh;">
+            <p style="margin:0 0 12px;font-size:12px;color:#475569;">Sistem mendeteksi penggantian NIK otomatis saat sync Google Sheets. Anda juga dapat menautkan NIK lama ke NIK baru secara manual.</p>
+            <div style="display:grid;grid-template-columns:1fr 1fr 1fr auto;gap:8px;align-items:end;margin-bottom:16px;">
+              <div class="field-col">
+                <label class="field-label" for="manualOldNik">NIK Lama</label>
+                <input type="text" id="manualOldNik" class="ctrl-input" style="min-width:0;" placeholder="NIK Sebelumnya">
+              </div>
+              <div class="field-col">
+                <label class="field-label" for="manualNewNik">NIK Baru (Aktif)</label>
+                <select id="manualNewNik" class="ctrl-select"></select>
+              </div>
+              <div class="field-col">
+                <label class="field-label" for="manualNikDate">Tgl Perubahan</label>
+                <input type="date" id="manualNikDate" class="ctrl-date">
+              </div>
+              <button type="button" class="btn btn-primary" id="btnSaveManualNik">Tautkan</button>
+            </div>
+            <div id="nikHistoryListContainer"></div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  /* ================= GOOGLE SHEETS SYNC ================= */
+  function filterDirectRoster(list) {
+    const direct = (list || []).filter(m => (m.proses || 'DIRECT').toUpperCase().trim() === 'DIRECT');
+    return direct.length > 0 ? direct : (list || []);
+  }
+
+  function initDefaultLineManpower(extraActiveNiks) {
+    lineManpowerList = C.reconcileLineRosterWithMaster(ACTIVE_LINE, masterManpowerPool, extraActiveNiks || [], {
+      directOnly: true,
+      previousList: lineManpowerList
+    });
+  }
+
+  function replaceParsedAchievements(y, m, parsed) {
+    const mk = getMonthKey(y, m);
+    const prev = getMonthData(y, m);
+    const cur = { OUTPUT: {}, WOS: {}, DOWNTIME: {}, STATUS: (prev && prev.STATUS) || {} };
+    if (IS_WIRE_COLLECT) {
+      if (parsed && parsed.OUTPUT) {
+        const shiftByNik = new Map();
+        lineManpowerList.forEach(mp => {
+          const u = String(mp.nik || '').toUpperCase().trim();
+          shiftByNik.set(u, mp.shift || '');
+          const su = C.normalizeNikKey(u).toUpperCase();
+          if (su) shiftByNik.set(su, mp.shift || '');
+        });
+        Object.keys(parsed.OUTPUT).forEach(rawKey => {
+          const upper = String(rawKey || '').toUpperCase().trim();
+          let targetKey = null;
+          if (upper === 'WC_SHIFT_A' || upper.includes('SHIFT A')) targetKey = 'WC_SHIFT_A';
+          else if (upper === 'WC_SHIFT_B' || upper.includes('SHIFT B')) targetKey = 'WC_SHIFT_B';
+          else {
+            const mpShift = (shiftByNik.get(upper) || shiftByNik.get(C.normalizeNikKey(upper).toUpperCase()) || '').toUpperCase();
+            if (mpShift.includes('SHIFT A')) targetKey = 'WC_SHIFT_A';
+            else if (mpShift.includes('SHIFT B')) targetKey = 'WC_SHIFT_B';
+          }
+          if (!targetKey) return;
+          if (!cur.OUTPUT[targetKey]) cur.OUTPUT[targetKey] = {};
+          Object.keys(parsed.OUTPUT[rawKey]).forEach(day => {
+            const val = Number(parsed.OUTPUT[rawKey][day]);
+            if (Number.isFinite(val)) {
+              if (upper === 'WC_SHIFT_A' || upper === 'WC_SHIFT_B' || upper.includes('SHIFT ')) {
+                cur.OUTPUT[targetKey][day] = val;
+              } else {
+                cur.OUTPUT[targetKey][day] = (Number(cur.OUTPUT[targetKey][day]) || 0) + val;
+              }
+            }
+          });
+        });
+      }
+      monthDataCache[mk] = cur;
+      saveMonthData(y, m);
+      return;
+    }
+    ['OUTPUT', 'WOS', 'DOWNTIME'].forEach(metric => {
+      if (!parsed || !parsed[metric]) return;
+      Object.keys(parsed[metric]).forEach(rawNik => {
+        const nik = String(rawNik).trim();
+        if (!nik || !parsed[metric][rawNik]) return;
+        cur[metric][nik] = { ...parsed[metric][rawNik] };
+      });
+    });
+    monthDataCache[mk] = cur;
+    saveMonthData(y, m);
+  }
+
+  function replaceParsedGatekeeperAttendance(y, m, parsed) {
+    C.replaceAttendanceStoreFromGsheets(ACTIVE_LINE, y, m, parsed || {});
+  }
+
+  function syncGatekeeperAttendanceMonth(y, m) {
+    const mk = getMonthKey(y, m);
+    return C.gsheetGet('abs', { action: 'getAttendance', year: y, month: m, line: ACTIVE_LINE }, C.DEFAULT_GSHEET_ABS_URL)
+      .then(attRes => {
+        const parsed = C.parseAttendanceResponse(attRes, y, m);
+        syncedAttMonths.add(mk);
+        const validPayload = Boolean(attRes && (attRes.status === 'success' || attRes.data || attRes.attendance));
+        if (parsed.totalEntries > 0 || validPayload) {
+          replaceParsedGatekeeperAttendance(y, m, parsed.parsed);
+          if (y === currentYear && m === currentMonth) {
+            renderTable();
+            if (activeView === 'dossier') renderDossierTable();
+          }
+          const bulkModal = document.getElementById('bulkEditModal');
+          if (bulkModal && !bulkModal.classList.contains('hidden')) renderBulkEditTable();
+          const inputModal = document.getElementById('inputModal');
+          if (inputModal && !inputModal.classList.contains('hidden')) renderModalMpList();
+        }
+        return parsed;
+      })
+      .catch(err => {
+        if (err && err.htmlError) C.showToast(err.message);
+        return { parsed: {}, activeNiks: [], totalEntries: 0, year: null, month: null };
+      });
+  }
+
+  function syncFromGoogleSheetsMaster(showFeedback) {
+    const syncBtn = document.getElementById('btnSyncGsheets');
+    if (syncBtn) syncBtn.disabled = true;
+
+    C.fetchMasterManpowerFromGsheets()
+      .then(pulled => {
+        if (Array.isArray(pulled) && pulled.length > 0) {
+          masterManpowerPool = pulled;
+          initDefaultLineManpower([]);
+          populateSectionDropdowns();
+          renderTable();
+          renderTargetViews();
+          if (showFeedback) {
+            C.showToast(`Master GSheets termuat (${lineManpowerList.length} MP Line ${ACTIVE_LINE} / ${masterManpowerPool.length} total). Menarik data achievement...`);
+          }
+        }
+        return Promise.all([
+          fetchAchievementsFromGoogleSheets(currentYear, currentMonth, false, true),
+          syncGatekeeperAttendanceMonth(currentYear, currentMonth)
+        ]);
+      })
+      .catch(err => {
+        if (err && err.htmlError) {
+          C.showToast(err.message);
+        } else if (showFeedback) {
+          C.showToast('Gagal mengambil database Google Sheets. Periksa koneksi jaringan.');
+        }
+        return Promise.all([
+          fetchAchievementsFromGoogleSheets(currentYear, currentMonth, false, true),
+          syncGatekeeperAttendanceMonth(currentYear, currentMonth)
+        ]);
+      })
+      .finally(() => {
+        if (syncBtn) syncBtn.disabled = false;
+      });
+  }
+
+  function fetchAchievementsFromGoogleSheets(y, m, silent, autoDetectActiveMonth) {
+    return C.gsheetGet('ach', { action: 'getAchievements', year: y, month: m, line: ACTIVE_LINE }, SCRIPT_URL)
+      .then(res => {
+        const result = C.parseAchievementResponse(res, y, m);
+        const validPayload = Boolean(res && (res.success || res.achievements || res.data));
+        if (result.totalEntries > 0) {
+          replaceParsedAchievements(y, m, result.parsed);
+          C.setActiveGsheetMonth(ACTIVE_LINE, y, m);
+          if (result.activeNiks && result.activeNiks.length > 0 && masterManpowerPool.length > 0) {
+            initDefaultLineManpower(result.activeNiks);
+            populateSectionDropdowns();
+          }
+          notifyParent({
+            type: 'achievementUpdated',
+            sourceModule: 'ach',
+            line: ACTIVE_LINE,
+            year: y,
+            month: m,
+            achievementStore: getMonthData(y, m),
+            silentSync: true
+          });
+          if (!silent && y === currentYear && m === currentMonth) {
+            renderTable();
+            renderTargetViews();
+            if (activeView === 'charts') renderDashboardCharts();
+            if (activeView === 'dossier') renderDossierTable();
+          }
+          return result;
+        }
+
+        // If requested month is empty on initial load, discover GSheets active month via no-date probe
+        if (autoDetectActiveMonth) {
+          return Promise.all([
+            C.gsheetGet('abs', { action: 'getAttendance', line: ACTIVE_LINE }, C.DEFAULT_GSHEET_ABS_URL)
+              .then(r => C.parseAttendanceResponse(r))
+              .catch(() => ({ parsed: {}, activeNiks: [], totalEntries: 0, year: null, month: null })),
+            C.gsheetGet('ach', { action: 'getAchievements', line: ACTIVE_LINE }, SCRIPT_URL)
+              .then(r => C.parseAchievementResponse(r))
+              .catch(() => ({ parsed: { OUTPUT: {}, WOS: {}, DOWNTIME: {} }, activeNiks: [], totalEntries: 0, year: null, month: null }))
+          ]).then(([absFb, achFb]) => {
+            const targetY = absFb.year || achFb.year;
+            const targetM = absFb.month || achFb.month;
+
+            if (absFb.totalEntries > 0 && absFb.year && absFb.month) {
+              replaceParsedGatekeeperAttendance(absFb.year, absFb.month, absFb.parsed);
+            }
+
+            const applyDiscovered = (discoveredY, discoveredM, achData) => {
+              const prevLabel = `${C.MONTH_LABELS[m - 1]} ${y}`;
+              if (achData.totalEntries > 0) {
+                replaceParsedAchievements(discoveredY, discoveredM, achData.parsed);
+              }
+              if (discoveredY && discoveredM) {
+                C.setActiveGsheetMonth(ACTIVE_LINE, discoveredY, discoveredM);
+              }
+              if (achData.activeNiks && achData.activeNiks.length > 0 && masterManpowerPool.length > 0) {
+                initDefaultLineManpower(achData.activeNiks);
+                populateSectionDropdowns();
+              }
+              if (discoveredY && discoveredM && (discoveredY !== currentYear || discoveredM !== currentMonth)) {
+                currentYear = discoveredY;
+                currentMonth = discoveredM;
+                pickerYear = currentYear;
+                updateMonthPickerLabel();
+                const daysInFb = new Date(currentYear, currentMonth, 0).getDate();
+                const ds = document.getElementById('dossierStartDate');
+                const de = document.getElementById('dossierEndDate');
+                if (ds) ds.value = `${currentYear}-${C.pad2(currentMonth)}-01`;
+                if (de) de.value = `${currentYear}-${C.pad2(currentMonth)}-${C.pad2(daysInFb)}`;
+                notifyParent({ type: 'monthChanged', module: 'ach', year: currentYear, month: currentMonth });
+              }
+              if (discoveredY && discoveredM && achData.totalEntries > 0) {
+                notifyParent({
+                  type: 'achievementUpdated',
+                  sourceModule: 'ach',
+                  line: ACTIVE_LINE,
+                  year: discoveredY,
+                  month: discoveredM,
+                  achievementStore: getMonthData(discoveredY, discoveredM),
+                  silentSync: true
+                });
+              }
+              if (!silent) {
+                pendingGridEntrance = true;
+                renderTable();
+                renderTargetViews();
+                if (activeView === 'charts') renderDashboardCharts();
+                if (activeView === 'dossier') renderDossierTable();
+                if (achData.totalEntries > 0) {
+                  C.showToast(`Data ${prevLabel} kosong — menampilkan bulan aktif GSheets (${C.MONTH_LABELS[currentMonth - 1]} ${currentYear}, ${achData.totalEntries} nilai).`);
+                } else if (absFb.totalEntries > 0 && discoveredY && discoveredM) {
+                  C.showToast(`Menampilkan bulan aktif GSheets (${C.MONTH_LABELS[currentMonth - 1]} ${currentYear}) · Data Achievement Line ${ACTIVE_LINE} belum diisi.`);
+                }
+              }
+              return achData;
+            };
+
+            if (achFb.totalEntries > 0 && targetY && targetM) {
+              return applyDiscovered(targetY, targetM, achFb);
+            }
+            if (targetY && targetM && (targetY !== y || targetM !== m)) {
+              return C.gsheetGet('ach', { action: 'getAchievements', year: targetY, month: targetM, line: ACTIVE_LINE }, SCRIPT_URL)
+                .then(r => applyDiscovered(targetY, targetM, C.parseAchievementResponse(r, targetY, targetM)))
+                .catch(() => applyDiscovered(targetY, targetM, achFb));
+            }
+            if (validPayload) {
+              replaceParsedAchievements(y, m, { OUTPUT: {}, WOS: {}, DOWNTIME: {} });
+              if (!silent && y === currentYear && m === currentMonth) renderTable();
+            }
+            return result;
+          });
+        } else if (validPayload) {
+          replaceParsedAchievements(y, m, { OUTPUT: {}, WOS: {}, DOWNTIME: {} });
+          notifyParent({
+            type: 'achievementUpdated',
+            sourceModule: 'ach',
+            line: ACTIVE_LINE,
+            year: y,
+            month: m,
+            achievementStore: getMonthData(y, m),
+            silentSync: true
+          });
+          if (!silent && y === currentYear && m === currentMonth) {
+            renderTable();
+            renderTargetViews();
+            if (activeView === 'charts') renderDashboardCharts();
+            if (activeView === 'dossier') renderDossierTable();
+          }
+        }
+        return result;
+      })
+      .catch(err => {
+        if (err && err.htmlError) {
+          C.showToast(err.message);
+        }
+      });
+  }
+
+  function postAchievementBatch(y, m, d, _shiftLabel, records) {
+    if (records.length === 0) return;
+    C.gsheetPost('ach', {
+      action: 'saveBatchAchievements',
+      altAction: 'saveAchievements',
+      line: ACTIVE_LINE,
+      year: y,
+      month: m,
+      day: d,
+      records
+    }, SCRIPT_URL)
+      .then(res => {
+        if (res && res.ok === false && res.htmlError) {
+          C.showToast(res.error);
+        }
+      })
+      .catch(() => { /* saved in session */ });
+  }
+
+  function loadDemoData() {
+    C.seedUnifiedDemoData(ACTIVE_LINE);
+    masterManpowerPool = C.getMasterPool();
+    lineManpowerList = C.loadAchievementLineRoster(ACTIVE_LINE);
+    monthDataCache = {};
+    loadTargetConfig();
+
+    populateSectionDropdowns();
+    renderTable();
+    renderTargetViews();
+    C.showToast('Data contoh terpadu (Absensi + Achievement + Target Proses 45 hari) berhasil dimuat.');
+  }
+
+  /* ================= MONTH PICKER & DROPDOWNS ================= */
+  function updateMonthPickerLabel() {
+    const el = document.getElementById('monthPickerLabel');
+    if (el) el.textContent = `${C.MONTH_LABELS[currentMonth - 1]} ${currentYear}`;
+  }
+
+  function renderMonthPickerGrid() {
+    document.getElementById('pickerYearDisplay').textContent = pickerYear;
+    const container = document.getElementById('monthGridContainer');
+    container.innerHTML = '';
+    C.MONTH_SHORT.forEach((name, idx) => {
+      const m = idx + 1;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'month-cell-btn' + (pickerYear === currentYear && m === currentMonth ? ' selected' : '');
+      btn.textContent = name;
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        currentYear = pickerYear;
+        currentMonth = m;
+        updateMonthPickerLabel();
+        document.getElementById('monthPickerPopover').classList.add('hidden');
+        notifyParent({ type: 'monthChanged', module: 'ach', year: currentYear, month: currentMonth });
+        pendingGridEntrance = true;
+        renderTable();
+        if (activeView === 'charts') renderDashboardCharts();
+        fetchAchievementsFromGoogleSheets(currentYear, currentMonth);
+        syncGatekeeperAttendanceMonth(currentYear, currentMonth);
+      });
+      container.appendChild(btn);
+    });
+  }
+
+  function populateSectionDropdowns() {
+    const secs = getAllSections();
+    ['dossierSectionFilter', 'bulkSectionFilter', 'ccSectionFilter'].forEach(id => {
+      const sel = document.getElementById(id);
+      if (!sel) return;
+      const prev = sel.value;
+      sel.innerHTML = '<option value="ALL">Semua Section</option>' +
+        secs.map(s => `<option value="${C.escapeHtml(s)}">${C.escapeHtml(s)}</option>`).join('');
+      if (secs.includes(prev)) sel.value = prev;
+    });
+  }
+
+  /* ================= SHEET GRID TABLE ================= */
+  function getAttendanceBlockMeta(rawAtt, isLibur) {
+    const st = C.normalizeAttendanceCode(rawAtt || '');
+    if (isLibur || st === 'LIBUR') {
+      return { code: 'L', cls: 'st-LIBUR', label: 'Libur' };
+    }
+    if (!st || st === 'H') return null;
+    const clsMap = {
+      S: 'st-S',
+      I: 'st-I',
+      A: 'st-A',
+      C: 'st-C',
+      GH: 'st-GH',
+      OFF: 'st-OFF'
+    };
+    return { code: st, cls: clsMap[st] || 'st-LIBUR', label: st };
+  }
+
+  function renderTable() {
+    const daysInMonth = new Date(currentYear, currentMonth, 0).getDate();
+    const today = new Date();
+    const isCurrentMonth = today.getFullYear() === currentYear && (today.getMonth() + 1) === currentMonth;
+    const todayDate = isCurrentMonth ? today.getDate() : -1;
+
+    const mpList = getActiveManpower();
+    document.getElementById('footerTotalMP').textContent = mpList.length;
+
+    const table = document.getElementById('achievementTable');
+    const emptyEl = document.getElementById('gridEmptyState');
+    const thead = document.getElementById('tableHeader');
+    const tbody = document.getElementById('tableBody');
+    const tfoot = document.getElementById('tableFooter');
+
+    if (!IS_WIRE_COLLECT && lineManpowerList.length === 0) {
+      table.classList.add('hidden');
+      emptyEl.classList.remove('hidden');
+      return;
+    }
+    table.classList.remove('hidden');
+    emptyEl.classList.add('hidden');
+
+    const mName = C.MONTH_SHORT[currentMonth - 1];
+    const effectiveMetric = IS_WIRE_COLLECT ? 'OUTPUT' : currentMetric;
+    const shouldAnimate = (pendingGridEntrance || (lastRenderedMpCount === 0 && mpList.length > 0)) && mpList.length > 0;
+    pendingGridEntrance = false;
+    lastRenderedMpCount = mpList.length;
+    const sumDayIdx = daysInMonth + 1;
+
+    if (effectiveMetric === 'ALL') {
+      let h1 = `<tr class="top-header-row">
+        <th rowspan="2" class="col-no anim-mp-head">NO</th>
+        <th rowspan="2" class="col-nik anim-mp-head">NIK</th>
+        <th rowspan="2" class="col-name anim-mp-head">NAMA MANPOWER</th>
+        <th rowspan="2" class="col-section anim-mp-head">SECTION</th>`;
+
+      for (let d = 1; d <= daysInMonth; d++) {
+        const isToday = d === todayDate;
+        h1 += `<th colspan="3" data-day="${d}" class="tabular text-center ${isToday ? 'today-head' : ''}" style="--d:${d};width:192px;min-width:192px;max-width:192px;">${d} ${mName}</th>`;
+      }
+      h1 += `<th colspan="3" class="text-center anim-sum-head" style="--d:${sumDayIdx};background:#f1f5f9;width:228px;min-width:228px;max-width:228px;">TOTAL BULAN INI</th></tr>`;
+
+      let h2 = `<tr class="sub-header-row">`;
+      for (let d = 1; d <= daysInMonth; d++) {
+        const isToday = d === todayDate;
+        h2 += `<th data-day="${d}" class="col-day-ach-sub ${isToday ? 'today-col-left' : ''}" style="--d:${d};${isToday ? 'background:#eff6ff;color:#1d4ed8;' : ''}">OUT</th>`;
+        h2 += `<th data-day="${d}" class="col-day-ach-sub" style="--d:${d};${isToday ? 'background:#eff6ff;color:#1d4ed8;' : ''}">WOS</th>`;
+        h2 += `<th data-day="${d}" class="col-day-ach-sub ${isToday ? 'today-col-right' : ''}" style="--d:${d};${isToday ? 'background:#eff6ff;color:#1d4ed8;' : ''}">DT</th>`;
+      }
+      h2 += `
+        <th class="col-sum-ach anim-sum-head" style="--d:${sumDayIdx};background:#f1f5f9;">OUT</th>
+        <th class="col-sum-ach anim-sum-head" style="--d:${sumDayIdx};background:#f1f5f9;">WOS</th>
+        <th class="col-sum-ach anim-sum-head" style="--d:${sumDayIdx};background:#f1f5f9;">DT</th>
+      </tr>`;
+      thead.innerHTML = h1 + h2;
+
+      const dOut = {}, dWos = {}, dDt = {};
+      for (let d = 1; d <= daysInMonth; d++) { dOut[d] = 0; dWos[d] = 0; dDt[d] = 0; }
+      let grandOut = 0, grandWos = 0, grandDt = 0;
+      let bodyHtml = '';
+
+      mpList.forEach((mp, idx) => {
+        const eff = getEffectiveTargetForMp(mp);
+        const idInfo = C.getIdentityInfo(mp);
+        const hasNikHist = idInfo.history && idInfo.history.length > 0;
+        const rowI = Math.min(idx, 18);
+        const rWave = Math.min(idx, 12);
+
+        let row = `<tr style="--row-i:${rowI};--r:${rWave};">
+          <td class="col-no mono anim-mp-cell">${idx + 1}</td>
+          <td class="col-nik mono mp-nik-cell anim-mp-cell" data-nik="${C.escapeHtml(mp.nik)}">${C.escapeHtml(mp.nik)}${hasNikHist ? '<span class="nik-changed-dot">●</span>' : ''}</td>
+          <td class="col-name mp-name-cell anim-mp-cell" data-nik="${C.escapeHtml(mp.nik)}">${C.escapeHtml(mp.name)}</td>
+          <td class="col-section anim-mp-cell" title="${C.escapeHtml(mp.section || '-')}">${C.escapeHtml(mp.section || '-')}</td>`;
+
+        let sOut = 0, sWos = 0, sDt = 0;
+
+        for (let d = 1; d <= daysInMonth; d++) {
+          const isToday = d === todayDate;
+          const libur = isDayLibur(mp, currentYear, currentMonth, d);
+          const o = getMetricVal('OUTPUT', mp, currentYear, currentMonth, d);
+          const w = getMetricVal('WOS', mp, currentYear, currentMonth, d);
+          const dt = getMetricVal('DOWNTIME', mp, currentYear, currentMonth, d);
+
+          if (!libur) {
+            if (o !== undefined) { sOut += Number(o); dOut[d] += Number(o); }
+            if (w !== undefined) { sWos += Number(w); dWos[d] += Number(w); }
+            if (dt !== undefined) { sDt += Number(dt); dDt[d] += Number(dt); }
+          }
+
+          const attSt = C.getAttendanceStatusForMp(ACTIVE_LINE, mp, currentYear, currentMonth, d);
+          const hasPosAch = (o !== undefined && Number(o) !== 0) || (w !== undefined && Number(w) !== 0) || (dt !== undefined && Number(dt) !== 0);
+          const attBlock = getAttendanceBlockMeta(attSt, libur);
+
+          if (attBlock && (!hasPosAch || libur)) {
+            const tip = `Absensi: ${C.escapeHtml(attBlock.label)}`;
+            row += `<td class="col-day-ach-sub anim-day-cell ach-att-blocked ${attBlock.cls} ${isToday ? 'today-col-left' : ''}" style="--d:${d};border-right-color:transparent;" title="${tip}"></td>`;
+            row += `<td class="col-day-ach-sub anim-day-cell ach-att-blocked ${attBlock.cls}" style="--d:${d};border-left-color:transparent;border-right-color:transparent;" title="${tip}">${C.escapeHtml(attBlock.code)}</td>`;
+            row += `<td class="col-day-ach-sub anim-day-cell ach-att-blocked ${attBlock.cls} ${isToday ? 'today-col-right' : ''}" style="--d:${d};border-left-color:transparent;" title="${tip}"></td>`;
+          } else {
+            const outCls = getAttainmentClass(o, eff.effOutput);
+            const wosCls = getAttainmentClass(w, eff.effWos);
+            const dtCls = (dt !== undefined && Number(dt) > 0) ? 'ach-dt-alert' : '';
+            const hoverAttr = `data-ach-nik="${C.escapeHtml(mp.nik)}" data-ach-day="${d}"`;
+
+            row += `<td style="--d:${d};" class="col-day-ach-sub tabular anim-day-cell ach-hoverable ${outCls} ${isToday ? 'today-col-left' : ''}" ${hoverAttr}>${o !== undefined ? Number(o).toLocaleString() : '-'}</td>`;
+            row += `<td style="--d:${d};" class="col-day-ach-sub tabular anim-day-cell ach-hoverable ${wosCls}" ${hoverAttr}>${w !== undefined ? Number(w).toLocaleString() : '-'}</td>`;
+            row += `<td style="--d:${d};" class="col-day-ach-sub tabular anim-day-cell ach-hoverable ${dtCls} ${isToday ? 'today-col-right' : ''}" ${hoverAttr}>${dt !== undefined ? Number(dt).toLocaleString() : '-'}</td>`;
+          }
+        }
+
+        grandOut += sOut; grandWos += sWos; grandDt += sDt;
+        row += `
+          <td class="col-sum-ach tabular anim-day-cell" style="--d:${sumDayIdx};background:#f8fafc;">${sOut.toLocaleString()}</td>
+          <td class="col-sum-ach tabular anim-day-cell" style="--d:${sumDayIdx};background:#f8fafc;color:#4f46e5;">${sWos.toLocaleString()}</td>
+          <td class="col-sum-ach tabular anim-day-cell" style="--d:${sumDayIdx};background:#f8fafc;color:${sDt > 0 ? '#dc2626' : '#64748b'};">${sDt.toLocaleString()}</td>
+        </tr>`;
+        bodyHtml += row;
+      });
+
+      tbody.innerHTML = bodyHtml || `<tr><td colspan="${daysInMonth * 3 + 7}" style="text-align:center;padding:28px;color:#64748b;">Tidak ada manpower yang cocok dengan filter.</td></tr>`;
+
+      const footR = Math.min(mpList.length, 12);
+      let fRow = `<tr style="--row-i:${Math.min(mpList.length, 18)};--r:${footR};"><td colspan="4" class="col-sticky-total">TOTAL PRODUKSI HARIAN</td>`;
+      for (let d = 1; d <= daysInMonth; d++) {
+        const isToday = d === todayDate;
+        fRow += `<td style="--d:${d};" class="col-day-ach-sub tabular anim-day-cell ${isToday ? 'today-col-left today-foot' : ''}">${dOut[d] ? dOut[d].toLocaleString() : '-'}</td>`;
+        fRow += `<td style="--d:${d};" class="col-day-ach-sub tabular anim-day-cell ${isToday ? 'today-foot' : ''}">${dWos[d] ? dWos[d].toLocaleString() : '-'}</td>`;
+        fRow += `<td style="--d:${d};" class="col-day-ach-sub tabular anim-day-cell ${isToday ? 'today-col-right today-foot' : ''}">${dDt[d] ? dDt[d].toLocaleString() : '-'}</td>`;
+      }
+      fRow += `
+        <td class="col-sum-ach tabular anim-day-cell" style="--d:${sumDayIdx};">${grandOut.toLocaleString()}</td>
+        <td class="col-sum-ach tabular anim-day-cell" style="--d:${sumDayIdx};color:#4f46e5;">${grandWos.toLocaleString()}</td>
+        <td class="col-sum-ach tabular anim-day-cell" style="--d:${sumDayIdx};color:#dc2626;">${grandDt.toLocaleString()}</td>
+      </tr>`;
+      tfoot.innerHTML = fRow;
+
+    } else {
+      // Single Metric Mode (also used exclusively for Wire Collect Per-Shift Output)
+      let hRow = `<tr>
+        <th class="col-no anim-mp-head">NO</th>
+        <th class="col-nik anim-mp-head">${IS_WIRE_COLLECT ? 'KODE' : 'NIK'}</th>
+        <th class="col-name anim-mp-head">${IS_WIRE_COLLECT ? 'UNIT SHIFT WIRE COLLECT' : 'NAMA MANPOWER'}</th>
+        <th class="col-section anim-mp-head">${IS_WIRE_COLLECT ? 'SHIFT' : 'SECTION'}</th>`;
+      for (let d = 1; d <= daysInMonth; d++) {
+        const isToday = d === todayDate;
+        hRow += `<th data-day="${d}" style="--d:${d};" class="col-day-ach-single tabular ${isToday ? 'today-head' : ''}">${d} ${mName}</th>`;
+      }
+      hRow += `<th class="col-sum-ach anim-sum-head" style="--d:${sumDayIdx};background:#f1f5f9;width:96px;min-width:96px;max-width:96px;">TOTAL OUT</th></tr>`;
+      thead.innerHTML = hRow;
+
+      const dTot = {};
+      for (let d = 1; d <= daysInMonth; d++) dTot[d] = 0;
+      let grand = 0;
+      let bodyHtml = '';
+
+      mpList.forEach((mp, idx) => {
+        const eff = getEffectiveTargetForMp(mp);
+        const idInfo = C.getIdentityInfo(mp);
+        const hasNikHist = !IS_WIRE_COLLECT && idInfo.history && idInfo.history.length > 0;
+        const rowI = Math.min(idx, 18);
+        const rWave = Math.min(idx, 12);
+
+        let row = `<tr style="--row-i:${rowI};--r:${rWave};">
+          <td class="col-no mono anim-mp-cell">${idx + 1}</td>
+          <td class="col-nik mono mp-nik-cell anim-mp-cell" data-nik="${C.escapeHtml(mp.nik)}">${C.escapeHtml(IS_WIRE_COLLECT ? mp.shift.replace('Shift ', 'SH-') : mp.nik)}${hasNikHist ? '<span class="nik-changed-dot">●</span>' : ''}</td>
+          <td class="col-name mp-name-cell anim-mp-cell" data-nik="${C.escapeHtml(mp.nik)}">${C.escapeHtml(mp.name)}</td>
+          <td class="col-section anim-mp-cell" title="${C.escapeHtml(IS_WIRE_COLLECT ? mp.shift : (mp.section || '-'))}">${C.escapeHtml(IS_WIRE_COLLECT ? mp.shift : (mp.section || '-'))}</td>`;
+
+        let sumVal = 0;
+        for (let d = 1; d <= daysInMonth; d++) {
+          const isToday = d === todayDate;
+          const libur = !IS_WIRE_COLLECT && isDayLibur(mp, currentYear, currentMonth, d);
+          const attSt = IS_WIRE_COLLECT ? 'H' : C.getAttendanceStatusForMp(ACTIVE_LINE, mp, currentYear, currentMonth, d);
+          const val = getMetricVal(effectiveMetric, mp, currentYear, currentMonth, d);
+          const hasPosVal = val !== undefined && Number(val) !== 0;
+          const attBlock = IS_WIRE_COLLECT ? null : getAttendanceBlockMeta(attSt, libur);
+          if (attBlock && (!hasPosVal || libur)) {
+            row += `<td style="--d:${d};" class="col-day-ach-single anim-day-cell ach-att-blocked ${attBlock.cls} ${isToday ? 'today-col-single' : ''}" title="Absensi: ${C.escapeHtml(attBlock.label)}">${C.escapeHtml(attBlock.code)}</td>`;
+            continue;
+          }
+          if (val !== undefined) {
+            sumVal += Number(val);
+            dTot[d] += Number(val);
+          }
+          let cls = '';
+          if (effectiveMetric === 'OUTPUT') cls = getAttainmentClass(val, eff.effOutput);
+          else if (effectiveMetric === 'WOS') cls = getAttainmentClass(val, eff.effWos);
+          else if (effectiveMetric === 'DOWNTIME' && val > 0) cls = 'ach-dt-alert';
+
+          row += `<td style="--d:${d};" class="col-day-ach-single tabular anim-day-cell ach-hoverable ${cls} ${isToday ? 'today-col-single' : ''}" data-ach-nik="${C.escapeHtml(mp.nik)}" data-ach-day="${d}">${val !== undefined ? Number(val).toLocaleString() : '-'}</td>`;
+        }
+        grand += sumVal;
+        row += `<td class="col-sum-ach tabular anim-day-cell" style="--d:${sumDayIdx};background:#f8fafc;width:96px;min-width:96px;max-width:96px;">${sumVal.toLocaleString()}</td></tr>`;
+        bodyHtml += row;
+      });
+
+      tbody.innerHTML = bodyHtml || `<tr><td colspan="${daysInMonth + 5}" style="text-align:center;padding:28px;color:#64748b;">Tidak ada data yang cocok dengan filter.</td></tr>`;
+
+      const footR = Math.min(mpList.length, 12);
+      let fRow = `<tr style="--row-i:${Math.min(mpList.length, 18)};--r:${footR};"><td colspan="4" class="col-sticky-total">${IS_WIRE_COLLECT ? 'TOTAL OUTPUT WIRE COLLECT' : `TOTAL ${effectiveMetric}`}</td>`;
+      for (let d = 1; d <= daysInMonth; d++) {
+        const isToday = d === todayDate;
+        fRow += `<td style="--d:${d};" class="col-day-ach-single tabular anim-day-cell ${isToday ? 'today-col-single today-foot' : ''}">${dTot[d] ? dTot[d].toLocaleString() : '-'}</td>`;
+      }
+      fRow += `<td class="col-sum-ach tabular anim-day-cell" style="--d:${sumDayIdx};width:96px;min-width:96px;max-width:96px;">${grand.toLocaleString()}</td></tr>`;
+      tfoot.innerHTML = fRow;
+    }
+
+    if (shouldAnimate) {
+      if (gridAnimTimer) clearTimeout(gridAnimTimer);
+      table.classList.remove('is-animating-entrance');
+      void table.offsetWidth;
+      table.classList.add('is-animating-entrance');
+      gridAnimTimer = setTimeout(() => {
+        table.classList.remove('is-animating-entrance');
+        gridAnimTimer = null;
+      }, 1150);
+    }
+
+    refreshTodayBtn();
+  }
+
+  function refreshTodayBtn() {
+    const scrollEl = document.getElementById('gridScrollContainer');
+    const btn = document.getElementById('floatingTodayBtn');
+    const today = new Date();
+    const isCur = today.getFullYear() === currentYear && (today.getMonth() + 1) === currentMonth;
+    if (activeView !== 'grid') {
+      btn.classList.add('is-hidden');
+      return;
+    }
+    C.updateTodayButtonVisibility(scrollEl, btn, isCur, today.getDate());
+  }
+
+  function jumpToToday() {
+    const today = new Date();
+    const needSwitch = today.getFullYear() !== currentYear || (today.getMonth() + 1) !== currentMonth;
+    if (needSwitch) {
+      currentYear = today.getFullYear();
+      currentMonth = today.getMonth() + 1;
+      updateMonthPickerLabel();
+      pendingGridEntrance = true;
+      renderTable();
+      fetchAchievementsFromGoogleSheets(currentYear, currentMonth);
+    }
+    setTimeout(() => {
+      C.scrollToTodayCenter(document.getElementById('gridScrollContainer'), today.getDate());
+      setTimeout(refreshTodayBtn, 320);
+    }, 30);
+  }
+
+  /* ================= HOVER POPOVERS (NIK, NAME, TARGET VS ACTUAL) ================= */
+  function buildAchievementTargetPopover(mp, day) {
+    const eff = getEffectiveTargetForMp(mp);
+    const o = getMetricVal('OUTPUT', mp, currentYear, currentMonth, day);
+    const w = getMetricVal('WOS', mp, currentYear, currentMonth, day);
+    const dt = getMetricVal('DOWNTIME', mp, currentYear, currentMonth, day);
+
+    const outPct = (o !== undefined && eff.effOutput > 0) ? Math.round((Number(o) / eff.effOutput) * 100) : null;
+    const wosPct = (w !== undefined && eff.effWos > 0) ? Math.round((Number(w) / eff.effWos) * 100) : null;
+
+    return `
+      <div class="popover-header">
+        <div class="popover-title">${C.escapeHtml(mp.name)}</div>
+        <div class="popover-sub">${day} ${C.MONTH_LABELS[currentMonth - 1]} ${currentYear} · ${C.escapeHtml(eff.section)}</div>
+      </div>
+      <div class="popover-kv">
+        <span class="popover-k">Masa Kerja (${C.escapeHtml(eff.tenure.bucketLabel)})</span>
+        <span class="popover-v mono">Matrix ${eff.factorPct}%</span>
+      </div>
+      <div style="margin:8px 0 6px;border-top:1px solid #e2e8f0;padding-top:8px;">
+        <div class="popover-kv">
+          <span class="popover-k">Output Aktual / Target</span>
+          <span class="popover-v mono">${o !== undefined ? Number(o).toLocaleString() : '-'} / ${eff.effOutput ? eff.effOutput.toLocaleString() : '-'}</span>
+        </div>
+        <div class="popover-kv">
+          <span class="popover-k">Pencapaian Output</span>
+          <span class="popover-v mono" style="color:${getAttainmentColorHex(outPct)};">${outPct !== null ? `${outPct}%` : 'Target belum diisi'}</span>
+        </div>
+      </div>
+      <div style="margin:6px 0;border-top:1px solid #e2e8f0;padding-top:8px;">
+        <div class="popover-kv">
+          <span class="popover-k">WOS Aktual / Target</span>
+          <span class="popover-v mono">${w !== undefined ? Number(w).toLocaleString() : '-'} / ${eff.effWos ? eff.effWos.toLocaleString() : '-'}</span>
+        </div>
+        <div class="popover-kv">
+          <span class="popover-k">Pencapaian WOS</span>
+          <span class="popover-v mono" style="color:${getAttainmentColorHex(wosPct)};">${wosPct !== null ? `${wosPct}%` : 'Target belum diisi'}</span>
+        </div>
+      </div>
+      <div style="border-top:1px solid #e2e8f0;padding-top:6px;">
+        <div class="popover-kv">
+          <span class="popover-k">Downtime</span>
+          <span class="popover-v mono" style="color:${dt > 0 ? '#dc2626' : '#475569'};">${dt !== undefined ? `${Number(dt).toLocaleString()} Menit` : '-'}</span>
+        </div>
+      </div>
+    `;
+  }
+
+  function bindTableHoverPopovers() {
+    const tbody = document.getElementById('tableBody');
+    tbody.addEventListener('mousemove', (e) => {
+      const nikCell = e.target.closest('.mp-nik-cell');
+      if (nikCell) {
+        const mp = lineManpowerList.find(m => m.nik === nikCell.dataset.nik);
+        if (mp) C.showHoverPopover(e, C.buildNikPopoverHtml(mp));
+        return;
+      }
+      const nameCell = e.target.closest('.mp-name-cell');
+      if (nameCell) {
+        const mp = lineManpowerList.find(m => m.nik === nameCell.dataset.nik);
+        if (mp) C.showHoverPopover(e, C.buildNamePopoverHtml(mp, ACTIVE_LINE));
+        return;
+      }
+      const achCell = e.target.closest('.ach-hoverable');
+      if (achCell) {
+        const mp = lineManpowerList.find(m => m.nik === achCell.dataset.achNik);
+        const day = Number(achCell.dataset.achDay);
+        if (mp && day) C.showHoverPopover(e, buildAchievementTargetPopover(mp, day));
+        return;
+      }
+      C.hideHoverPopover();
+    });
+    tbody.addEventListener('mouseleave', () => C.hideHoverPopover());
+  }
+
+  /* ================= TARGET PROSES TAB & MODALS ================= */
+  function renderTargetViews() {
+    const sections = getAllSections();
+
+    // Read-only Main Target table
+    const mainBody = document.getElementById('targetMainReadonlyBody');
+    if (sections.length === 0) {
+      mainBody.innerHTML = `<tr><td colspan="5" style="text-align:center;padding:24px;color:#64748b;">Belum ada section terdeteksi. Klik Edit Target untuk menambahkan section.</td></tr>`;
+    } else {
+      mainBody.innerHTML = sections.map((sec, idx) => {
+        const t = getSectionMainTarget(sec);
+        const mpCount = lineManpowerList.filter(m => (m.section || '-') === sec).length;
+        return `
+          <tr>
+            <td class="text-center mono" style="color:#64748b;">${idx + 1}</td>
+            <td style="font-weight:700;">${C.escapeHtml(sec)}</td>
+            <td class="text-right mono" style="font-weight:700;color:#2563eb;">${t.output ? t.output.toLocaleString() : '-'}</td>
+            <td class="text-right mono" style="font-weight:700;color:#4f46e5;">${t.wos ? t.wos.toLocaleString() : '-'}</td>
+            <td class="text-center mono">${mpCount} MP</td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    // Read-only Matrix table
+    const matrixBody = document.getElementById('targetMatrixReadonlyBody');
+    if (sections.length === 0) {
+      matrixBody.innerHTML = `<tr><td colspan="${2 + C.TENURE_BUCKETS.length}" style="text-align:center;padding:24px;color:#64748b;">Belum ada section terdeteksi.</td></tr>`;
+    } else {
+      matrixBody.innerHTML = sections.map((sec, idx) => {
+        const row = getSectionMatrixRow(sec);
+        return `
+          <tr>
+            <td class="text-center mono" style="color:#64748b;">${idx + 1}</td>
+            <td style="font-weight:700;">${C.escapeHtml(sec)}</td>
+            ${C.TENURE_BUCKETS.map(b => `<td class="text-center mono" style="font-weight:700;">${row[b.key]}%</td>`).join('')}
+          </tr>
+        `;
+      }).join('');
+    }
+  }
+
+  function switchTargetSubTab(tab) {
+    activeTargetSubTab = tab;
+    document.getElementById('subTabTargetMain').classList.toggle('active', tab === 'main');
+    document.getElementById('subTabTargetMatrix').classList.toggle('active', tab === 'matrix');
+    document.getElementById('targetMainPanel').classList.toggle('hidden', tab !== 'main');
+    document.getElementById('targetMatrixPanel').classList.toggle('hidden', tab !== 'matrix');
+    document.getElementById('btnOpenTargetEditModal').classList.toggle('hidden', tab !== 'main');
+    document.getElementById('btnOpenMatrixEditModal').classList.toggle('hidden', tab !== 'matrix');
+  }
+
+  function openEditTargetModal() {
+    renderEditTargetTable();
+    document.getElementById('editTargetModal').classList.remove('hidden');
+  }
+
+  function renderEditTargetTable() {
+    const sections = getAllSections();
+    const wrap = document.getElementById('editTargetTableWrap');
+    if (sections.length === 0) {
+      wrap.innerHTML = `<div class="empty-state" style="padding:28px;"><div class="empty-state-desc">Tambahkan section menggunakan kolom di atas terlebih dahulu.</div></div>`;
+      return;
+    }
+
+    const rows = sections.map((sec, idx) => {
+      const t = getSectionMainTarget(sec);
+      return `
+        <tr>
+          <td class="excel-meta mono text-center" style="width:44px;color:#64748b;">${idx + 1}</td>
+          <td class="excel-meta" style="font-weight:700;">${C.escapeHtml(sec)}</td>
+          <td style="width:160px;">
+            <input type="number" step="any" class="excel-input excel-nav tgt-out-inp" data-sec="${C.escapeHtml(sec)}" data-col="out" value="${t.output || ''}" placeholder="0">
+          </td>
+          <td style="width:160px;">
+            <input type="number" step="any" class="excel-input excel-nav tgt-wos-inp" data-sec="${C.escapeHtml(sec)}" data-col="wos" value="${t.wos || ''}" placeholder="0">
+          </td>
+        </tr>
+      `;
+    }).join('');
+
+    wrap.innerHTML = `
+      <table class="excel-table">
+        <thead>
+          <tr>
+            <th style="width:44px;">No</th>
+            <th class="text-left">Section</th>
+            <th style="width:160px;">Target Output (Pcs)</th>
+            <th style="width:160px;">Target WOS (Qty)</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+    `;
+    C.bindExcelNavigation(wrap);
+  }
+
+  async function saveEditTargetMain() {
+    const saveBtn = document.getElementById('btnSaveTargetMain');
+    const prevLabel = saveBtn ? saveBtn.textContent : '';
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = 'Menyimpan...';
+    }
+
+    document.querySelectorAll('#editTargetTableWrap .tgt-out-inp').forEach(inp => {
+      const sec = inp.dataset.sec;
+      const wosInp = document.querySelector(`#editTargetTableWrap .tgt-wos-inp[data-sec="${CSS.escape(sec)}"]`);
+      targetConfig.main[sec] = {
+        output: inp.value !== '' ? Number(inp.value) : 0,
+        wos: wosInp && wosInp.value !== '' ? Number(wosInp.value) : 0
+      };
+    });
+    saveTargetConfig();
+    notifyParent({ type: 'targetConfigUpdated', sourceModule: 'ach', line: ACTIVE_LINE, targetConfig });
+    renderTargetViews();
+    renderTable();
+    if (activeView === 'charts') renderDashboardCharts();
+    if (activeView === 'dossier') renderDossierTable();
+
+    try {
+      const res = await syncTargetConfigToCloud(`Target Utama (${ACTIVE_LINE})`);
+      document.getElementById('editTargetModal').classList.add('hidden');
+      if (res && res.localOnly) {
+        C.showToast('Target utama per section berhasil disimpan di sesi lokal.');
+      } else {
+        C.showToast(`Target utama Line ${ACTIVE_LINE} disimpan ke server & aktif di semua perangkat.`);
+      }
+    } catch (err) {
+      document.getElementById('editTargetModal').classList.add('hidden');
+      C.showToast(`Target tersimpan lokal, tetapi gagal sinkron ke server: ${(err && err.message) || 'periksa koneksi'}`);
+    } finally {
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = prevLabel || 'Simpan Target Utama';
+      }
+    }
+  }
+
+  function openEditMatrixModal() {
+    const sections = getAllSections();
+    const wrap = document.getElementById('editMatrixTableWrap');
+    if (sections.length === 0) {
+      wrap.innerHTML = `<div class="empty-state" style="padding:28px;"><div class="empty-state-desc">Belum ada section. Tambahkan section di tab Target Utama terlebih dahulu.</div></div>`;
+    } else {
+      const rows = sections.map((sec, idx) => {
+        const mRow = getSectionMatrixRow(sec);
+        const cells = C.TENURE_BUCKETS.map(b => `
+          <td style="width:110px;">
+            <input type="number" step="any" min="0" max="200" class="excel-input excel-nav mtx-inp" data-sec="${C.escapeHtml(sec)}" data-bucket="${b.key}" data-col="${b.key}" value="${mRow[b.key]}">
+          </td>
+        `).join('');
+        return `
+          <tr>
+            <td class="excel-meta mono text-center" style="width:44px;color:#64748b;">${idx + 1}</td>
+            <td class="excel-meta" style="font-weight:700;">${C.escapeHtml(sec)}</td>
+            ${cells}
+          </tr>
+        `;
+      }).join('');
+
+      wrap.innerHTML = `
+        <table class="excel-table">
+          <thead>
+            <tr>
+              <th style="width:44px;">No</th>
+              <th class="text-left">Section</th>
+              ${C.TENURE_BUCKETS.map(b => `<th style="width:110px;">${C.escapeHtml(b.label)} (%)</th>`).join('')}
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      `;
+      C.bindExcelNavigation(wrap);
+    }
+    document.getElementById('editMatrixModal').classList.remove('hidden');
+  }
+
+  async function saveEditTargetMatrix() {
+    const saveBtn = document.getElementById('btnSaveTargetMatrix');
+    const prevLabel = saveBtn ? saveBtn.textContent : '';
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = 'Menyimpan...';
+    }
+
+    document.querySelectorAll('#editMatrixTableWrap .mtx-inp').forEach(inp => {
+      const sec = inp.dataset.sec;
+      const bucket = inp.dataset.bucket;
+      if (!targetConfig.matrix[sec]) targetConfig.matrix[sec] = {};
+      targetConfig.matrix[sec][bucket] = inp.value !== '' ? Number(inp.value) : 100;
+    });
+    saveTargetConfig();
+    notifyParent({ type: 'targetConfigUpdated', sourceModule: 'ach', line: ACTIVE_LINE, targetConfig });
+    renderTargetViews();
+    renderTable();
+    if (activeView === 'charts') renderDashboardCharts();
+    if (activeView === 'dossier') renderDossierTable();
+
+    try {
+      const res = await syncTargetConfigToCloud(`Matrix Target (${ACTIVE_LINE})`);
+      document.getElementById('editMatrixModal').classList.add('hidden');
+      if (res && res.localOnly) {
+        C.showToast('Matrix % masa kerja berhasil disimpan di sesi lokal.');
+      } else {
+        C.showToast(`Matrix % masa kerja Line ${ACTIVE_LINE} disimpan ke server & aktif di semua perangkat.`);
+      }
+    } catch (err) {
+      document.getElementById('editMatrixModal').classList.add('hidden');
+      C.showToast(`Matrix tersimpan lokal, tetapi gagal sinkron ke server: ${(err && err.message) || 'periksa koneksi'}`);
+    } finally {
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = prevLabel || 'Simpan Matrix';
+      }
+    }
+  }
+
+  /* ================= MODE CHOICE & CC SELECTION ================= */
+  function openModeChoiceModal() {
+    if (IS_WIRE_COLLECT) {
+      openAchievementInputModal('HKW');
+      return;
+    }
+    document.getElementById('modeChoiceModal').classList.remove('hidden');
+  }
+
+  function closeModeChoiceModal() {
+    document.getElementById('modeChoiceModal').classList.add('hidden');
+  }
+
+  function openCcSelectModal(preserveDate) {
+    closeModeChoiceModal();
+    const dateInput = document.getElementById('ccDateInput');
+    if (!preserveDate || !dateInput.value) {
+      dateInput.value = document.getElementById('modalDate').value || C.toISODate(new Date());
+    }
+    ccSelectedNiks = loadCcSelection(dateInput.value);
+    ccSourceTab = 'line';
+    document.getElementById('ccTabLine').classList.add('active');
+    document.getElementById('ccTabDb').classList.remove('active');
+    document.getElementById('ccSearchInput').value = '';
+    document.getElementById('ccShiftFilter').value = 'ALL';
+    document.getElementById('ccSectionFilter').value = 'ALL';
+    document.getElementById('ccSelectAllCheckbox').checked = false;
+    populateSectionDropdowns();
+    renderCcChecklist();
+    document.getElementById('ccSelectModal').classList.remove('hidden');
+  }
+
+  function closeCcSelectModal() {
+    document.getElementById('ccSelectModal').classList.add('hidden');
+  }
+
+  function getFilteredCcPool() {
+    const source = ccSourceTab === 'line' ? lineManpowerList : masterManpowerPool;
+    const shiftVal = document.getElementById('ccShiftFilter').value;
+    const secVal = document.getElementById('ccSectionFilter').value;
+    const q = (document.getElementById('ccSearchInput').value || '').trim().toLowerCase();
+
+    return source.filter(mp => {
+      if (!C.matchesShiftFilter(mp.shift, shiftVal)) return false;
+      if (secVal !== 'ALL' && (mp.section || '-') !== secVal) return false;
+      if (q && !`${mp.name} ${mp.nik} ${mp.section || ''}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }
+
+  function renderCcChecklist() {
+    const list = getFilteredCcPool();
+    const container = document.getElementById('ccListContainer');
+    document.getElementById('ccSelectedCount').textContent = ccSelectedNiks.size;
+    document.getElementById('ccSelectAllCheckbox').checked = list.length > 0 && list.every(mp => ccSelectedNiks.has(mp.nik));
+
+    if (list.length === 0) {
+      container.innerHTML = `<div class="empty-state" style="padding:28px;"><div class="empty-state-desc">Tidak ada manpower yang cocok dengan filter.</div></div>`;
+      return;
+    }
+
+    container.innerHTML = list.map(mp => {
+      const checked = ccSelectedNiks.has(mp.nik);
+      return `
+        <label class="cc-item-row ${checked ? 'selected' : ''}">
+          <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+            <input type="checkbox" class="cc-mp-chk" data-nik="${C.escapeHtml(mp.nik)}" ${checked ? 'checked' : ''} style="width:16px;height:16px;accent-color:#2563eb;">
+            <div style="min-width:0;">
+              <div style="font-size:12.5px;font-weight:700;color:#0f172a;">${C.escapeHtml(mp.name)}</div>
+              <div class="mono" style="font-size:11px;color:#64748b;">${C.escapeHtml(mp.nik)} · ${C.escapeHtml(mp.shift)} · ${C.escapeHtml(mp.section || '-')}${ccSourceTab === 'db' ? ` · ${C.escapeHtml(mp.line || '-')}` : ''}</div>
+            </div>
+          </div>
+          <span style="font-size:11px;font-weight:600;color:${checked ? '#2563eb' : '#94a3b8'};">${checked ? 'Ikut CC' : 'Tidak'}</span>
+        </label>
+      `;
+    }).join('');
+  }
+
+  /* ================= INPUT ACHIEVEMENT MODAL (EXCEL CELLS + ENTER FLOW) ================= */
+  function openAchievementInputModal(modeType) {
+    inputModeType = modeType;
+    closeModeChoiceModal();
+    closeCcSelectModal();
+
+    const modalDateEl = document.getElementById('modalDate');
+    if (IS_WIRE_COLLECT) {
+      if (!modalDateEl.value) modalDateEl.value = C.toISODate(new Date());
+      document.getElementById('achievementModalTitle').textContent = 'Input Output Wire Collect (Per Shift)';
+      document.getElementById('achievementModalSubtitle').textContent = 'Khusus Wire Collect: input Output per shift (Shift A & Shift B) tanpa WOS dan Downtime.';
+      document.getElementById('modalShiftWrap').classList.add('hidden');
+      document.getElementById('btnEditCcWrap').classList.add('hidden');
+    } else if (modeType === 'CC') {
+      modalDateEl.value = document.getElementById('ccDateInput').value || C.toISODate(new Date());
+      document.getElementById('achievementModalTitle').textContent = 'Input Achievement CC (Cash Carry / Lembur)';
+      document.getElementById('achievementModalSubtitle').textContent = 'Peserta CC terpilih. Tekan Enter: Output → WOS → DT → baris berikutnya. Non-CC otomatis Libur.';
+      document.getElementById('modalShiftWrap').classList.add('hidden');
+      document.getElementById('btnEditCcWrap').classList.remove('hidden');
+    } else {
+      if (!modalDateEl.value) modalDateEl.value = C.toISODate(new Date());
+      document.getElementById('achievementModalTitle').textContent = 'Input Achievement Produksi (HKW)';
+      document.getElementById('achievementModalSubtitle').textContent = 'Tekan Enter untuk pindah cepat: Output → WOS → DT → baris MP selanjutnya.';
+      document.getElementById('modalShiftWrap').classList.remove('hidden');
+      document.getElementById('btnEditCcWrap').classList.add('hidden');
+      // Shift pre-check rule
+      document.getElementById('modalShift').value = currentShift === 'ALL' ? '' : currentShift;
+    }
+
+    document.getElementById('modalSearch').value = '';
+    renderModalMpList();
+    document.getElementById('inputModal').classList.remove('hidden');
+  }
+
+  function closeInputModal() {
+    document.getElementById('inputModal').classList.add('hidden');
+  }
+
+  function getModalTargetMps() {
+    if (IS_WIRE_COLLECT) return WC_SHIFT_ROWS.slice();
+    if (inputModeType === 'CC') {
+      const poolMap = new Map();
+      masterManpowerPool.forEach(m => poolMap.set(m.nik, m));
+      lineManpowerList.forEach(m => poolMap.set(m.nik, m));
+      return Array.from(ccSelectedNiks).map(nik => poolMap.get(nik)).filter(Boolean);
+    }
+    const shiftVal = document.getElementById('modalShift').value;
+    if (!shiftVal) return [];
+    return lineManpowerList.filter(mp => C.matchesShiftFilter(mp.shift, shiftVal));
+  }
+
+  function openQuickAttendanceGateModal() {
+    const dateVal = document.getElementById('modalDate').value;
+    if (!dateVal) return C.showToast('Pilih tanggal terlebih dahulu.');
+    const rawList = getModalTargetMps();
+    if (rawList.length === 0) return C.showToast('Pilih Shift atau Peserta CC terlebih dahulu.');
+
+    const [y, m, d] = dateVal.split('-').map(Number);
+    const attMap = C.loadMonthStore('attendance', ACTIVE_LINE, y, m, () => ({}));
+    const shiftLabel = inputModeType === 'CC' ? 'CC (Lembur)' : document.getElementById('modalShift').value;
+
+    document.getElementById('quickAttTitle').textContent = `Validasi Absensi — ${C.formatDisplayDate(dateVal)} (${shiftLabel})`;
+    document.getElementById('quickAttInfoLabel').textContent = `${rawList.length} Manpower`;
+
+    const allAlreadyH = rawList.length > 0 && rawList.every(mp => (C.resolveMpDayValue(attMap, mp, d) || '') === 'H');
+    const allCb = document.getElementById('quickAttAllHadir');
+    allCb.checked = allAlreadyH;
+
+    const opts = ['', 'H', 'I', 'S', 'C', 'A', 'OFF', 'LIBUR'];
+    const labels = { '': '-- Pilih --', H: 'H (Hadir)', I: 'I (Izin)', S: 'S (Sakit)', C: 'C (Cuti)', A: 'A (Alpha)', OFF: 'OFF', LIBUR: 'LIBUR' };
+
+    const rowsHtml = rawList.map(mp => {
+      const curSt = C.resolveMpDayValue(attMap, mp, d) || '';
+      return `
+        <tr>
+          <td class="excel-meta sticky-col-name" title="${C.escapeHtml(mp.name)}">${C.escapeHtml(mp.name)}</td>
+          <td style="width:170px;padding:4px 8px;">
+            <select class="ctrl-select quick-att-sel" data-nik="${C.escapeHtml(mp.nik)}" style="height:30px;width:100%;">
+              ${opts.map(o => `<option value="${o}" ${curSt === o ? 'selected' : ''}>${labels[o]}</option>`).join('')}
+            </select>
+          </td>
+        </tr>
+      `;
+    }).join('');
+
+    const wrap = document.getElementById('quickAttTableWrap');
+    wrap.innerHTML = `
+      <table class="excel-table">
+        <thead>
+          <tr>
+            <th class="text-left sticky-col-name">Nama Manpower</th>
+            <th style="width:170px;">Status Kehadiran</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    `;
+
+    wrap.querySelectorAll('.quick-att-sel').forEach(sel => {
+      sel.addEventListener('change', () => {
+        if (sel.value !== 'H') allCb.checked = false;
+      });
+    });
+
+    document.getElementById('quickAttGateModal').classList.remove('hidden');
+  }
+
+  function saveQuickAttendanceGate() {
+    const dateVal = document.getElementById('modalDate').value;
+    if (!dateVal) return;
+    const [y, m, d] = dateVal.split('-').map(Number);
+    const attMap = C.loadMonthStore('attendance', ACTIVE_LINE, y, m, () => ({}));
+
+    let hadirCount = 0;
+    const sels = document.querySelectorAll('#quickAttTableWrap .quick-att-sel');
+    sels.forEach(sel => {
+      const nik = sel.dataset.nik;
+      const val = sel.value;
+      if (!attMap[nik]) attMap[nik] = {};
+      if (!val) delete attMap[nik][d];
+      else {
+        attMap[nik][d] = val;
+        if (val === 'H') hadirCount++;
+      }
+    });
+
+    if (inputModeType === 'CC') {
+      const ccSet = new Set(Array.from(sels).map(s => s.dataset.nik));
+      lineManpowerList.forEach(mp => {
+        if (!ccSet.has(mp.nik)) {
+          if (!attMap[mp.nik]) attMap[mp.nik] = {};
+          attMap[mp.nik][d] = 'LIBUR';
+        }
+      });
+    }
+
+    C.saveMonthStore('attendance', ACTIVE_LINE, y, m, attMap);
+    C.saveAttendanceMeta(ACTIVE_LINE, y, m, d, { mode: inputModeType });
+    syncedAttMonths.add(getMonthKey(y, m));
+    notifyParent({
+      type: 'attendanceUpdated',
+      sourceModule: 'ach',
+      line: ACTIVE_LINE,
+      year: y,
+      month: m,
+      attendanceStore: attMap,
+      attendanceMeta: C.loadAttendanceMeta(ACTIVE_LINE, y, m)
+    });
+
+    document.getElementById('quickAttGateModal').classList.add('hidden');
+    renderModalMpList();
+    renderTable();
+    C.showToast(`Absensi ${C.formatDisplayDate(dateVal)} tersimpan (${hadirCount} MP Hadir terbuka untuk input Achievement).`);
+  }
+
+  function renderModalMpList() {
+    const dateVal = document.getElementById('modalDate').value;
+    const container = document.getElementById('modalMpContainer');
+    const gateBar = document.getElementById('achGatekeeperBar');
+    const saveBtn = document.getElementById('btnSaveAchievements');
+
+    gateBar.classList.add('hidden');
+    saveBtn.disabled = false;
+
+    if (!dateVal) {
+      container.innerHTML = `<div class="empty-state" style="padding:28px;"><div class="empty-state-desc">Pilih tanggal terlebih dahulu.</div></div>`;
+      return;
+    }
+
+    if (!IS_WIRE_COLLECT && inputModeType === 'HKW' && !document.getElementById('modalShift').value) {
+      container.innerHTML = `<div class="empty-state" style="padding:36px;"><div class="empty-state-title">Pilih Shift Terlebih Dahulu</div><div class="empty-state-desc">Filter tabel utama masih All Shift. Silakan pilih Shift di atas untuk menampilkan daftar manpower.</div></div>`;
+      return;
+    }
+
+    const [y, m, d] = dateVal.split('-').map(Number);
+
+    if (IS_WIRE_COLLECT) {
+      const wcRows = WC_SHIFT_ROWS.map(row => {
+        const o = getMetricVal('OUTPUT', row, y, m, d);
+        return `
+          <tr class="mp-modal-row" data-name="${C.escapeHtml(row.name.toLowerCase())}" data-nik="${C.escapeHtml(row.nik)}">
+            <td class="excel-meta sticky-col-name" title="${C.escapeHtml(row.name)}">${C.escapeHtml(row.name)}</td>
+            <td style="width:180px;"><input type="number" step="any" class="excel-input excel-nav inp-out" data-col="out" data-nik="${C.escapeHtml(row.nik)}" data-name="${C.escapeHtml(row.name)}" value="${o !== undefined ? o : ''}" placeholder="0"></td>
+          </tr>
+        `;
+      }).join('');
+
+      container.innerHTML = `
+        <table class="excel-table">
+          <thead>
+            <tr>
+              <th class="text-left sticky-col-name">Unit Shift Wire Collect</th>
+              <th style="width:180px;">Output (Pcs)</th>
+            </tr>
+          </thead>
+          <tbody>${wcRows}</tbody>
+        </table>
+      `;
+      C.bindExcelNavigation(container);
+      filterModalMpList();
+      return;
+    }
+
+    if (!syncedAttMonths.has(getMonthKey(y, m))) {
+      syncGatekeeperAttendanceMonth(y, m);
+    }
+    const rawList = getModalTargetMps();
+    if (rawList.length === 0) {
+      container.innerHTML = `<div class="empty-state" style="padding:32px;"><div class="empty-state-desc">Tidak ada manpower terdaftar pada pilihan ini.</div></div>`;
+      return;
+    }
+
+    // GATEKEEPER ABSENSI: Hanya MP berstatus Hadir (H) yang boleh diisi Achievement
+    const gate = C.evaluateAttendanceGate(ACTIVE_LINE, rawList, dateVal);
+    const presentMps = gate.present.map(x => x.mp);
+    const absentSummary = gate.absent.map(x => `${x.mp.name} (${x.status})`);
+
+    if (presentMps.length === 0) {
+      saveBtn.disabled = true;
+      const reasonMsg = gate.unmarked.length > 0
+        ? `Absensi untuk tanggal <strong>${C.formatDisplayDate(dateVal)}</strong> belum diisi (${gate.unmarked.length} MP belum memiliki status kehadiran). Data kehadiran yang valid (Hadir / H) adalah prasyarat untuk mengisi Achievement.`
+        : `Tidak ada MP berstatus <strong>Hadir (H)</strong> pada tanggal <strong>${C.formatDisplayDate(dateVal)}</strong> (${gate.absent.length} MP berstatus tidak hadir / OFF / Libur).`;
+
+      container.innerHTML = `
+        <div class="gatekeeper-block-box">
+          <h3 class="gatekeeper-block-title">Gatekeeper Absensi: Input Achievement Terkunci</h3>
+          <p class="gatekeeper-block-desc">${reasonMsg}</p>
+          <div class="gatekeeper-block-actions">
+            <button type="button" class="btn btn-success" id="btnTriggerQuickAtt">${C.ICONS.plus} Isi / Validasi Absensi Tanggal Ini</button>
+            ${IS_EMBEDDED
+              ? `<button type="button" class="btn" id="btnSwitchAbsParent">Buka Tab Absensi Line</button>`
+              : `<a href="${C.appUrl(`line.html?line=${C.getLineCode(ACTIVE_LINE)}&module=abs`)}" class="btn">Buka Halaman Absensi Line</a>`
+            }
+          </div>
+        </div>
+      `;
+      const btnQuick = document.getElementById('btnTriggerQuickAtt');
+      if (btnQuick) btnQuick.addEventListener('click', openQuickAttendanceGateModal);
+      const btnSwAbs = document.getElementById('btnSwitchAbsParent');
+      if (btnSwAbs) {
+        btnSwAbs.addEventListener('click', () => {
+          closeInputModal();
+          notifyParent({ type: 'switchModule', module: 'abs' });
+        });
+      }
+      return;
+    }
+
+    // Gatekeeper summary bar showing present vs excluded absent MPs
+    gateBar.classList.remove('hidden');
+    gateBar.innerHTML = `
+      <div class="gatekeeper-meta-line">
+        <span>Gatekeeper Absensi Aktif</span>
+        <span class="gatekeeper-sep">·</span>
+        <strong style="color:#15803d;">${presentMps.length} MP Hadir (Siap Input)</strong>
+        ${gate.absent.length > 0 ? `<span class="gatekeeper-sep">·</span><span title="${C.escapeHtml(absentSummary.join(', '))}">${gate.absent.length} Tidak Hadir (Dikecualikan)</span>` : ''}
+        ${gate.unmarked.length > 0 ? `<span class="gatekeeper-sep">·</span><span style="color:#b45309;">${gate.unmarked.length} Belum Diabsen</span>` : ''}
+      </div>
+      <button type="button" class="btn btn-xs" id="btnEditAttInline">Ubah Absensi Tgl Ini</button>
+    `;
+    document.getElementById('btnEditAttInline').addEventListener('click', openQuickAttendanceGateModal);
+
+    const rows = presentMps.map(mp => {
+      const o = getMetricVal('OUTPUT', mp, y, m, d);
+      const w = getMetricVal('WOS', mp, y, m, d);
+      const dt = getMetricVal('DOWNTIME', mp, y, m, d);
+      return `
+        <tr class="mp-modal-row" data-name="${C.escapeHtml(mp.name.toLowerCase())}" data-nik="${C.escapeHtml(mp.nik)}">
+          <td class="excel-meta sticky-col-name" title="${C.escapeHtml(mp.name)}">${C.escapeHtml(mp.name)}</td>
+          <td style="width:128px;"><input type="number" step="any" class="excel-input excel-nav inp-out" data-col="out" data-nik="${C.escapeHtml(mp.nik)}" data-name="${C.escapeHtml(mp.name)}" value="${o !== undefined ? o : ''}" placeholder="-"></td>
+          <td style="width:128px;"><input type="number" step="any" class="excel-input excel-nav inp-wos" data-col="wos" data-nik="${C.escapeHtml(mp.nik)}" value="${w !== undefined ? w : ''}" placeholder="-" style="color:#4338ca;"></td>
+          <td style="width:128px;"><input type="number" step="any" class="excel-input excel-nav inp-dt" data-col="dt" data-nik="${C.escapeHtml(mp.nik)}" value="${dt !== undefined ? dt : ''}" placeholder="-" style="color:#dc2626;"></td>
+        </tr>
+      `;
+    }).join('');
+
+    container.innerHTML = `
+      <table class="excel-table">
+        <thead>
+          <tr>
+            <th class="text-left sticky-col-name">Nama Manpower (Hadir)</th>
+            <th style="width:128px;">Output (Pcs)</th>
+            <th style="width:128px;">WOS (Qty)</th>
+            <th style="width:128px;">Downtime (Mnt)</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+    `;
+
+    C.bindExcelNavigation(container);
+    filterModalMpList();
+  }
+
+  function filterModalMpList() {
+    const q = (document.getElementById('modalSearch').value || '').trim().toLowerCase();
+    document.querySelectorAll('#modalMpContainer .mp-modal-row').forEach(row => {
+      const match = !q || row.dataset.name.includes(q) || row.dataset.nik.toLowerCase().includes(q);
+      row.style.display = match ? '' : 'none';
+    });
+  }
+
+  function saveModalAchievements() {
+    const dateVal = document.getElementById('modalDate').value;
+    if (!dateVal) return C.showToast('Pilih tanggal terlebih dahulu.');
+    const [y, m, d] = dateVal.split('-').map(Number);
+
+    const rows = Array.from(document.querySelectorAll('#modalMpContainer .mp-modal-row'));
+    if (rows.length === 0) return C.showToast('Tidak ada manpower untuk disimpan.');
+
+    const records = [];
+    const shiftLabel = IS_WIRE_COLLECT ? 'PER_SHIFT' : (inputModeType === 'CC' ? 'CC' : document.getElementById('modalShift').value);
+
+    rows.forEach(row => {
+      const outInp = row.querySelector('.inp-out');
+      const wosInp = row.querySelector('.inp-wos');
+      const dtInp = row.querySelector('.inp-dt');
+
+      const nik = outInp.dataset.nik;
+      const name = outInp.dataset.name;
+      const out = outInp.value.trim();
+      const wos = IS_WIRE_COLLECT ? '' : (wosInp ? wosInp.value.trim() : '');
+      const dt = IS_WIRE_COLLECT ? '' : (dtInp ? dtInp.value.trim() : '');
+
+      if (out !== '' || wos !== '' || dt !== '') {
+        setDayValues(nik, y, m, d, out, wos, dt, false);
+        const mp = findMpByNik(lineManpowerList, nik) || findMpByNik(masterManpowerPool, nik);
+        records.push({
+          nik,
+          name: (mp && mp.name) || name || '',
+          shift: IS_WIRE_COLLECT ? (nik === 'WC_SHIFT_A' ? 'Shift A' : 'Shift B') : ((mp && mp.shift) || shiftLabel || ''),
+          section: IS_WIRE_COLLECT ? 'WIRE COLLECT' : ((mp && mp.section) || '-'),
+          output: out !== '' ? Number(out) : 0,
+          wos: IS_WIRE_COLLECT ? 0 : (wos !== '' ? Number(wos) : 0),
+          downtime: IS_WIRE_COLLECT ? 0 : (dt !== '' ? Number(dt) : 0)
+        });
+      }
+    });
+
+    if (!IS_WIRE_COLLECT && inputModeType === 'CC') {
+      const selectedSet = new Set(rows.map(r => r.dataset.nik));
+      lineManpowerList.forEach(mp => {
+        if (!selectedSet.has(mp.nik)) {
+          setDayValues(mp.nik, y, m, d, '', '', '', true);
+        }
+      });
+    }
+
+    saveMonthData(y, m);
+    postAchievementBatch(y, m, d, shiftLabel, records);
+    notifyParent({
+      type: 'achievementUpdated',
+      sourceModule: 'ach',
+      line: ACTIVE_LINE,
+      year: y,
+      month: m,
+      achievementStore: getMonthData(y, m)
+    });
+
+    if (y === currentYear && m === currentMonth) {
+      renderTable();
+      if (activeView === 'charts') renderDashboardCharts();
+    }
+    if (activeView === 'dossier') renderDossierTable();
+
+    closeInputModal();
+    C.showToast(`Achievement tanggal ${C.formatDisplayDate(dateVal)} berhasil disimpan.`);
+  }
+
+  /* ================= MULTI-DAY BULK EDIT (EXCEL TABLE) ================= */
+  function openBulkEditModal() {
+    const today = new Date();
+    const maxDay = new Date(currentYear, currentMonth, 0).getDate();
+    const endDay = Math.min(maxDay, today.getDate());
+    const startDay = Math.max(1, endDay - 3);
+    document.getElementById('bulkStartDate').value = `${currentYear}-${C.pad2(currentMonth)}-${C.pad2(startDay)}`;
+    document.getElementById('bulkEndDate').value = `${currentYear}-${C.pad2(currentMonth)}-${C.pad2(endDay)}`;
+    document.getElementById('bulkMetricFilter').value = currentMetric;
+    document.getElementById('bulkShiftFilter').value = currentShift;
+    document.getElementById('bulkSectionFilter').value = 'ALL';
+    document.getElementById('bulkSearch').value = '';
+    populateSectionDropdowns();
+    renderBulkEditTable();
+    document.getElementById('bulkEditModal').classList.remove('hidden');
+  }
+
+  function closeBulkEditModal() {
+    document.getElementById('bulkEditModal').classList.add('hidden');
+  }
+
+  function getDateListInRange(startStr, endStr) {
+    const s = C.parseFlexibleDate(startStr);
+    const e = C.parseFlexibleDate(endStr);
+    if (!s || !e || e < s) return [];
+    const dates = [];
+    const cur = new Date(s);
+    let safety = 0;
+    while (cur <= e && safety < 31) {
+      dates.push({
+        iso: C.toISODate(cur),
+        y: cur.getFullYear(),
+        m: cur.getMonth() + 1,
+        d: cur.getDate(),
+        label: `${cur.getDate()} ${C.MONTH_SHORT[cur.getMonth()]}`
+      });
+      cur.setDate(cur.getDate() + 1);
+      safety++;
+    }
+    return dates;
+  }
+
+  function renderBulkEditTable() {
+    const wrap = document.getElementById('bulkEditTableWrap');
+    const startVal = document.getElementById('bulkStartDate').value;
+    const endVal = document.getElementById('bulkEndDate').value;
+    const metricVal = document.getElementById('bulkMetricFilter').value;
+    const shiftVal = document.getElementById('bulkShiftFilter').value;
+    const secVal = document.getElementById('bulkSectionFilter').value;
+    const q = (document.getElementById('bulkSearch').value || '').trim().toLowerCase();
+
+    const dates = getDateListInRange(startVal, endVal);
+    if (dates.length === 0) {
+      wrap.innerHTML = `<div class="empty-state"><div class="empty-state-desc">Pilih rentang tanggal yang valid (maks. 31 hari).</div></div>`;
+      return;
+    }
+
+    const mps = IS_WIRE_COLLECT
+      ? WC_SHIFT_ROWS.filter(row => {
+          if (shiftVal !== 'ALL' && row.shift !== shiftVal) return false;
+          if (q && !`${row.name} ${row.shift}`.toLowerCase().includes(q)) return false;
+          return true;
+        })
+      : lineManpowerList.filter(mp => {
+          if (!C.matchesShiftFilter(mp.shift, shiftVal)) return false;
+          if (secVal !== 'ALL' && (mp.section || '-') !== secVal) return false;
+          if (q && !`${mp.name} ${mp.nik}`.toLowerCase().includes(q)) return false;
+          return true;
+        });
+
+    if (mps.length === 0) {
+      wrap.innerHTML = `<div class="empty-state"><div class="empty-state-desc">Tidak ada data untuk filter ini.</div></div>`;
+      return;
+    }
+
+    const metrics = IS_WIRE_COLLECT ? ['OUTPUT'] : (metricVal === 'ALL' ? ['OUTPUT', 'WOS', 'DOWNTIME'] : [metricVal]);
+    const mShort = { OUTPUT: 'OUT', WOS: 'WOS', DOWNTIME: 'DT' };
+
+    let head = `<tr>
+      <th rowspan="2" class="text-left sticky-col-name">${IS_WIRE_COLLECT ? 'Unit Shift Wire Collect' : 'Nama Manpower'}</th>`;
+    dates.forEach(dt => {
+      head += `<th colspan="${metrics.length}" class="mono">${dt.label}</th>`;
+    });
+    head += `</tr><tr>`;
+    dates.forEach(() => {
+      metrics.forEach(m => {
+        head += `<th style="min-width:68px;top:33px;">${mShort[m]}</th>`;
+      });
+    });
+    head += `</tr>`;
+
+    let body = '';
+    const stShortLabel = { S: 'Sakit', I: 'Izin', C: 'Cuti', A: 'Alpha', OFF: 'OFF', LIBUR: 'Libur', '': 'Belum Absen' };
+    mps.forEach(mp => {
+      body += `<tr>
+        <td class="excel-meta sticky-col-name" title="${C.escapeHtml(mp.name)}">${C.escapeHtml(mp.name)}</td>`;
+      dates.forEach((dt, di) => {
+        const attSt = IS_WIRE_COLLECT ? 'H' : C.getAttendanceStatusForMp(ACTIVE_LINE, mp, dt.y, dt.m, dt.d);
+        if (!IS_WIRE_COLLECT && attSt !== 'H') {
+          const blk = getAttendanceBlockMeta(attSt, attSt === 'LIBUR');
+          const blkCls = blk ? blk.cls : '';
+          const lbl = stShortLabel[attSt] || attSt || 'Belum Absen';
+          body += `<td colspan="${metrics.length}" class="bulk-locked-cell ${blkCls}" title="Gatekeeper Absensi: MP berstatus ${C.escapeHtml(lbl)} pada ${dt.label}">${C.escapeHtml(lbl)}</td>`;
+          return;
+        }
+        metrics.forEach((metric, mi) => {
+          const val = getMetricVal(metric, mp, dt.y, dt.m, dt.d);
+          const colId = `${di}_${mi}`;
+          body += `
+            <td>
+              <input type="number" step="any" class="excel-input excel-nav bulk-ach-inp" data-nik="${C.escapeHtml(mp.nik)}" data-name="${C.escapeHtml(mp.name)}" data-iso="${dt.iso}" data-metric="${metric}" data-col="${colId}" value="${val !== undefined ? val : ''}" placeholder="-">
+            </td>`;
+        });
+      });
+      body += `</tr>`;
+    });
+
+    wrap.innerHTML = `<table class="excel-table"><thead>${head}</thead><tbody>${body}</tbody></table>`;
+    C.bindExcelNavigation(wrap);
+  }
+
+  function saveBulkEdit() {
+    const inputs = document.querySelectorAll('#bulkEditTableWrap .bulk-ach-inp');
+    if (inputs.length === 0) return;
+
+    const grouped = {}; // `${iso}|${nik}` -> { iso, y, m, d, nik, name, OUTPUT, WOS, DOWNTIME }
+    const touchedMonths = new Set();
+
+    inputs.forEach(inp => {
+      const nik = inp.dataset.nik;
+      const name = inp.dataset.name;
+      const iso = inp.dataset.iso;
+      const metric = inp.dataset.metric;
+      const raw = inp.value.trim();
+      const [y, m, d] = iso.split('-').map(Number);
+
+      const data = getMonthData(y, m);
+      if (!data[metric][nik]) data[metric][nik] = {};
+      if (raw === '') delete data[metric][nik][d];
+      else {
+        data[metric][nik][d] = Number(raw);
+        if (data.STATUS[nik]) delete data.STATUS[nik][d];
+      }
+      touchedMonths.add(`${y}_${m}`);
+
+      const gk = `${iso}|${nik}`;
+      if (!grouped[gk]) grouped[gk] = { iso, y, m, d, nik, name };
+    });
+
+    const syncedAchMonths = [];
+    touchedMonths.forEach(ym => {
+      const [y, m] = ym.split('_').map(Number);
+      saveMonthData(y, m);
+      syncedAchMonths.push({ year: y, month: m, achievementStore: getMonthData(y, m) });
+    });
+
+    // Post per date to GSheets
+    const byDate = {};
+    Object.values(grouped).forEach(g => {
+      const data = getMonthData(g.y, g.m);
+      const o = data.OUTPUT[g.nik]?.[g.d];
+      const w = data.WOS[g.nik]?.[g.d];
+      const dt = data.DOWNTIME[g.nik]?.[g.d];
+      if (o !== undefined || w !== undefined || dt !== undefined) {
+        if (!byDate[g.iso]) byDate[g.iso] = { y: g.y, m: g.m, d: g.d, records: [] };
+        const mp = findMpByNik(lineManpowerList, g.nik) || findMpByNik(masterManpowerPool, g.nik);
+        byDate[g.iso].records.push({
+          nik: g.nik,
+          name: (mp && mp.name) || g.name || '',
+          shift: IS_WIRE_COLLECT ? (g.nik === 'WC_SHIFT_A' ? 'Shift A' : 'Shift B') : ((mp && mp.shift) || 'BULK'),
+          section: IS_WIRE_COLLECT ? 'WIRE COLLECT' : ((mp && mp.section) || '-'),
+          output: o || 0,
+          wos: w || 0,
+          downtime: dt || 0
+        });
+      }
+    });
+    Object.values(byDate).forEach(gr => postAchievementBatch(gr.y, gr.m, gr.d, 'BULK', gr.records));
+
+    notifyParent({
+      type: 'achievementUpdated',
+      sourceModule: 'ach',
+      line: ACTIVE_LINE,
+      months: syncedAchMonths
+    });
+
+    renderTable();
+    if (activeView === 'charts') renderDashboardCharts();
+    if (activeView === 'dossier') renderDossierTable();
+    closeBulkEditModal();
+    C.showToast('Perubahan multi-hari berhasil disimpan.');
+  }
+
+  /* ================= INSIGHTS & GRAFIK ================= */
+  function renderDashboardCharts() {
+    const daysInMonth = new Date(currentYear, currentMonth, 0).getDate();
+    const labels = Array.from({ length: daysInMonth }, (_, i) => `${i + 1}`);
+    const mpList = getActiveManpower();
+
+    let sumOut = 0, sumWos = 0, sumDt = 0;
+    const dailyOut = Array(daysInMonth).fill(0);
+    const dailyWos = Array(daysInMonth).fill(0);
+    const dailyDt = Array(daysInMonth).fill(0);
+    let cntGreen = 0, cntOrange = 0, cntRed = 0;
+
+    mpList.forEach(mp => {
+      const eff = getEffectiveTargetForMp(mp);
+      for (let d = 1; d <= daysInMonth; d++) {
+        if (isDayLibur(mp, currentYear, currentMonth, d)) continue;
+        const o = getMetricVal('OUTPUT', mp, currentYear, currentMonth, d);
+        const w = getMetricVal('WOS', mp, currentYear, currentMonth, d);
+        const dt = getMetricVal('DOWNTIME', mp, currentYear, currentMonth, d);
+
+        if (o !== undefined) {
+          sumOut += Number(o);
+          dailyOut[d - 1] += Number(o);
+          if (eff.effOutput > 0) {
+            const p = (Number(o) / eff.effOutput) * 100;
+            if (p >= 91) cntGreen++;
+            else if (p >= 71) cntOrange++;
+            else cntRed++;
+          }
+        }
+        if (w !== undefined) { sumWos += Number(w); dailyWos[d - 1] += Number(w); }
+        if (dt !== undefined) { sumDt += Number(dt); dailyDt[d - 1] += Number(dt); }
+      }
+    });
+
+    const effRatio = sumWos > 0 ? Math.round((sumOut / sumWos) * 100) : 0;
+    document.getElementById('kpiTotalOutput').textContent = sumOut.toLocaleString();
+    document.getElementById('kpiTotalWos').textContent = IS_WIRE_COLLECT ? '-' : sumWos.toLocaleString();
+    document.getElementById('kpiEffRatio').textContent = IS_WIRE_COLLECT ? 'Per Shift' : `${effRatio}%`;
+    document.getElementById('kpiTotalDowntime').textContent = IS_WIRE_COLLECT ? '-' : sumDt.toLocaleString();
+
+    C.renderGroupedBarChart(document.getElementById('chartOutputWos'), {
+      labels,
+      series: IS_WIRE_COLLECT
+        ? [{ label: 'Output Wire Collect (Pcs)', data: dailyOut, color: '#2563eb' }]
+        : [
+            { label: 'Output (Pcs)', data: dailyOut, color: '#2563eb' },
+            { label: 'WOS (Qty)', data: dailyWos, color: '#6366f1' }
+          ]
+    });
+
+    C.renderDonutChart(document.getElementById('chartTargetDist'), {
+      items: [
+        { label: '≥ 91% Target (Hijau)', value: cntGreen, color: '#16a34a' },
+        { label: '71–90% Target (Oranye)', value: cntOrange, color: '#ea580c' },
+        { label: '≤ 70% Target (Merah)', value: cntRed, color: '#dc2626' }
+      ]
+    });
+
+    C.renderLineChart(document.getElementById('chartDowntime'), {
+      labels,
+      yUnit: IS_WIRE_COLLECT ? ' pcs' : 'm',
+      series: IS_WIRE_COLLECT
+        ? [{ label: 'Tren Output Harian', data: dailyOut, color: '#2563eb', fill: '#93c5fd' }]
+        : [{ label: 'Downtime', data: dailyDt, color: '#dc2626', fill: '#f43f5e' }]
+    });
+
+    const ranking = mpList.map(mp => {
+      let tot = 0;
+      for (let d = 1; d <= daysInMonth; d++) {
+        const o = getMetricVal('OUTPUT', mp, currentYear, currentMonth, d);
+        if (o !== undefined) tot += Number(o);
+      }
+      return { label: mp.name, value: tot, color: '#059669' };
+    }).sort((a, b) => b.value - a.value).slice(0, 10);
+
+    C.renderHorizontalBarChart(document.getElementById('chartTopPerformers'), {
+      items: ranking,
+      unit: ' pcs'
+    });
+  }
+
+  /* ================= DOSSIER MP & INDIVIDUAL MODAL ================= */
+  function collectMpAchievementRange(mp, startDate, endDate) {
+    let sOut = 0, sWos = 0, sDt = 0, workDays = 0;
+    const eff = getEffectiveTargetForMp(mp);
+    const dailyLogs = [];
+
+    const cur = new Date(startDate);
+    while (cur <= endDate) {
+      const y = cur.getFullYear();
+      const m = cur.getMonth() + 1;
+      const d = cur.getDate();
+      if (!isDayLibur(mp, y, m, d)) {
+        const o = getMetricVal('OUTPUT', mp, y, m, d);
+        const w = getMetricVal('WOS', mp, y, m, d);
+        const dt = getMetricVal('DOWNTIME', mp, y, m, d);
+        if (o !== undefined || w !== undefined || dt !== undefined) {
+          workDays++;
+          if (o !== undefined) sOut += Number(o);
+          if (w !== undefined) sWos += Number(w);
+          if (dt !== undefined) sDt += Number(dt);
+          dailyLogs.push({
+            iso: C.toISODate(cur),
+            label: `${d} ${C.MONTH_SHORT[m - 1]}`,
+            output: o !== undefined ? Number(o) : 0,
+            wos: w !== undefined ? Number(w) : 0,
+            dt: dt !== undefined ? Number(dt) : 0,
+            outPct: (o !== undefined && eff.effOutput > 0) ? Math.round((Number(o) / eff.effOutput) * 100) : null,
+            wosPct: (w !== undefined && eff.effWos > 0) ? Math.round((Number(w) / eff.effWos) * 100) : null
+          });
+        }
+      }
+      cur.setDate(cur.getDate() + 1);
+    }
+
+    const ratio = sWos > 0 ? Math.round((sOut / sWos) * 100) : 0;
+    const targetPct = (workDays > 0 && eff.effOutput > 0) ? Math.round((sOut / (eff.effOutput * workDays)) * 100) : null;
+    return { sOut, sWos, sDt, workDays, ratio, targetPct, eff, dailyLogs };
+  }
+
+  function renderDossierTable() {
+    const startVal = document.getElementById('dossierStartDate').value;
+    const endVal = document.getElementById('dossierEndDate').value;
+    const shiftFilter = document.getElementById('dossierShiftFilter').value;
+    const secFilter = document.getElementById('dossierSectionFilter').value;
+    const searchQ = (document.getElementById('dossierSearch').value || '').trim().toLowerCase();
+
+    const startDate = C.parseFlexibleDate(startVal);
+    const endDate = C.parseFlexibleDate(endVal);
+    if (!startDate || !endDate || endDate < startDate) return;
+
+    const totalCalDays = Math.floor((endDate - startDate) / (1000 * 60 * 60 * 24)) + 1;
+    const weeks = Math.max(1, totalCalDays / 7);
+    const months = Math.max(1, totalCalDays / 30);
+
+    const filteredMps = IS_WIRE_COLLECT
+      ? WC_SHIFT_ROWS.filter(row => {
+          if (shiftFilter !== 'ALL' && row.shift !== shiftFilter) return false;
+          if (searchQ && !`${row.name} ${row.shift}`.toLowerCase().includes(searchQ)) return false;
+          return true;
+        })
+      : lineManpowerList.filter(mp => {
+          if (!C.matchesShiftFilter(mp.shift, shiftFilter)) return false;
+          if (secFilter !== 'ALL' && (mp.section || '-') !== secFilter) return false;
+          if (searchQ && !`${mp.name} ${mp.nik} ${mp.section || ''}`.toLowerCase().includes(searchQ)) return false;
+          return true;
+        });
+
+    const tbody = document.getElementById('dossierTableBody');
+    let sumOut = 0, sumWos = 0, sumDt = 0, sumWorkDays = 0;
+
+    tbody.innerHTML = filteredMps.map((mp, idx) => {
+      const r = collectMpAchievementRange(mp, startDate, endDate);
+      sumOut += r.sOut;
+      if (!IS_WIRE_COLLECT) { sumWos += r.sWos; sumDt += r.sDt; }
+      sumWorkDays += r.workDays;
+      const dailyAvg = r.workDays > 0 ? Math.round(r.sOut / r.workDays) : 0;
+      const weeklyAvg = Math.round(r.sOut / weeks);
+      const monthlyAvg = Math.round(r.sOut / months);
+
+      return `
+        <tr class="clickable-row dossier-mp-row" data-nik="${C.escapeHtml(mp.nik)}" title="Klik 2x untuk membuka grafik & detail">
+          <td class="text-center mono" style="color:#64748b;">${idx + 1}</td>
+          <td class="mono" style="color:#475569;">${C.escapeHtml(IS_WIRE_COLLECT ? mp.shift.replace('Shift ', 'SH-') : mp.nik)}</td>
+          <td style="font-weight:700;color:#0f172a;">${C.escapeHtml(mp.name)}</td>
+          <td style="color:#475569;">${C.escapeHtml(mp.section || '-')}</td>
+          <td style="color:#475569;">${C.escapeHtml(mp.shift)}</td>
+          <td class="text-center" style="font-weight:600;">${r.workDays} Hr</td>
+          <td class="text-right" style="font-weight:700;color:#2563eb;background:#eff6ff;">${r.sOut.toLocaleString()}</td>
+          <td class="text-right" style="font-weight:700;color:#4f46e5;">${IS_WIRE_COLLECT ? '-' : r.sWos.toLocaleString()}</td>
+          <td class="text-right" style="font-weight:700;color:${!IS_WIRE_COLLECT && r.sDt > 0 ? '#dc2626' : '#64748b'};">${IS_WIRE_COLLECT ? '-' : r.sDt.toLocaleString()}</td>
+          <td class="text-right">${dailyAvg.toLocaleString()}</td>
+          <td class="text-right">${weeklyAvg.toLocaleString()}</td>
+          <td class="text-right">${monthlyAvg.toLocaleString()}</td>
+          <td class="text-center" style="font-weight:700;color:${r.ratio >= 95 ? '#059669' : '#d97706'};">${IS_WIRE_COLLECT ? '-' : `${r.ratio}%`}</td>
+          <td class="text-center" style="font-weight:700;color:${getAttainmentColorHex(r.targetPct)};">${r.targetPct !== null ? `${r.targetPct}%` : '-'}</td>
+        </tr>
+      `;
+    }).join('') || `<tr><td colspan="14" style="text-align:center;padding:28px;color:#64748b;">Tidak ada data untuk ditampilkan.</td></tr>`;
+
+    const avgDaily = sumWorkDays > 0 ? Math.round(sumOut / (sumWorkDays / Math.max(1, filteredMps.length))) : 0;
+    const avgWeekly = Math.round(sumOut / weeks);
+    const ratioAll = sumWos > 0 ? Math.round((sumOut / sumWos) * 100) : 0;
+    const avgDt = Math.round(sumDt / totalCalDays);
+
+    document.getElementById('dossierDailyAvgOut').textContent = `${avgDaily.toLocaleString()} Pcs/Hr`;
+    document.getElementById('dossierWeeklyAvgOut').textContent = `${avgWeekly.toLocaleString()} Pcs/Mgg`;
+    document.getElementById('dossierAchRatio').textContent = IS_WIRE_COLLECT ? 'Output Only' : `${ratioAll}%`;
+    document.getElementById('dossierDailyAvgDt').textContent = IS_WIRE_COLLECT ? '-' : `${avgDt.toLocaleString()} Mnt/Hr`;
+  }
+
+  function openIndividualDossierModal(nik) {
+    const mp = (IS_WIRE_COLLECT ? WC_SHIFT_ROWS : lineManpowerList).find(m => m.nik === nik);
+    if (!mp) return;
+    activeDossierMp = mp;
+
+    const eff = getEffectiveTargetForMp(mp);
+    const idInfo = C.getIdentityInfo(mp);
+    document.getElementById('mpDossierTitle').textContent = `Dossier Achievement — ${mp.name}`;
+    document.getElementById('mpDossierSub').textContent =
+      `NIK ${mp.nik} · ${mp.section || '-'} · ${mp.shift} · Masa Kerja: ${eff.tenure.formatted} (Matrix ${eff.factorPct}%)${idInfo.history.length ? ` · ${idInfo.history.length}x Perubahan NIK` : ''}`;
+
+    document.getElementById('mpDossierPreset').value = '3m';
+    applyMpDossierPreset('3m');
+    document.getElementById('mpDossierModal').classList.remove('hidden');
+  }
+
+  function closeIndividualDossierModal() {
+    document.getElementById('mpDossierModal').classList.add('hidden');
+    activeDossierMp = null;
+  }
+
+  function applyMpDossierPreset(preset) {
+    const today = new Date();
+    let start = new Date(today);
+    if (preset === '3m') start.setMonth(start.getMonth() - 3);
+    else if (preset === '1y') start.setFullYear(start.getFullYear() - 1);
+    else if (preset === 'all') {
+      const stored = C.listStoredMonths(STORE_PREFIX, ACTIVE_LINE);
+      if (stored.length > 0) start = new Date(stored[0].year, stored[0].month - 1, 1);
+      else if (activeDossierMp && activeDossierMp.joinDate) start = C.parseFlexibleDate(activeDossierMp.joinDate) || new Date(today.getFullYear(), 0, 1);
+      else start = new Date(today.getFullYear(), 0, 1);
+    } else {
+      renderIndividualDossierContent();
+      return;
+    }
+
+    document.getElementById('mpDossierStart').value = C.toISODate(start);
+    document.getElementById('mpDossierEnd').value = C.toISODate(today);
+    renderIndividualDossierContent();
+  }
+
+  function renderIndividualDossierContent() {
+    if (!activeDossierMp) return;
+    const startVal = document.getElementById('mpDossierStart').value;
+    const endVal = document.getElementById('mpDossierEnd').value;
+    const startDate = C.parseFlexibleDate(startVal);
+    const endDate = C.parseFlexibleDate(endVal);
+    if (!startDate || !endDate || endDate < startDate) return;
+
+    const r = collectMpAchievementRange(activeDossierMp, startDate, endDate);
+    const totalDays = Math.floor((endDate - startDate) / (1000 * 60 * 60 * 24)) + 1;
+    const weeks = Math.max(1, totalDays / 7);
+    const avgDaily = r.workDays > 0 ? Math.round(r.sOut / r.workDays) : 0;
+
+    document.getElementById('mpDossierKpis').innerHTML = `
+      <div class="kpi-card">
+        <span class="kpi-label">Total Output (${r.workDays} Hr Kerja)</span>
+        <span class="kpi-value tabular" style="font-size:21px;color:#2563eb;">${r.sOut.toLocaleString()}</span>
+        <span class="kpi-sub">Rata2 ${avgDaily.toLocaleString()} Pcs/Hr · ${Math.round(r.sOut / weeks).toLocaleString()} Pcs/Mgg</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Total WOS</span>
+        <span class="kpi-value tabular" style="font-size:21px;color:#4f46e5;">${r.sWos.toLocaleString()}</span>
+        <span class="kpi-sub">Rasio Out/WOS: <strong>${r.ratio}%</strong></span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Pencapaian Target Efektif</span>
+        <span class="kpi-value tabular" style="font-size:21px;color:${getAttainmentColorHex(r.targetPct)};">${r.targetPct !== null ? `${r.targetPct}%` : '-'}</span>
+        <span class="kpi-sub">Target Efektif: ${r.eff.effOutput ? r.eff.effOutput.toLocaleString() : '-'} Pcs/Hr</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Total Downtime</span>
+        <span class="kpi-value tabular" style="font-size:21px;color:#dc2626;">${r.sDt.toLocaleString()} Mnt</span>
+        <span class="kpi-sub">Rata2 ${r.workDays > 0 ? (r.sDt / r.workDays).toFixed(1) : '0.0'} Mnt/Hr kerja</span>
+      </div>
+    `;
+
+    C.renderLineChart(document.getElementById('mpDossierChart'), {
+      labels: r.dailyLogs.map(x => x.label),
+      targetLine: r.eff.effOutput || undefined,
+      series: [
+        { label: 'Output', data: r.dailyLogs.map(x => x.output), color: '#2563eb', fill: '#3b82f6' },
+        { label: 'WOS', data: r.dailyLogs.map(x => x.wos), color: '#6366f1' }
+      ]
+    });
+
+    const tbody = document.getElementById('mpDossierDetailBody');
+    tbody.innerHTML = r.dailyLogs.slice().reverse().map(log => `
+      <tr>
+        <td class="mono">${C.formatDisplayDate(log.iso)}</td>
+        <td class="text-right mono" style="font-weight:700;">${log.output.toLocaleString()}</td>
+        <td class="text-right mono" style="color:#4f46e5;">${log.wos.toLocaleString()}</td>
+        <td class="text-right mono" style="color:${log.dt > 0 ? '#dc2626' : '#64748b'};">${log.dt.toLocaleString()}</td>
+        <td class="text-center mono" style="font-weight:700;color:${getAttainmentColorHex(log.outPct)};">${log.outPct !== null ? `${log.outPct}%` : '-'}</td>
+        <td class="text-center mono" style="font-weight:700;color:${getAttainmentColorHex(log.wosPct)};">${log.wosPct !== null ? `${log.wosPct}%` : '-'}</td>
+      </tr>
+    `).join('') || `<tr><td colspan="6" style="text-align:center;padding:24px;color:#64748b;">Belum ada catatan achievement pada rentang ini.</td></tr>`;
+  }
+
+  function exportIndividualMpExcel() {
+    if (!activeDossierMp) return;
+    const startVal = document.getElementById('mpDossierStart').value;
+    const endVal = document.getElementById('mpDossierEnd').value;
+    const startDate = C.parseFlexibleDate(startVal);
+    const endDate = C.parseFlexibleDate(endVal);
+    const r = collectMpAchievementRange(activeDossierMp, startDate, endDate);
+
+    const summaryHtml = `
+      <table>
+        <tr><th>Nama</th><td>${C.escapeHtml(activeDossierMp.name)}</td><th>NIK</th><td>="${C.escapeHtml(activeDossierMp.nik)}"</td></tr>
+        <tr><th>Line / Section</th><td>${C.escapeHtml(ACTIVE_LINE)} / ${C.escapeHtml(activeDossierMp.section || '-')}</td><th>Shift</th><td>${C.escapeHtml(activeDossierMp.shift)}</td></tr>
+        <tr><th>Join Date</th><td>${C.formatDisplayDate(activeDossierMp.joinDate)}</td><th>Masa Kerja</th><td>${C.escapeHtml(r.eff.tenure.formatted)} (Matrix ${r.eff.factorPct}%)</td></tr>
+        <tr><th>Total Output</th><td>${r.sOut}</td><th>Total WOS</th><td>${r.sWos}</td></tr>
+        <tr><th>Total Downtime</th><td>${r.sDt} Menit</td><th>Rasio Out/WOS</th><td>${r.ratio}%</td></tr>
+      </table>
+      ${document.getElementById('mpDossierDetailTable').outerHTML}
+    `;
+    const safeName = activeDossierMp.name.replace(/[^a-zA-Z0-9_-]/g, '_');
+    C.exportHtmlTableToExcel(
+      `Dossier Achievement Personal - ${activeDossierMp.name} (${startVal} s/d ${endVal})`,
+      summaryHtml,
+      `Dossier_Achievement_${safeName}_${startVal}_sd_${endVal}.xls`
+    );
+  }
+
+  /* ================= MP MANAGEMENT ================= */
+  function openMpManagementModal() {
+    document.getElementById('mpManagementModal').classList.remove('hidden');
+    switchMpSubTab('current');
+  }
+
+  function closeMpManagementModal() {
+    document.getElementById('mpManagementModal').classList.add('hidden');
+    cancelDeleteMp();
+  }
+
+  function switchMpSubTab(tab) {
+    ['current', 'gdocs', 'nik'].forEach(t => {
+      const cap = t === 'current' ? 'Current' : t === 'gdocs' ? 'Gdocs' : 'Nik';
+      document.getElementById(`mpSubTab${cap}`).classList.toggle('hidden', t !== tab);
+      document.getElementById(`mpTab${cap}Btn`).classList.toggle('active', t === tab);
+    });
+    if (tab === 'current') renderMpManagementList();
+    if (tab === 'gdocs') renderGdocsPoolList();
+    if (tab === 'nik') renderNikHistoryTab();
+  }
+
+  function renderMpManagementList() {
+    const q = (document.getElementById('currentMpSearch').value || '').toLowerCase();
+    const s = document.getElementById('currentMpShiftFilter').value;
+    const container = document.getElementById('currentMpContainer');
+
+    const list = lineManpowerList.filter(mp => {
+      if (s !== 'ALL' && mp.shift !== s) return false;
+      if (q && !`${mp.name} ${mp.nik} ${mp.section || ''}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    if (list.length === 0) {
+      container.innerHTML = `<div class="empty-state" style="padding:24px;"><div class="empty-state-desc">Belum ada manpower DIRECT di line ini.</div></div>`;
+      return;
+    }
+
+    container.innerHTML = list.map(mp => `
+      <div class="mp-list-row">
+        <div>
+          <div style="font-size:12.5px;font-weight:700;">${C.escapeHtml(mp.name)}</div>
+          <div class="mono" style="font-size:11px;color:#64748b;">${C.escapeHtml(mp.nik)} · ${C.escapeHtml(mp.shift)} · ${C.escapeHtml(mp.section || '-')}</div>
+        </div>
+        <button type="button" class="btn btn-danger-ghost btn-del-mp" data-nik="${C.escapeHtml(mp.nik)}" data-name="${C.escapeHtml(mp.name)}">${C.ICONS.trash}<span>Hapus</span></button>
+      </div>
+    `).join('');
+  }
+
+  function renderGdocsPoolList() {
+    const q = (document.getElementById('gdocsMpSearch').value || '').toLowerCase();
+    const container = document.getElementById('gdocsMpContainer');
+    const existing = new Set();
+    lineManpowerList.forEach(m => {
+      if (m && m.nik) {
+        existing.add(m.nik);
+        existing.add(C.normalizeNikKey(m.nik));
+      }
+    });
+    const pool = masterManpowerPool.filter(m =>
+      (m.proses || 'DIRECT').toUpperCase().trim() === 'DIRECT' &&
+      !existing.has(m.nik) &&
+      !existing.has(C.normalizeNikKey(m.nik)) &&
+      (!q || `${m.name} ${m.nik} ${m.line || ''}`.toLowerCase().includes(q))
+    );
+
+    if (pool.length === 0) {
+      container.innerHTML = `<div class="empty-state" style="padding:24px;"><div class="empty-state-desc">Tidak ada manpower DIRECT tambahan yang tersedia.</div></div>`;
+      return;
+    }
+
+    container.innerHTML = pool.map(mp => `
+      <div class="mp-list-row">
+        <div>
+          <div style="font-size:12.5px;font-weight:700;">${C.escapeHtml(mp.name)}</div>
+          <div class="mono" style="font-size:11px;color:#64748b;">${C.escapeHtml(mp.nik)} · ${C.escapeHtml(mp.line || '-')} · ${C.escapeHtml(mp.section || '-')}</div>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <select class="ctrl-select" id="addShift_${C.escapeHtml(mp.nik)}" style="height:32px;">
+            <option value="Shift A" ${mp.shift === 'Shift A' ? 'selected' : ''}>Shift A</option>
+            <option value="Shift B" ${mp.shift === 'Shift B' ? 'selected' : ''}>Shift B</option>
+            <option value="Non-shift" ${mp.shift === 'Non-shift' ? 'selected' : ''}>Non-shift</option>
+          </select>
+          <button type="button" class="btn btn-primary btn-sm btn-add-mp" data-nik="${C.escapeHtml(mp.nik)}">${C.ICONS.plus}<span>Tambah</span></button>
+        </div>
+      </div>
+    `).join('');
+  }
+
+  function renderNikHistoryTab() {
+    const sel = document.getElementById('manualNewNik');
+    sel.innerHTML = lineManpowerList.map(mp => `<option value="${C.escapeHtml(mp.nik)}">${C.escapeHtml(mp.name)} (${C.escapeHtml(mp.nik)})</option>`).join('');
+    document.getElementById('manualNikDate').value = C.toISODate(new Date());
+
+    const listEl = document.getElementById('nikHistoryListContainer');
+    const items = [];
+    lineManpowerList.forEach(mp => {
+      const info = C.getIdentityInfo(mp);
+      if (info.history && info.history.length > 0) {
+        info.history.forEach(h => items.push({ mp, ...h }));
+      }
+    });
+
+    if (items.length === 0) {
+      listEl.innerHTML = `<div class="empty-state" style="padding:20px;"><div class="empty-state-desc">Belum ada riwayat perubahan NIK yang tercatat.</div></div>`;
+      return;
+    }
+
+    listEl.innerHTML = items.map(it => `
+      <div class="mp-list-row">
+        <div>
+          <div style="font-size:12.5px;font-weight:700;">${C.escapeHtml(it.mp.name)}</div>
+          <div class="mono" style="font-size:11.5px;color:#2563eb;font-weight:600;">${C.escapeHtml(it.oldNik)} &rarr; ${C.escapeHtml(it.newNik)}</div>
+          <div style="font-size:11px;color:#64748b;">Tanggal Perubahan: ${C.formatDisplayDate(it.changeDate)} · ${C.escapeHtml(it.reason || '')}</div>
+        </div>
+      </div>
+    `).join('');
+  }
+
+  function cancelDeleteMp() {
+    pendingDeleteNik = null;
+    document.getElementById('deleteConfirmBanner').classList.add('hidden');
+  }
+
+  /* ================= VIEW SWITCHING & CSV EXPORT ================= */
+  function switchView(view) {
+    activeView = view;
+    const map = { grid: 'Grid', charts: 'Charts', dossier: 'Dossier', target: 'Target' };
+    Object.keys(map).forEach(v => {
+      const pane = document.getElementById(`view${map[v]}`);
+      const tab = document.getElementById(`tabBtn${map[v]}`);
+      if (pane) pane.classList.toggle('hidden', v !== view);
+      if (tab) tab.classList.toggle('active', v === view);
+    });
+    document.getElementById('mainToolbar').classList.toggle('hidden', view === 'dossier' || view === 'target');
+    refreshTodayBtn();
+    if (view === 'charts') renderDashboardCharts();
+    if (view === 'dossier') renderDossierTable();
+    if (view === 'target') renderTargetViews();
+    notifyParent({ type: 'viewSynced', module: 'ach', view });
+  }
+
+  function exportGridCsv() {
+    const daysInMonth = new Date(currentYear, currentMonth, 0).getDate();
+    const mpList = getActiveManpower();
+    const csv = [];
+    const effectiveMetric = IS_WIRE_COLLECT ? 'OUTPUT' : currentMetric;
+
+    if (effectiveMetric === 'ALL') {
+      const h = ['NO', 'NIK', 'NAMA MANPOWER', 'SECTION', 'SHIFT'];
+      for (let d = 1; d <= daysInMonth; d++) h.push(`Tgl ${d} OUT`, `Tgl ${d} WOS`, `Tgl ${d} DT`);
+      h.push('TOTAL OUT', 'TOTAL WOS', 'TOTAL DT');
+      csv.push(h.join(','));
+
+      mpList.forEach((mp, i) => {
+        const row = [i + 1, `="${mp.nik}"`, `"${mp.name}"`, `"${mp.section || '-'}"`, `"${mp.shift}"`];
+        let sO = 0, sW = 0, sD = 0;
+        for (let d = 1; d <= daysInMonth; d++) {
+          const o = getMetricVal('OUTPUT', mp, currentYear, currentMonth, d) || 0;
+          const w = getMetricVal('WOS', mp, currentYear, currentMonth, d) || 0;
+          const dt = getMetricVal('DOWNTIME', mp, currentYear, currentMonth, d) || 0;
+          sO += Number(o); sW += Number(w); sD += Number(dt);
+          row.push(o, w, dt);
+        }
+        row.push(sO, sW, sD);
+        csv.push(row.join(','));
+      });
+    } else {
+      const h = IS_WIRE_COLLECT
+        ? ['NO', 'UNIT SHIFT', 'SHIFT']
+        : ['NO', 'NIK', 'NAMA MANPOWER', 'SECTION', 'SHIFT'];
+      for (let d = 1; d <= daysInMonth; d++) h.push(`Tgl ${d}`);
+      h.push(IS_WIRE_COLLECT ? 'TOTAL OUTPUT' : 'TOTAL');
+      csv.push(h.join(','));
+
+      mpList.forEach((mp, i) => {
+        const row = IS_WIRE_COLLECT
+          ? [i + 1, `"${mp.name}"`, `"${mp.shift}"`]
+          : [i + 1, `="${mp.nik}"`, `"${mp.name}"`, `"${mp.section || '-'}"`, `"${mp.shift}"`];
+        let s = 0;
+        for (let d = 1; d <= daysInMonth; d++) {
+          const v = getMetricVal(effectiveMetric, mp, currentYear, currentMonth, d) || 0;
+          s += Number(v);
+          row.push(v);
+        }
+        row.push(s);
+        csv.push(row.join(','));
+      });
+    }
+
+    const blob = new Blob([csv.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    C.downloadBlob(blob, `Achievement_${ACTIVE_LINE}_${effectiveMetric}_${currentYear}_${C.pad2(currentMonth)}.csv`);
+  }
+
+  /* ================= EVENTS & BOOTSTRAP ================= */
+  function bindEvents() {
+    document.querySelectorAll('.nav-tab').forEach(btn => {
+      btn.addEventListener('click', () => switchView(btn.dataset.view));
+    });
+
+    document.querySelectorAll('#metricSegmented .seg-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        currentMetric = btn.dataset.metric;
+        document.querySelectorAll('#metricSegmented .seg-btn').forEach(b => b.classList.toggle('active', b === btn));
+        renderTable();
+      });
+    });
+
+    document.getElementById('shiftFilter').addEventListener('change', (e) => {
+      currentShift = e.target.value;
+      renderTable();
+      if (activeView === 'charts') renderDashboardCharts();
+    });
+    document.getElementById('searchInput').addEventListener('input', renderTable);
+
+    // Month Picker
+    document.getElementById('monthPickerBtn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      const pop = document.getElementById('monthPickerPopover');
+      if (pop.classList.contains('hidden')) {
+        pickerYear = currentYear;
+        renderMonthPickerGrid();
+        pop.classList.remove('hidden');
+      } else {
+        pop.classList.add('hidden');
+      }
+    });
+    document.getElementById('btnPrevYear').addEventListener('click', (e) => { e.stopPropagation(); pickerYear--; renderMonthPickerGrid(); });
+    document.getElementById('btnNextYear').addEventListener('click', (e) => { e.stopPropagation(); pickerYear++; renderMonthPickerGrid(); });
+    document.addEventListener('click', (e) => {
+      const wrap = document.getElementById('monthPickerWrapper');
+      if (wrap && !wrap.contains(e.target)) document.getElementById('monthPickerPopover').classList.add('hidden');
+    });
+
+    // Floating Today
+    document.getElementById('gridScrollContainer').addEventListener('scroll', refreshTodayBtn);
+    window.addEventListener('resize', refreshTodayBtn);
+    document.getElementById('floatingTodayBtn').addEventListener('click', jumpToToday);
+
+    // Toolbar actions
+    const btnOpenMpMgmt = document.getElementById('btnOpenMpMgmt');
+    const btnOpenBulkEdit = document.getElementById('btnOpenBulkEdit');
+    const btnOpenInputChoice = document.getElementById('btnOpenInputChoice');
+    const btnForceRefreshLine = document.getElementById('btnForceRefreshLine');
+    if (btnForceRefreshLine) {
+      btnForceRefreshLine.addEventListener('click', forceRefreshDirectFromGsheets);
+    }
+    document.getElementById('btnExportCsv').addEventListener('click', exportGridCsv);
+    if (!IS_LEADER) {
+      if (btnOpenMpMgmt) btnOpenMpMgmt.addEventListener('click', openMpManagementModal);
+      if (btnOpenBulkEdit) btnOpenBulkEdit.addEventListener('click', openBulkEditModal);
+      if (btnOpenInputChoice) btnOpenInputChoice.addEventListener('click', openModeChoiceModal);
+    }
+
+    // Target Proses tab & modals
+    document.getElementById('subTabTargetMain').addEventListener('click', () => switchTargetSubTab('main'));
+    document.getElementById('subTabTargetMatrix').addEventListener('click', () => switchTargetSubTab('matrix'));
+    const btnOpenTargetEdit = document.getElementById('btnOpenTargetEditModal');
+    const btnOpenMatrixEdit = document.getElementById('btnOpenMatrixEditModal');
+    if (!IS_LEADER) {
+      if (btnOpenTargetEdit) btnOpenTargetEdit.addEventListener('click', openEditTargetModal);
+      if (btnOpenMatrixEdit) btnOpenMatrixEdit.addEventListener('click', openEditMatrixModal);
+    }
+    document.getElementById('btnCloseEditTarget').addEventListener('click', () => document.getElementById('editTargetModal').classList.add('hidden'));
+    document.getElementById('btnCloseEditMatrix').addEventListener('click', () => document.getElementById('editMatrixModal').classList.add('hidden'));
+    document.getElementById('btnAddCustomSection').addEventListener('click', () => {
+      const inp = document.getElementById('newSectionNameInput');
+      const name = (inp.value || '').trim();
+      if (!name) return;
+      if (!targetConfig.main[name]) targetConfig.main[name] = { output: 0, wos: 0 };
+      inp.value = '';
+      renderEditTargetTable();
+    });
+    document.getElementById('btnSaveTargetMain').addEventListener('click', saveEditTargetMain);
+    document.getElementById('btnSaveTargetMatrix').addEventListener('click', saveEditTargetMatrix);
+
+    // Mode choice
+    document.getElementById('btnCloseModeChoice').addEventListener('click', closeModeChoiceModal);
+    document.getElementById('btnChooseHkw').addEventListener('click', () => openAchievementInputModal('HKW'));
+    document.getElementById('btnChooseCc').addEventListener('click', () => openCcSelectModal(false));
+
+    // CC Select modal
+    document.getElementById('btnCloseCcSelect').addEventListener('click', closeCcSelectModal);
+    document.getElementById('ccDateInput').addEventListener('change', (e) => {
+      ccSelectedNiks = loadCcSelection(e.target.value);
+      renderCcChecklist();
+    });
+    document.getElementById('ccTabLine').addEventListener('click', () => {
+      ccSourceTab = 'line';
+      document.getElementById('ccTabLine').classList.add('active');
+      document.getElementById('ccTabDb').classList.remove('active');
+      renderCcChecklist();
+    });
+    document.getElementById('ccTabDb').addEventListener('click', () => {
+      ccSourceTab = 'db';
+      document.getElementById('ccTabDb').classList.add('active');
+      document.getElementById('ccTabLine').classList.remove('active');
+      renderCcChecklist();
+    });
+    document.getElementById('ccShiftFilter').addEventListener('change', renderCcChecklist);
+    document.getElementById('ccSectionFilter').addEventListener('change', renderCcChecklist);
+    document.getElementById('ccSearchInput').addEventListener('input', renderCcChecklist);
+
+    document.getElementById('ccSelectAllCheckbox').addEventListener('change', (e) => {
+      getFilteredCcPool().forEach(mp => {
+        if (e.target.checked) ccSelectedNiks.add(mp.nik);
+        else ccSelectedNiks.delete(mp.nik);
+      });
+      saveCcSelection(document.getElementById('ccDateInput').value);
+      renderCcChecklist();
+    });
+
+    document.getElementById('ccListContainer').addEventListener('change', (e) => {
+      if (!e.target.classList.contains('cc-mp-chk')) return;
+      const nik = e.target.dataset.nik;
+      if (e.target.checked) ccSelectedNiks.add(nik);
+      else ccSelectedNiks.delete(nik);
+      saveCcSelection(document.getElementById('ccDateInput').value);
+      renderCcChecklist();
+    });
+
+    document.getElementById('btnConfirmCcSelection').addEventListener('click', () => {
+      if (ccSelectedNiks.size === 0) return C.showToast('Pilih minimal 1 peserta CC terlebih dahulu.');
+      saveCcSelection(document.getElementById('ccDateInput').value);
+      openAchievementInputModal('CC');
+    });
+
+    // Input modal
+    document.getElementById('btnCloseInputModal').addEventListener('click', closeInputModal);
+    document.getElementById('modalDate').addEventListener('change', renderModalMpList);
+    document.getElementById('modalShift').addEventListener('change', renderModalMpList);
+    document.getElementById('modalSearch').addEventListener('input', filterModalMpList);
+    document.getElementById('btnBackToEditCc').addEventListener('click', () => {
+      closeInputModal();
+      openCcSelectModal(true);
+    });
+    document.getElementById('btnSaveAchievements').addEventListener('click', saveModalAchievements);
+
+    // Bulk edit
+    document.getElementById('btnCloseBulkEdit').addEventListener('click', closeBulkEditModal);
+    ['bulkStartDate', 'bulkEndDate', 'bulkMetricFilter', 'bulkShiftFilter', 'bulkSectionFilter'].forEach(id => {
+      document.getElementById(id).addEventListener('change', renderBulkEditTable);
+    });
+    document.getElementById('bulkSearch').addEventListener('input', renderBulkEditTable);
+    document.getElementById('btnSaveBulkEdit').addEventListener('click', saveBulkEdit);
+
+    // Dossier tab
+    ['dossierStartDate', 'dossierEndDate', 'dossierShiftFilter', 'dossierSectionFilter'].forEach(id => {
+      document.getElementById(id).addEventListener('change', renderDossierTable);
+    });
+    document.getElementById('dossierSearch').addEventListener('input', renderDossierTable);
+    document.getElementById('btnExportDossierExcel').addEventListener('click', () => {
+      const s = document.getElementById('dossierStartDate').value;
+      const e = document.getElementById('dossierEndDate').value;
+      C.exportHtmlTableToExcel(
+        `DOSSIER REKAPITULASI ACHIEVEMENTS - LINE ${ACTIVE_LINE} (${s} s/d ${e})`,
+        document.getElementById('dossierTable').outerHTML,
+        `Dossier_Achievement_${ACTIVE_LINE}_${s}_sd_${e}.xls`
+      );
+    });
+
+    document.getElementById('dossierTableBody').addEventListener('dblclick', (e) => {
+      const row = e.target.closest('.dossier-mp-row');
+      if (row) openIndividualDossierModal(row.dataset.nik);
+    });
+
+    // Individual Dossier modal
+    document.getElementById('btnCloseMpDossier').addEventListener('click', closeIndividualDossierModal);
+    document.getElementById('mpDossierPreset').addEventListener('change', (e) => applyMpDossierPreset(e.target.value));
+    document.getElementById('mpDossierStart').addEventListener('change', () => {
+      document.getElementById('mpDossierPreset').value = 'custom';
+      renderIndividualDossierContent();
+    });
+    document.getElementById('mpDossierEnd').addEventListener('change', () => {
+      document.getElementById('mpDossierPreset').value = 'custom';
+      renderIndividualDossierContent();
+    });
+    document.getElementById('btnExportIndividualExcel').addEventListener('click', exportIndividualMpExcel);
+
+    // MP Management
+    document.getElementById('btnCloseMpMgmt').addEventListener('click', closeMpManagementModal);
+    document.getElementById('mpTabCurrentBtn').addEventListener('click', () => switchMpSubTab('current'));
+    document.getElementById('mpTabGdocsBtn').addEventListener('click', () => switchMpSubTab('gdocs'));
+    document.getElementById('mpTabNikBtn').addEventListener('click', () => switchMpSubTab('nik'));
+    document.getElementById('currentMpSearch').addEventListener('input', renderMpManagementList);
+    document.getElementById('currentMpShiftFilter').addEventListener('change', renderMpManagementList);
+    document.getElementById('gdocsMpSearch').addEventListener('input', renderGdocsPoolList);
+
+    document.getElementById('currentMpContainer').addEventListener('click', (e) => {
+      const btn = e.target.closest('.btn-del-mp');
+      if (!btn) return;
+      pendingDeleteNik = btn.dataset.nik;
+      document.getElementById('deleteTargetName').textContent = btn.dataset.name;
+      document.getElementById('deleteConfirmBanner').classList.remove('hidden');
+    });
+    function executeScopedDeleteMp(scope) {
+      if (!pendingDeleteNik) return;
+      const targetNik = pendingDeleteNik;
+      const targetNorm = C.normalizeNikKey(targetNik);
+      const mpObj = findMpByNik(lineManpowerList, targetNik) || findMpByNik(masterManpowerPool, targetNik);
+      const isTarget = (m) => m && (m.nik === targetNik || (targetNorm && C.normalizeNikKey(m.nik) === targetNorm));
+
+      let updatedAbs = null;
+      let updatedAch = null;
+
+      if (scope === 'abs' || scope === 'both') {
+        const achKey = `line_mp_ach_${C.canonicalLineName(ACTIVE_LINE) || ACTIVE_LINE}`;
+        if (scope === 'abs' && !C.safeGetItem(achKey)) {
+          C.saveAchievementLineRoster(ACTIVE_LINE, lineManpowerList);
+        }
+        C.excludeMpFromModule(ACTIVE_LINE, 'abs', mpObj || targetNik);
+        const curAbs = C.loadLineRoster(ACTIVE_LINE);
+        updatedAbs = curAbs.filter(m => !isTarget(m));
+        C.saveLineRoster(ACTIVE_LINE, updatedAbs);
+      }
+
+      if (scope === 'ach' || scope === 'both') {
+        C.excludeMpFromModule(ACTIVE_LINE, 'ach', mpObj || targetNik);
+        lineManpowerList = lineManpowerList.filter(m => !isTarget(m));
+        C.saveAchievementLineRoster(ACTIVE_LINE, lineManpowerList);
+        updatedAch = lineManpowerList;
+      }
+
+      notifyParent({
+        type: 'rosterUpdated',
+        sourceModule: 'ach',
+        scope,
+        excludedNik: targetNik,
+        line: ACTIVE_LINE,
+        lineRoster: updatedAbs || undefined,
+        achRoster: updatedAch || undefined,
+        masterPool: masterManpowerPool
+      });
+
+      const scopeLabel = scope === 'abs' ? 'Absensi saja' : scope === 'ach' ? 'Achievements saja' : 'Absensi & Achievements';
+      C.showToast(`${(mpObj && mpObj.name) || targetNik} dikeluarkan dari ${scopeLabel}.`);
+      cancelDeleteMp();
+      populateSectionDropdowns();
+      renderMpManagementList();
+      renderTable();
+      renderTargetViews();
+    }
+
+    document.getElementById('btnCancelDeleteMp').addEventListener('click', cancelDeleteMp);
+    document.getElementById('btnExecDeleteAbs').addEventListener('click', () => executeScopedDeleteMp('abs'));
+    document.getElementById('btnExecDeleteAch').addEventListener('click', () => executeScopedDeleteMp('ach'));
+    document.getElementById('btnExecDeleteBoth').addEventListener('click', () => executeScopedDeleteMp('both'));
+
+    document.getElementById('gdocsMpContainer').addEventListener('click', (e) => {
+      const btn = e.target.closest('.btn-add-mp');
+      if (!btn) return;
+      const nik = btn.dataset.nik;
+      const mp = findMpByNik(masterManpowerPool, nik);
+      if (!mp) return;
+      C.unexcludeMpFromModule(ACTIVE_LINE, 'ach', mp);
+      const selShift = document.getElementById(`addShift_${nik}`)?.value || mp.shift;
+      lineManpowerList.push({ ...mp, shift: selShift });
+      lineManpowerList.sort((a, b) => a.shift.localeCompare(b.shift) || a.name.localeCompare(b.name));
+      C.saveAchievementLineRoster(ACTIVE_LINE, lineManpowerList);
+      notifyParent({
+        type: 'rosterUpdated',
+        sourceModule: 'ach',
+        scope: 'ach',
+        addedNik: mp.nik,
+        line: ACTIVE_LINE,
+        achRoster: lineManpowerList,
+        masterPool: masterManpowerPool
+      });
+      populateSectionDropdowns();
+      renderGdocsPoolList();
+      renderTable();
+      renderTargetViews();
+    });
+
+    document.getElementById('btnSaveManualNik').addEventListener('click', () => {
+      const oldNik = (document.getElementById('manualOldNik').value || '').trim();
+      const newNik = document.getElementById('manualNewNik').value;
+      const dt = document.getElementById('manualNikDate').value;
+      const mp = lineManpowerList.find(m => m.nik === newNik);
+      if (!oldNik || !newNik) return C.showToast('Isi NIK lama dan pilih NIK baru.');
+      C.registerManualNikChange(oldNik, newNik, dt, mp ? mp.name : '');
+      document.getElementById('manualOldNik').value = '';
+      renderNikHistoryTab();
+      renderTable();
+      C.showToast(`NIK ${oldNik} berhasil ditautkan ke ${newNik}.`);
+    });
+
+    document.getElementById('btnCloseQuickAtt').addEventListener('click', () => {
+      document.getElementById('quickAttGateModal').classList.add('hidden');
+    });
+    document.getElementById('quickAttAllHadir').addEventListener('change', (e) => {
+      if (e.target.checked) {
+        document.querySelectorAll('#quickAttTableWrap .quick-att-sel').forEach(sel => { sel.value = 'H'; });
+      }
+    });
+    document.getElementById('btnSaveQuickAtt').addEventListener('click', saveQuickAttendanceGate);
+
+    bindTableHoverPopovers();
+
+    window.addEventListener('message', (e) => {
+      if (e.origin && window.location.origin && window.location.origin !== 'null' && e.origin !== window.location.origin) {
+        return;
+      }
+      const msg = e && e.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'setView' && msg.view) {
+        switchView(msg.view);
+      } else if (msg.type === 'openMpMgmt' && !IS_LEADER) {
+        openMpManagementModal();
+      } else if (msg.type === 'onTabActivated' || msg.type === 'refreshAttendanceGate') {
+        if (msg.type === 'refreshAttendanceGate') {
+          if (Array.isArray(msg.months)) {
+            msg.months.forEach(item => {
+              if (item && item.year && item.month && item.attendanceStore) {
+                C.saveMonthStore('attendance', ACTIVE_LINE, item.year, item.month, item.attendanceStore);
+                syncedAttMonths.add(getMonthKey(item.year, item.month));
+              }
+            });
+          } else if (msg.year && msg.month && msg.attendanceStore) {
+            C.saveMonthStore('attendance', ACTIVE_LINE, msg.year, msg.month, msg.attendanceStore);
+            syncedAttMonths.add(getMonthKey(msg.year, msg.month));
+          }
+          if (msg.year && msg.month && msg.attendanceMeta) {
+            C.saveMonthStore('attendance_meta', ACTIVE_LINE, msg.year, msg.month, msg.attendanceMeta);
+          }
+          if (msg.ccKey && Array.isArray(msg.ccSelected)) {
+            C.safeSetItem(msg.ccKey, JSON.stringify(msg.ccSelected));
+          }
+        }
+        if (msg.playEntrance) pendingGridEntrance = true;
+        renderTable();
+        refreshTodayBtn();
+        if (activeView === 'charts') renderDashboardCharts();
+        if (activeView === 'dossier') renderDossierTable();
+        const bulkModal = document.getElementById('bulkEditModal');
+        if (bulkModal && !bulkModal.classList.contains('hidden')) renderBulkEditTable();
+        const inputModal = document.getElementById('inputModal');
+        if (inputModal && !inputModal.classList.contains('hidden')) renderModalMpList();
+      } else if (msg.type === 'cloudDataUpdated') {
+        if (Array.isArray(msg.masterPool) && msg.masterPool.length > 0) {
+          C.saveMasterPool(msg.masterPool);
+          masterManpowerPool = C.getMasterPool();
+          initDefaultLineManpower([]);
+        }
+        if (msg.year && msg.month && msg.attendanceStore) {
+          C.saveMonthStore('attendance', ACTIVE_LINE, msg.year, msg.month, msg.attendanceStore);
+          syncedAttMonths.add(getMonthKey(msg.year, msg.month));
+        }
+        if (msg.year && msg.month && msg.achievementStore) {
+          C.saveMonthStore(STORE_PREFIX, ACTIVE_LINE, msg.year, msg.month, msg.achievementStore);
+          delete monthDataCache[getMonthKey(msg.year, msg.month)];
+        }
+        populateSectionDropdowns();
+        renderTable();
+        renderTargetViews();
+        if (activeView === 'charts') renderDashboardCharts();
+        if (activeView === 'dossier') renderDossierTable();
+        const bulkModal = document.getElementById('bulkEditModal');
+        if (bulkModal && !bulkModal.classList.contains('hidden')) renderBulkEditTable();
+        const inputModal = document.getElementById('inputModal');
+        if (inputModal && !inputModal.classList.contains('hidden')) renderModalMpList();
+      } else if (msg.type === 'targetConfigUpdated' && msg.targetConfig) {
+        applyCloudTargetConfig(msg.targetConfig, true);
+      } else if (msg.type === 'forceRefreshedFromCloud') {
+        monthDataCache = {};
+        syncedAttMonths.clear();
+        if (msg.targetConfig) {
+          applyCloudTargetConfig(msg.targetConfig, true);
+        } else {
+          loadTargetConfig();
+        }
+        if (Array.isArray(msg.masterPool) && msg.masterPool.length > 0) {
+          C.saveMasterPool(msg.masterPool);
+        }
+        if (Array.isArray(msg.achRoster)) {
+          C.saveAchievementLineRoster(ACTIVE_LINE, msg.achRoster);
+        } else if (Array.isArray(msg.lineRoster)) {
+          C.saveLineRoster(ACTIVE_LINE, msg.lineRoster);
+        }
+        if (msg.year && msg.month) {
+          if (msg.attendanceStore) {
+            C.saveMonthStore('attendance', ACTIVE_LINE, msg.year, msg.month, msg.attendanceStore);
+            syncedAttMonths.add(getMonthKey(msg.year, msg.month));
+          }
+          if (msg.achievementStore) {
+            C.saveMonthStore(STORE_PREFIX, ACTIVE_LINE, msg.year, msg.month, msg.achievementStore);
+          }
+          if (msg.year !== currentYear || msg.month !== currentMonth) {
+            currentYear = Number(msg.year);
+            currentMonth = Number(msg.month);
+            pickerYear = currentYear;
+            updateMonthPickerLabel();
+            const daysInNew = new Date(currentYear, currentMonth, 0).getDate();
+            const ds = document.getElementById('dossierStartDate');
+            const de = document.getElementById('dossierEndDate');
+            if (ds) ds.value = `${currentYear}-${C.pad2(currentMonth)}-01`;
+            if (de) de.value = `${currentYear}-${C.pad2(currentMonth)}-${C.pad2(daysInNew)}`;
+          }
+        }
+        masterManpowerPool = C.getMasterPool();
+        lineManpowerList = C.loadAchievementLineRoster(ACTIVE_LINE);
+        populateSectionDropdowns();
+        pendingGridEntrance = true;
+        renderTable();
+        renderTargetViews();
+        if (activeView === 'charts') renderDashboardCharts();
+        if (activeView === 'dossier') renderDossierTable();
+        const bulkModal = document.getElementById('bulkEditModal');
+        if (bulkModal && !bulkModal.classList.contains('hidden')) renderBulkEditTable();
+        const inputModal = document.getElementById('inputModal');
+        if (inputModal && !inputModal.classList.contains('hidden')) renderModalMpList();
+      } else if (msg.type === 'refreshRoster') {
+        const appliesToAch = !msg.scope || msg.scope === 'ach' || msg.scope === 'both';
+        if (msg.excludedNik && appliesToAch) {
+          C.excludeMpFromModule(ACTIVE_LINE, 'ach', msg.excludedNik);
+        }
+        if (msg.addedNik && appliesToAch) {
+          C.unexcludeMpFromModule(ACTIVE_LINE, 'ach', msg.addedNik);
+        }
+        if (Array.isArray(msg.masterPool) && msg.masterPool.length > 0) {
+          C.saveMasterPool(msg.masterPool);
+        }
+        if (appliesToAch) {
+          if (Array.isArray(msg.achRoster)) {
+            C.saveAchievementLineRoster(ACTIVE_LINE, msg.achRoster);
+          } else if (Array.isArray(msg.lineRoster)) {
+            C.saveLineRoster(ACTIVE_LINE, msg.lineRoster);
+          }
+          reloadFromUnifiedStorage(Boolean(msg.silentSync));
+        }
+      }
+    });
+  }
+
+  async function forceRefreshDirectFromGsheets() {
+    const btn = document.getElementById('btnForceRefreshLine');
+    const labelEl = btn ? btn.querySelector('span') : null;
+    const prevText = labelEl ? labelEl.textContent : 'Force Refresh';
+    if (btn) {
+      if (btn.disabled) return;
+      btn.disabled = true;
+      btn.classList.add('is-spinning');
+      if (labelEl) labelEl.textContent = 'Menarik...';
+    }
+    try {
+      monthDataCache = {};
+      syncedAttMonths.clear();
+      const res = await C.forceRefreshLineFromGsheets(ACTIVE_LINE, currentYear, currentMonth, { module: 'ach' });
+      if (res && res.targetConfig) {
+        applyCloudTargetConfig(res.targetConfig, false);
+      } else {
+        loadTargetConfig();
+      }
+      masterManpowerPool = C.getMasterPool();
+      lineManpowerList = C.loadAchievementLineRoster(ACTIVE_LINE);
+      if (res && res.year && res.month && (res.year !== currentYear || res.month !== currentMonth)) {
+        currentYear = res.year;
+        currentMonth = res.month;
+        pickerYear = currentYear;
+        updateMonthPickerLabel();
+      }
+      if (res && res.year && res.month) {
+        syncedAttMonths.add(getMonthKey(res.year, res.month));
+      }
+      populateSectionDropdowns();
+      pendingGridEntrance = true;
+      renderTable();
+      renderTargetViews();
+      if (activeView === 'charts') renderDashboardCharts();
+      if (activeView === 'dossier') renderDossierTable();
+      C.showToast(
+        `Force Refresh selesai (${ACTIVE_LINE} · ${C.MONTH_LABELS[(res.month || currentMonth) - 1]} ${res.year || currentYear}): ${res.achEntries} achievement & ${res.absEntries} absensi dari Google Sheets.`
+      );
+    } catch (err) {
+      C.showToast(
+        (err && err.message) || `Gagal Force Refresh Google Sheets untuk Line ${ACTIVE_LINE}. Periksa koneksi atau config.js.`
+      );
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.classList.remove('is-spinning');
+        if (labelEl) labelEl.textContent = prevText;
+      }
+    }
+  }
+
+  function reloadFromUnifiedStorage(silent) {
+    masterManpowerPool = C.getMasterPool();
+    lineManpowerList = C.loadAchievementLineRoster(ACTIVE_LINE);
+    monthDataCache = {};
+    populateSectionDropdowns();
+    renderTable();
+    renderTargetViews();
+    if (activeView === 'charts') renderDashboardCharts();
+    if (activeView === 'dossier') renderDossierTable();
+    if (!silent) {
+      C.showToast(`Line ${ACTIVE_LINE} telah diperbarui sesuai Distribusi MP terbaru (data historis aman).`);
+    }
+  }
+
+  function init() {
+    const cachedActive = C.getActiveGsheetMonth(ACTIVE_LINE);
+    if (cachedActive) {
+      currentYear = cachedActive.year;
+      currentMonth = cachedActive.month;
+      pickerYear = currentYear;
+    }
+
+    loadTargetConfig();
+    buildAppDom();
+
+    const today = new Date();
+    const daysInCur = new Date(currentYear, currentMonth, 0).getDate();
+    document.getElementById('modalDate').value = C.toISODate(today);
+    document.getElementById('dossierStartDate').value = `${currentYear}-${C.pad2(currentMonth)}-01`;
+    document.getElementById('dossierEndDate').value = `${currentYear}-${C.pad2(currentMonth)}-${C.pad2(daysInCur)}`;
+
+    masterManpowerPool = C.getMasterPool();
+    lineManpowerList = C.loadAchievementLineRoster(ACTIVE_LINE);
+    if (masterManpowerPool.length > 0) {
+      initDefaultLineManpower([]);
+    }
+
+    populateSectionDropdowns();
+    bindEvents();
+    notifyParent({ type: 'monthChanged', module: 'ach', year: currentYear, month: currentMonth });
+    C.mountSyncBanner(ACTIVE_LINE, reloadFromUnifiedStorage);
+    renderTable();
+    renderTargetViews();
+    if (typeof C.subscribeLineTargetCloud === 'function') {
+      C.subscribeLineTargetCloud(ACTIVE_LINE, (res) => {
+        if (res && res.targetConfig) {
+          applyCloudTargetConfig(res.targetConfig, false);
+        }
+      });
+    }
+    syncFromGoogleSheetsMaster(false);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();
