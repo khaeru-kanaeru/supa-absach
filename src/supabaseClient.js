@@ -244,15 +244,48 @@ function extractGsheetManpowerArray(rawPayload) {
 async function pullMasterManpowerFromGoogleSheets() {
   if (typeof fetch !== 'function') return [];
   const cb = Date.now();
+  const tryParseJsonText = (rawText) => {
+    const trimmed = String(rawText || '').replace(/^\uFEFF/, '').trimStart();
+    if (!trimmed || trimmed.startsWith('<')) return null;
+    try {
+      return JSON.parse(trimmed);
+    } catch (_e) {
+      return null;
+    }
+  };
+
   try {
     const res = await fetch(`/api/gsheet-proxy?action=getManpower&_cb=${cb}`, {
       method: 'GET',
       headers: { Accept: 'application/json' },
       cache: 'no-store'
     });
-    if (!res.ok) return [];
-    const json = await res.json();
-    const arr = extractGsheetManpowerArray(json);
+    if (res.ok) {
+      const json = tryParseJsonText(await res.text());
+      if (json && json.ok !== false) {
+        const arr = extractGsheetManpowerArray(json);
+        if (arr.length > 0) return arr.map(mapDbRowToManpower).filter(Boolean);
+      }
+    }
+  } catch (_e) {
+    // fallback below
+  }
+
+  // Fallback direct HTTPS call (e.g. when running on static hosting / GitHub Pages without Node proxy)
+  try {
+    const cfg = getRuntimeConfig();
+    if (!cfg.masterScriptUrl) return [];
+    const parsedUrl = new URL(cfg.masterScriptUrl);
+    if (parsedUrl.protocol !== 'https:' || !/^script\.google(usercontent)?\.com$/i.test(parsedUrl.hostname)) {
+      return [];
+    }
+    parsedUrl.searchParams.set('action', 'getManpower');
+    parsedUrl.searchParams.set('_cb', String(cb));
+    const directRes = await fetch(parsedUrl.toString(), { method: 'GET', cache: 'no-store' });
+    if (!directRes.ok) return [];
+    const directJson = tryParseJsonText(await directRes.text());
+    if (!directJson) return [];
+    const arr = extractGsheetManpowerArray(directJson);
     return arr.map(mapDbRowToManpower).filter(Boolean);
   } catch (_e) {
     return [];

@@ -172,7 +172,7 @@ app.get('/api/gsheet-proxy', async (req, res) => {
 
     const upstream = await fetchAllowlistedGoogleGet(targetUrl.toString());
     const text = await upstream.text();
-    const trimmed = String(text || '').trimStart();
+    const trimmed = String(text || '').replace(/^\uFEFF/, '').trimStart();
 
     if (trimmed.startsWith('<')) {
       return res.status(502).json({

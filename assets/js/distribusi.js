@@ -2192,12 +2192,25 @@
           binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
         }
         const fileBase64 = btoa(binary);
-        const res = await fetch('/api/parse-mp-excel', {
+        const basePrefix = window.location.pathname.includes('/adm/')
+          ? window.location.pathname.split('/adm/')[0]
+          : '';
+        const res = await fetch(`${basePrefix}/api/parse-mp-excel`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ fileBase64, filename: file.name })
         });
-        const json = await res.json();
+        const rawText = await res.text();
+        const trimmedText = String(rawText || '').replace(/^\uFEFF/, '').trimStart();
+        if (trimmedText.startsWith('<')) {
+          throw new Error('Parser .xlsx server tidak tersedia di host ini. Gunakan format .csv / .tsv atau copy-paste langsung dari Google Sheets.');
+        }
+        let json;
+        try {
+          json = JSON.parse(trimmedText);
+        } catch (_parseErr) {
+          throw new Error('Respons server parser .xlsx tidak valid.');
+        }
         if (!res.ok || !json.ok) {
           throw new Error(json.error || 'Gagal memproses file .xlsx');
         }
@@ -2405,6 +2418,25 @@
     refreshSupabaseMigrationStats();
   }
 
+  let migDirectFallbackNotified = false;
+
+  function validateAllowedGoogleHttpsUrl(rawUrl) {
+    let parsed;
+    try {
+      parsed = new URL(String(rawUrl || '').trim());
+    } catch (_e) {
+      return null;
+    }
+    if (parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    if (parsed.port && parsed.port !== '443') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'script.google.com' && host !== 'script.googleusercontent.com' && host !== 'docs.google.com') {
+      return null;
+    }
+    return parsed;
+  }
+
   function buildGsheetProxyFetchUrl(params, customUrl) {
     const usp = new URLSearchParams();
     Object.keys(params || {}).forEach((k) => {
@@ -2418,7 +2450,116 @@
     if (cleanTarget && cleanTarget !== defaultMasterUrl) {
       usp.set('targetUrl', cleanTarget);
     }
-    return `/api/gsheet-proxy?${usp.toString()}`;
+    const basePrefix = window.location.pathname.includes('/adm/')
+      ? window.location.pathname.split('/adm/')[0]
+      : '';
+    return `${basePrefix}/api/gsheet-proxy?${usp.toString()}`;
+  }
+
+  function buildDirectGoogleFetchUrl(params, customUrl) {
+    const defaultMasterUrl = (window.MONITORING_CONFIG && window.MONITORING_CONFIG.masterScriptUrl) || '';
+    const candidate = String(customUrl || '').trim() || defaultMasterUrl;
+    const validated = validateAllowedGoogleHttpsUrl(candidate);
+    if (!validated) {
+      throw new Error('URL Google Sheets tidak valid. Gunakan link HTTPS dari script.google.com atau docs.google.com.');
+    }
+    if (validated.hostname.toLowerCase() === 'docs.google.com') {
+      const docMatch = validated.pathname.match(/^\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
+      if (!docMatch) {
+        throw new Error('Link Google Sheets tidak valid. Pastikan format https://docs.google.com/spreadsheets/d/...');
+      }
+      const gid = validated.searchParams.get('gid') || '';
+      const csvUrl = new URL(`https://docs.google.com/spreadsheets/d/${docMatch[1]}/export?format=csv`);
+      if (gid && /^\d+$/.test(gid)) csvUrl.searchParams.set('gid', gid);
+      return csvUrl.toString();
+    }
+    const targetUrl = new URL(validated.toString());
+    Object.keys(params || {}).forEach((k) => {
+      if (params[k] !== undefined && params[k] !== null && params[k] !== '') {
+        targetUrl.searchParams.set(k, String(params[k]));
+      }
+    });
+    if (!targetUrl.searchParams.get('action')) {
+      targetUrl.searchParams.set('action', 'getManpower');
+    }
+    targetUrl.searchParams.set('_cb', String(Date.now()));
+    return targetUrl.toString();
+  }
+
+  async function readGsheetHttpResponse(res) {
+    const text = await res.text();
+    const trimmed = String(text || '').replace(/^\uFEFF/, '').trimStart();
+    if (trimmed.startsWith('<')) {
+      return { ok: false, isHtml: true, status: res.status, rawText: text };
+    }
+    if (!trimmed) {
+      return { ok: false, isHtml: false, status: res.status, error: 'Google Sheets mengembalikan respons kosong.' };
+    }
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        return { ok: true, isHtml: false, status: res.status, data: JSON.parse(trimmed) };
+      } catch (_err) {
+        return { ok: false, isHtml: false, status: res.status, error: 'Respons JSON dari Google Sheets tidak dapat dibaca.' };
+      }
+    }
+    return { ok: true, isHtml: false, status: res.status, data: { ok: true, format: 'csv', rawText: text } };
+  }
+
+  async function fetchGsheetDataSafe(params, customUrl) {
+    const cleanCustom = String(customUrl || '').trim();
+    if (cleanCustom && !validateAllowedGoogleHttpsUrl(cleanCustom)) {
+      throw new Error('URL Google Sheets tidak valid. Gunakan link HTTPS dari script.google.com atau docs.google.com.');
+    }
+
+    const proxyUrl = buildGsheetProxyFetchUrl(params, cleanCustom);
+    let proxyUnavailableReason = '';
+
+    try {
+      const res = await fetch(proxyUrl, { cache: 'no-store' });
+      const parsed = await readGsheetHttpResponse(res);
+      if (parsed.ok && parsed.data) {
+        if (parsed.data.ok === false) {
+          throw new Error(parsed.data.error || `Gagal menghubungi Google Sheets (HTTP ${res.status})`);
+        }
+        return parsed.data;
+      }
+      if (parsed.isHtml || res.status === 404 || res.status === 405) {
+        proxyUnavailableReason = `Proxy HTTP ${res.status}`;
+      } else {
+        throw new Error(parsed.error || `Gagal menarik data Google Sheets (HTTP ${res.status})`);
+      }
+    } catch (err) {
+      // Only fall back on transport/proxy-missing errors, not explicit Apps Script JSON errors
+      if (err && err.message && !/Failed to fetch|NetworkError|Load failed|Proxy HTTP/i.test(err.message) && !proxyUnavailableReason) {
+        throw err;
+      }
+      proxyUnavailableReason = proxyUnavailableReason || 'Proxy tidak terjangkau';
+    }
+
+    // Fallback: direct HTTPS request to Google Apps Script / Google Sheets (works on static/GitHub Pages too)
+    if (!migDirectFallbackNotified) {
+      migDirectFallbackNotified = true;
+      appendMigLog(`Info (${proxyUnavailableReason}): Menggunakan koneksi langsung HTTPS ke Google Sheets...`, 'warn');
+    }
+
+    const directUrl = buildDirectGoogleFetchUrl(params, cleanCustom);
+    let directRes;
+    try {
+      directRes = await fetch(directUrl, { method: 'GET', cache: 'no-store' });
+    } catch (_netErr) {
+      throw new Error('Gagal terhubung langsung ke Google Sheets. Periksa koneksi internet atau akses "Anyone" pada Web App.');
+    }
+    const directParsed = await readGsheetHttpResponse(directRes);
+    if (directParsed.isHtml) {
+      throw new Error('Google Sheets / Apps Script mengembalikan halaman HTML (bukan JSON). Pastikan URL berakhiran /exec dan izin akses Web App disetel ke "Anyone".');
+    }
+    if (!directRes.ok || !directParsed.ok || !directParsed.data) {
+      throw new Error(directParsed.error || `Google Sheets mengembalikan HTTP ${directRes.status}`);
+    }
+    if (directParsed.data.ok === false) {
+      throw new Error(directParsed.data.error || 'Google Sheets menolak permintaan data.');
+    }
+    return directParsed.data;
   }
 
   function parseMasterPayloadFromGsheet(json) {
@@ -2510,6 +2651,8 @@
     resetMigPreviewCards();
     document.getElementById('migLogBox').innerHTML = '';
 
+    migDirectFallbackNotified = false;
+
     try {
       const totalSteps = (chkMaster ? 1 : 0) + (chkAtt ? targetLines.length : 0) + (chkAch ? targetLines.length : 0);
       let doneSteps = 0;
@@ -2518,12 +2661,7 @@
       if (chkMaster) {
         setMigProgress(5, 'Menarik Master Database MP dari Google Sheets...');
         appendMigLog('Menghubungi Google Sheets (getManpower)...');
-        const url = buildGsheetProxyFetchUrl({ action: 'getManpower' }, masterUrl);
-        const res = await fetch(url, { cache: 'no-store' });
-        const json = await res.json();
-        if (!res.ok || json.ok === false) {
-          throw new Error(json.error || `Gagal menarik Master MP (HTTP ${res.status})`);
-        }
+        const json = await fetchGsheetDataSafe({ action: 'getManpower' }, masterUrl);
         const parsedMaster = parseMasterPayloadFromGsheet(json);
         migPreviewState.masterRows = parsedMaster.uniqueRows;
         doneSteps++;
@@ -2546,19 +2684,12 @@
           const chunkLines = targetLines.slice(i, i + 2);
           await Promise.all(chunkLines.map(async (lineName) => {
             try {
-              const url = buildGsheetProxyFetchUrl({
+              const json = await fetchGsheetDataSafe({
                 action: 'getAttendance',
                 line: lineName,
                 year: reqYear,
                 month: reqMonth
               }, masterUrl);
-              const res = await fetch(url, { cache: 'no-store' });
-              const json = await res.json();
-              if (!res.ok || json.ok === false) {
-                appendMigLog(`Absensi ${lineName}: gagal (${json.error || res.status})`, 'warn');
-                migPreviewState.attByLine[lineName] = 0;
-                return;
-              }
               const parsed = C.parseAttendanceResponse(json);
               const effY = parsed.year || reqYear;
               const effM = parsed.month || reqMonth;
@@ -2619,19 +2750,12 @@
           const chunkLines = targetLines.slice(i, i + 2);
           await Promise.all(chunkLines.map(async (lineName) => {
             try {
-              const url = buildGsheetProxyFetchUrl({
+              const json = await fetchGsheetDataSafe({
                 action: 'getAchievements',
                 line: lineName,
                 year: reqYear,
                 month: reqMonth
               }, achSourceUrl);
-              const res = await fetch(url, { cache: 'no-store' });
-              const json = await res.json();
-              if (!res.ok || json.ok === false) {
-                appendMigLog(`Achievements ${lineName}: gagal (${json.error || res.status})`, 'warn');
-                migPreviewState.achByLine[lineName] = 0;
-                return;
-              }
               const parsed = C.parseAchievementResponse(json);
               const effY = parsed.year || reqYear;
               const effM = parsed.month || reqMonth;
