@@ -470,9 +470,8 @@
 
     if (pending.length > 0) {
       isSyncingData = true;
-      setSyncNote(`Memuat data GSheets Line ${canon} (${pending.length} bln)...`, true);
+      setSyncNote(`Memuat data Supabase Line ${canon} (${pending.length} bln)...`, true);
       try {
-        // Fetch up to 3 months concurrently to stay fast without overwhelming GAS
         for (let i = 0; i < pending.length; i += 3) {
           const batch = pending.slice(i, i + 3);
           const results = await Promise.all(batch.map(m => pullLineMonthDataFromGsheets(canon, m.year, m.month)));
@@ -488,7 +487,6 @@
       }
     }
 
-    // Check if range still has 0 actual local records for this line; if so, auto-discover active GSheets month
     if (allowAutoDiscover && totalFetchedAbs === 0 && totalFetchedAch === 0 && !discoveredLineMonths.has(canon)) {
       const hasLocalInRange = months.some(({ year, month }) =>
         C.hasNonEmptyMonthData('attendance', canon, year, month) ||
@@ -496,14 +494,14 @@
       );
       if (!hasLocalInRange) {
         isSyncingData = true;
-        setSyncNote(`Mendeteksi bulan aktif GSheets Line ${canon}...`, true);
+        setSyncNote(`Mendeteksi bulan aktif Supabase Line ${canon}...`, true);
         try {
           const disc = await discoverActiveGsheetsMonthForLine(canon, startIso, endIso);
           if (disc) {
             const label = `${C.MONTH_LABELS[disc.month - 1]} ${disc.year}`;
-            setSyncNote(`Bulan aktif GSheets ${canon}: ${label} (${disc.absEntries} abs · ${disc.achEntries} ach)`, false);
+            setSyncNote(`Bulan aktif Supabase ${canon}: ${label} (${disc.absEntries} abs · ${disc.achEntries} ach)`, false);
             if (disc.adjusted) {
-              C.showToast(`Rentang disesuaikan ke bulan aktif GSheets Line ${canon}: ${label}.`);
+              C.showToast(`Rentang disesuaikan ke bulan aktif Supabase Line ${canon}: ${label}.`);
             }
             return;
           }
@@ -514,7 +512,7 @@
     }
 
     const nowStr = new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
-    setSyncNote(`Data GSheets Line ${canon} tersinkron · ${nowStr}`, false);
+    setSyncNote(`Data Supabase Line ${canon} tersinkron · ${nowStr}`, false);
   }
 
   async function pullMasterFromGsheets(showToastMsg) {
@@ -544,13 +542,13 @@
           renderDirectory();
           renderDetailPanel();
         } else {
-          setSyncNote(`Master GSheets termuat (${allMps.length} MP)`, false);
+          setSyncNote(`Master MP GSheets termuat (${allMps.length} MP)`, false);
         }
-        if (showToastMsg) C.showToast(`Database GSheets berhasil dimuat (${allMps.length} MP).`);
+        if (showToastMsg) C.showToast(`Master MP berhasil dimuat (${allMps.length} MP).`);
       }
     } catch (_e) {
-      setSyncNote('Mode lokal (GSheets tidak terjangkau)', false);
-      if (showToastMsg) C.showToast('Gagal mengambil database dari Google Sheets.');
+      setSyncNote('Mode lokal (Cloud tidak terjangkau)', false);
+      if (showToastMsg) C.showToast('Gagal mengambil Master MP dari Google Sheets.');
     }
   }
 
@@ -570,7 +568,7 @@
 
         <div class="header-right">
           ${showHomeBtn ? `<a href="${C.appUrl('index.html')}" class="btn">${C.ICONS.home}<span>Portal</span></a>` : ''}
-          <button type="button" class="btn" id="btnPullDossierGsheets" title="Tarik ulang data terbaru dari Google Sheets">${C.ICONS.refresh}<span>Sync GSheets</span></button>
+          <button type="button" class="btn" id="btnPullDossierGsheets" title="Tarik ulang Master MP (GSheets) &amp; data Absensi + Achievement dari Supabase">${C.ICONS.refresh}<span>Sync Cloud</span></button>
           <button type="button" class="btn" id="btnExportAllSummary" title="Export Ringkasan Excel Semua MP">${C.ICONS.excel}<span>Export Semua</span></button>
           <button type="button" class="btn btn-primary" id="btnExportSelectedMp" title="Export Dossier MP Terpilih">${C.ICONS.excel}<span>Export MP</span></button>
         </div>
@@ -777,7 +775,7 @@
       listEl.innerHTML = `
         <div style="padding:24px 12px;text-align:center;color:#64748b;font-size:12px;">
           ${allMps.length === 0
-            ? 'Belum ada data MP. Klik <strong>Tarik GSheets</strong> atau <strong>Muat Data Contoh</strong>.'
+            ? 'Belum ada data MP. Klik <strong>Sync Cloud</strong> atau <strong>Muat Data Contoh</strong>.'
             : 'Tidak ada MP sesuai filter.'}
         </div>
       `;
@@ -1430,7 +1428,7 @@
       syncedLineMonths.clear();
       discoveredLineMonths.clear();
       isSyncingData = true;
-      setSyncNote('Sync ulang Master MP & 8 Line GSheets...', true);
+      setSyncNote('Sync ulang Master MP (GSheets) & 8 Line Supabase...', true);
       try {
         const res = await C.syncAllLinesFromGsheets((p) => {
           if (p && p.message) setSyncNote(p.message, true);

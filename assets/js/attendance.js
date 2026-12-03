@@ -153,7 +153,7 @@
           </div>
 
           <div class="header-right">
-            <button type="button" class="btn btn-sm" id="btnForceRefreshLine" title="Force Refresh: Tarik paksa data terbaru langsung dari Google Sheets (abaikan cache sesi)">
+            <button type="button" class="btn btn-sm" id="btnForceRefreshLine" title="Force Refresh: Tarik paksa Master MP (GSheets) &amp; data absensi terbaru dari Supabase (abaikan cache sesi)">
               ${C.ICONS.refresh}
               <span>Force Refresh</span>
             </button>
@@ -770,7 +770,7 @@
           populateSectionDropdowns();
           renderTable();
           if (showFeedback) {
-            C.showToast(`Master GSheets termuat (${lineManpowerList.length} MP Line ${ACTIVE_LINE} / ${masterManpowerPool.length} total). Menarik data absensi...`);
+            C.showToast(`Master MP GSheets termuat (${lineManpowerList.length} MP Line ${ACTIVE_LINE} / ${masterManpowerPool.length} total). Menarik data absensi dari Supabase...`);
           }
           return fetchAttendanceFromGoogleSheets(currentYear, currentMonth, false, true);
         }
@@ -780,7 +780,7 @@
         if (err && err.htmlError) {
           C.showToast(err.message);
         } else if (showFeedback) {
-          C.showToast('Gagal mengambil database Google Sheets. Periksa koneksi jaringan.');
+          C.showToast('Gagal mengambil Master MP dari Google Sheets. Menggunakan data tersimpan.');
         }
         return fetchAttendanceFromGoogleSheets(currentYear, currentMonth, false, true);
       })
@@ -857,7 +857,7 @@
                   renderTable();
                   if (activeView === 'charts') renderDashboardCharts();
                   if (activeView === 'dossier') renderDossierTable();
-                  C.showToast(`Data ${prevLabel} kosong — menampilkan bulan aktif GSheets (${C.MONTH_LABELS[currentMonth - 1]} ${currentYear}, ${fb.totalEntries} catatan).`);
+                  C.showToast(`Data ${prevLabel} kosong — menampilkan bulan aktif Supabase (${C.MONTH_LABELS[currentMonth - 1]} ${currentYear}, ${fb.totalEntries} catatan).`);
                 }
                 return fb;
               }
@@ -909,11 +909,15 @@
       entries: records
     }, SCRIPT_URL)
       .then(res => {
-        if (res && res.ok === false && res.htmlError) {
-          C.showToast(res.error);
+        if (res && res.ok === false) {
+          C.showToast(res.error || 'Gagal menyimpan absensi ke database Supabase.');
         }
       })
-      .catch(() => { /* saved in session */ });
+      .catch(err => {
+        if (err && err.message) {
+          C.showToast(`Gagal menyimpan ke Supabase: ${err.message}`);
+        }
+      });
   }
 
   function loadDemoData() {
@@ -1489,7 +1493,9 @@
         name: (mp && mp.name) || row.dataset.displayName || '',
         shift: (mp && mp.shift) || shiftLabel || '',
         section: (mp && mp.section) || row.dataset.section || '-',
-        value: st
+        status: st,
+        value: st,
+        mode: inputModeType
       });
 
       if (st !== 'H' && mp) {
@@ -1512,7 +1518,9 @@
             name: mp.name || '',
             shift: mp.shift || 'CC',
             section: mp.section || '-',
-            value: 'LIBUR'
+            status: 'LIBUR',
+            value: 'LIBUR',
+            mode: 'CC'
           });
         }
       });
@@ -1682,16 +1690,16 @@
       touchedMonths.add(`${y}_${m}`);
 
       if (!byDate[iso]) byDate[iso] = { y, m, d, records: [] };
-      if (val) {
-        const mp = findMpByNik(lineManpowerList, nik) || findMpByNik(masterManpowerPool, nik);
-        byDate[iso].records.push({
-          nik,
-          name: (mp && mp.name) || '',
-          shift: (mp && mp.shift) || 'BULK',
-          section: (mp && mp.section) || '-',
-          value: val
-        });
-      }
+      const mp = findMpByNik(lineManpowerList, nik) || findMpByNik(masterManpowerPool, nik);
+      byDate[iso].records.push({
+        nik,
+        name: (mp && mp.name) || '',
+        shift: (mp && mp.shift) || 'BULK',
+        section: (mp && mp.section) || '-',
+        status: val,
+        value: val,
+        mode: 'BULK'
+      });
     });
 
     const syncedMonths = [];
@@ -2676,11 +2684,11 @@
       if (activeView === 'charts') renderDashboardCharts();
       if (activeView === 'dossier') renderDossierTable();
       C.showToast(
-        `Force Refresh selesai (${ACTIVE_LINE} · ${C.MONTH_LABELS[(res.month || currentMonth) - 1]} ${res.year || currentYear}): ${res.absEntries} absensi dimuat langsung dari Google Sheets.`
+        `Force Refresh selesai (${ACTIVE_LINE} · ${C.MONTH_LABELS[(res.month || currentMonth) - 1]} ${res.year || currentYear}): ${res.absEntries} absensi dimuat langsung dari Supabase.`
       );
     } catch (err) {
       C.showToast(
-        (err && err.message) || `Gagal Force Refresh Google Sheets untuk Line ${ACTIVE_LINE}. Periksa koneksi atau config.js.`
+        (err && err.message) || `Gagal Force Refresh Supabase untuk Line ${ACTIVE_LINE}. Periksa koneksi atau config.js.`
       );
     } finally {
       if (btn) {

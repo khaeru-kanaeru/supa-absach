@@ -60,13 +60,13 @@
     if (apiConnState.status === 'online') {
       dot.classList.add('is-online');
       const latTxt = apiConnState.latencyMs !== null ? ` (${apiConnState.latencyMs}ms)` : '';
-      titleEl.textContent = `API GSheets Terhubung${latTxt}`;
+      titleEl.textContent = `GSheets MP & Supabase Terhubung${latTxt}`;
     } else if (apiConnState.status === 'syncing') {
       dot.classList.add('is-syncing');
-      titleEl.textContent = 'Menyinkronkan API GSheets...';
+      titleEl.textContent = 'Menyinkronkan GSheets & Supabase...';
     } else {
       dot.classList.add('is-offline');
-      titleEl.textContent = 'Koneksi API Terputus (Mode Lokal)';
+      titleEl.textContent = 'Koneksi Cloud Terputus (Mode Lokal)';
     }
 
     timeEl.textContent = `Sync terakhir: ${formatSyncTimestamp(apiConnState.lastSyncAt)}`;
@@ -94,7 +94,7 @@
           </div>
           <div class="brand-titles">
             <h1 class="brand-title">Distribusi MP (Master Database)</h1>
-            <p class="brand-sub" id="gsheetSyncMeta">Google Sheets Master · Auto-Overwrite &amp; Broadcast Sync</p>
+            <p class="brand-sub" id="gsheetSyncMeta">Master MP (Google Sheets) &amp; Database Operasional Supabase</p>
           </div>
         </div>
 
@@ -105,7 +105,7 @@
 
         <div class="header-right">
           ${showHomeBtn ? `<a href="${C.appUrl('index.html')}" class="btn">${C.ICONS.home}<span>Portal</span></a>` : ''}
-          <button type="button" class="btn" id="btnPullGsheets" title="Tarik ulang 400+ Master MP &amp; seluruh data Absensi + Achievement 8 Line dari GSheets">${C.ICONS.refresh}<span>Sync GSheets</span></button>
+          <button type="button" class="btn" id="btnPullGsheets" title="Tarik ulang Master MP dari Google Sheets &amp; sinkronkan data 8 Line dari Supabase">${C.ICONS.refresh}<span>Tarik MP (GSheets)</span></button>
           <button type="button" class="btn btn-success" id="btnSyncAllLines" title="Push &amp; Validasi Roster ke Semua Line">${C.ICONS.refresh}<span>Push Line</span></button>
           <button type="button" class="btn btn-primary" id="btnAddMp" title="Tambah Manpower Baru">${C.ICONS.plus}<span>Tambah MP</span></button>
         </div>
@@ -171,10 +171,10 @@
               <div class="dist-hero-title" id="distWorkspaceHeading">Master Database Manpower &amp; Distribusi Line</div>
               <div class="dist-hero-sub" id="distWorkspaceSub">Setiap perubahan data MP, mutasi Line/Section, atau Batch Update langsung tersinkronisasi realtime ke halaman Absensi &amp; Achievements masing-masing line.</div>
             </div>
-            <button type="button" class="api-status-widget" id="apiStatusWidget" title="Klik untuk cek koneksi &amp; tarik ulang data Google Sheets">
+            <button type="button" class="api-status-widget" id="apiStatusWidget" title="Klik untuk cek koneksi &amp; tarik ulang Master MP (GSheets) + data Supabase">
               <span class="api-status-dot is-syncing" id="apiStatusDot"></span>
               <span class="api-status-body">
-                <span class="api-status-line" id="apiStatusTitle">Memeriksa API GSheets...</span>
+                <span class="api-status-line" id="apiStatusTitle">Memeriksa GSheets &amp; Supabase...</span>
                 <span class="api-status-sub" id="apiStatusTime">Sync terakhir: -</span>
               </span>
             </button>
@@ -268,7 +268,7 @@
                   <h2 class="dist-card-title">Log Validasi Mutasi Line / Section &amp; Broadcast Sync</h2>
                   <p class="dist-card-sub">Riwayat lengkap perpindahan MP antar Line, pergantian NIK kontrak, dan pengiriman sinyal refresh lintas tab.</p>
                 </div>
-                <button type="button" class="btn btn-xs" id="btnPushOverwriteManual">Push Overwrite ke GSheets</button>
+                <button type="button" class="btn btn-xs" id="btnPushOverwriteManual">Push Overwrite Master</button>
               </div>
               <div class="sync-log-list custom-scroll" id="distTransferLogList"></div>
             </section>
@@ -282,7 +282,7 @@
           <div class="modal-header">
             <div>
               <h3 class="modal-title" id="mpCrudTitle">Tambah Manpower Baru</h3>
-              <p class="modal-subtitle" id="mpCrudSub">Data akan tersimpan ke Master DB dan otomatis dikirim ke Google Sheets.</p>
+              <p class="modal-subtitle" id="mpCrudSub">Data akan tersimpan ke Master DB (Supabase &amp; Google Sheets).</p>
             </div>
             <button type="button" class="modal-close" id="btnCloseMpCrud" aria-label="Tutup">${C.ICONS.close}</button>
           </div>
@@ -335,7 +335,7 @@
           </div>
           <div class="modal-footer">
             <div style="font-size:11.5px;color:#64748b;">Klik X di kanan atas untuk menutup tanpa menyimpan.</div>
-            <button type="button" class="btn btn-primary" id="btnSaveMpCrud">${C.ICONS.save} Simpan &amp; Overwrite GSheets</button>
+            <button type="button" class="btn btn-primary" id="btnSaveMpCrud">${C.ICONS.save} Simpan Master MP</button>
           </div>
         </div>
       </div>
@@ -551,20 +551,20 @@
           updateGsheetMetaLabel(`Tersinkronisasi: ${fullRes.masterCount} MP · ${fullRes.totalAbsEntries.toLocaleString()} absensi · ${fullRes.totalAchEntries.toLocaleString()} achievement · ${nowStr}`);
           renderAll();
           if (conflicts.length > 0) {
-            C.showToast(`Sync selesai (${fullRes.masterCount} MP, ${fullRes.totalAbsEntries.toLocaleString()} abs, ${fullRes.totalAchEntries.toLocaleString()} ach) · ${conflicts.length} konflik masuk Audit Log.`);
+            C.showToast(`Sync selesai (${fullRes.masterCount} MP dari GSheets, ${fullRes.totalAbsEntries.toLocaleString()} abs & ${fullRes.totalAchEntries.toLocaleString()} ach dari Supabase) · ${conflicts.length} konflik masuk Audit Log.`);
           } else if (showNotification) {
-            C.showToast(`Sync ulang GSheets selesai: ${fullRes.masterCount} MP · ${fullRes.totalAbsEntries.toLocaleString()} data absensi · ${fullRes.totalAchEntries.toLocaleString()} data achievement.`);
+            C.showToast(`Sync selesai: ${fullRes.masterCount} MP (GSheets) · ${fullRes.totalAbsEntries.toLocaleString()} absensi & ${fullRes.totalAchEntries.toLocaleString()} achievement (Supabase).`);
           }
           return true;
         }
 
         const nowStr = new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
         setApiConnectionState('online', `Terhubung (${masterList.length} MP)`, ms);
-        updateGsheetMetaLabel(`Master GSheets termuat (${masterList.length} MP) · ${nowStr}`);
+        updateGsheetMetaLabel(`Master MP GSheets termuat (${masterList.length} MP) & disinkron ke Supabase · ${nowStr}`);
         if (conflicts.length > 0) {
           C.showToast(`Terdeteksi ${conflicts.length} konflik perubahan Line/Section — buka tab Audit Log untuk tinjau & setujui migrasi.`);
         } else if (showNotification) {
-          C.showToast(`Berhasil menarik ${masterList.length} data MP dari Google Sheets.`);
+          C.showToast(`Berhasil menarik ${masterList.length} data MP dari Google Sheets & menyinkronkan ke Supabase.`);
         }
         return true;
       }

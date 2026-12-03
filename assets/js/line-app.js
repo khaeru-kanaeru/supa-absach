@@ -109,7 +109,7 @@
         </div>
 
         <div class="header-right">
-          <button type="button" class="btn btn-sm" id="btnForceRefreshLine" title="Force Refresh: Tarik paksa data terbaru langsung dari Google Sheets (abaikan cache sesi)">
+          <button type="button" class="btn btn-sm" id="btnForceRefreshLine" title="Force Refresh: Tarik paksa Master MP (GSheets) &amp; data Absensi + Achievement terbaru dari Supabase (abaikan cache sesi)">
             ${C.ICONS.refresh}
             <span>Force Refresh</span>
           </button>
@@ -197,11 +197,11 @@
           postToFrame('abs', payload);
           postToFrame('ach', payload);
           C.showToast(
-            `Force Refresh selesai (${canonLine} · ${C.MONTH_LABELS[(res.month || 1) - 1]} ${res.year}): ${res.absEntries} absensi & ${res.achEntries} achievement dari Google Sheets.`
+            `Force Refresh selesai (${canonLine} · ${C.MONTH_LABELS[(res.month || 1) - 1]} ${res.year}): ${res.absEntries} absensi & ${res.achEntries} achievement dari Supabase.`
           );
         } catch (err) {
           C.showToast(
-            (err && err.message) || `Gagal Force Refresh Google Sheets untuk Line ${canonLine}. Periksa koneksi atau config.js.`
+            (err && err.message) || `Gagal Force Refresh Supabase untuk Line ${canonLine}. Periksa koneksi atau config.js.`
           );
         } finally {
           btnForceRefresh.disabled = false;

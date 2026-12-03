@@ -132,13 +132,48 @@ function toIsoDate(year, month, day) {
   return `${y}-${pad2(m)}-${pad2(d)}`;
 }
 
+const MONTH_NAME_MAP = {
+  jan: 1, januari: 1, january: 1,
+  feb: 2, februari: 2, february: 2,
+  mar: 3, maret: 3, march: 3,
+  apr: 4, april: 4,
+  may: 5, mei: 5,
+  jun: 6, juni: 6, june: 6,
+  jul: 7, juli: 7, july: 7,
+  aug: 8, agt: 8, agu: 8, agustus: 8, august: 8,
+  sep: 9, sept: 9, september: 9,
+  oct: 10, okt: 10, oktober: 10, october: 10,
+  nov: 11, november: 11,
+  dec: 12, des: 12, desember: 12, december: 12
+};
+
 function normalizeDateOrNull(raw) {
   if (!raw) return null;
   const s = String(raw).trim();
-  if (!s) return null;
+  if (!s || s === '-') return null;
   const isoMatch = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
   if (isoMatch) {
     return `${isoMatch[1]}-${pad2(isoMatch[2])}-${pad2(isoMatch[3])}`;
+  }
+  // Handle DD-MMM-YYYY or DD/MMM/YYYY (e.g., 18-Nov-2026, 5/Aug/2026)
+  const namedMatch = s.match(/^(\d{1,2})[-/\s]([A-Za-z]+)[-/\s](\d{4})$/);
+  if (namedMatch) {
+    const day = Number(namedMatch[1]);
+    const mon = MONTH_NAME_MAP[namedMatch[2].toLowerCase()];
+    const yr = Number(namedMatch[3]);
+    if (yr >= 1900 && mon >= 1 && mon <= 12 && day >= 1 && day <= 31) {
+      return `${yr}-${pad2(mon)}-${pad2(day)}`;
+    }
+  }
+  // Handle DD/MM/YYYY or DD-MM-YYYY
+  const dmyMatch = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+  if (dmyMatch) {
+    const day = Number(dmyMatch[1]);
+    const mon = Number(dmyMatch[2]);
+    const yr = Number(dmyMatch[3]);
+    if (yr >= 1900 && mon >= 1 && mon <= 12 && day >= 1 && day <= 31) {
+      return `${yr}-${pad2(mon)}-${pad2(day)}`;
+    }
   }
   const d = new Date(s);
   if (isNaN(d.getTime())) return null;
@@ -146,26 +181,30 @@ function normalizeDateOrNull(raw) {
 }
 
 /* ============================================================================
- * 1. MASTER MANPOWER & RIWAYAT NIK MAPPERS + QUERIES
+ * 1. MASTER MANPOWER (GOOGLE SHEETS SOURCE + SUPABASE MIRROR) & RIWAYAT NIK
  * ============================================================================ */
 function mapDbRowToManpower(row) {
   if (!row || typeof row !== 'object') return null;
   const nik = String(row.nik || '').trim();
   if (!nik) return null;
-  const proses = String(row.proses || 'DIRECT').trim().toUpperCase() || 'DIRECT';
+  const proses = String(row.proses || row.kategori || 'DIRECT').trim().toUpperCase() || 'DIRECT';
   return {
     nik,
-    mpId: row.mp_id ? String(row.mp_id).trim() : undefined,
-    name: String(row.name || '').trim(),
-    line: canonicalLineName(row.line) || String(row.line || '').trim(),
+    mpId: row.mp_id ? String(row.mp_id).trim() : (row.mpId ? String(row.mpId).trim() : undefined),
+    name: String(row.name || row.nama || '').trim(),
+    line: canonicalLineName(row.line || row.rawLine) || String(row.line || '').trim(),
     section: String(row.section || '-').trim() || '-',
     shift: String(row.shift || 'Shift A').trim() || 'Shift A',
     proses,
     kategori: proses,
-    joinDate: row.join_date ? String(row.join_date).slice(0, 10) : '',
-    oldNik: row.old_nik ? String(row.old_nik).trim() : '',
-    nikChangeDate: row.nik_change_date ? String(row.nik_change_date).slice(0, 10) : '',
-    explicitLine: Boolean(row.explicit_line)
+    joinDate: row.join_date
+      ? String(row.join_date).slice(0, 10)
+      : (normalizeDateOrNull(row.joinDate) || String(row.joinDate || '').trim()),
+    oldNik: row.old_nik ? String(row.old_nik).trim() : (row.oldNik ? String(row.oldNik).trim() : ''),
+    nikChangeDate: row.nik_change_date
+      ? String(row.nik_change_date).slice(0, 10)
+      : (normalizeDateOrNull(row.nikChangeDate) || ''),
+    explicitLine: Boolean(row.explicit_line || row.explicitLine || row.line)
   };
 }
 
@@ -173,7 +212,7 @@ function mapManpowerToDbRow(mp) {
   const nik = String(mp?.nik || '').trim();
   if (!nik) return null;
   const name = String(mp?.name || mp?.nama || '').trim() || nik;
-  const line = canonicalLineName(mp?.line) || String(mp?.line || '').trim() || 'ACCESSORIES';
+  const line = canonicalLineName(mp?.line || mp?.rawLine) || String(mp?.line || '').trim() || 'ACCESSORIES';
   const section = String(mp?.section || '-').trim() || '-';
   const shift = String(mp?.shift || 'Shift A').trim() || 'Shift A';
   const proses = String(mp?.proses || mp?.kategori || 'DIRECT').trim().toUpperCase() || 'DIRECT';
@@ -188,27 +227,93 @@ function mapManpowerToDbRow(mp) {
     join_date: normalizeDateOrNull(mp?.joinDate),
     old_nik: mp?.oldNik ? String(mp.oldNik).trim() : null,
     nik_change_date: normalizeDateOrNull(mp?.nikChangeDate),
-    explicit_line: Boolean(mp?.explicitLine)
+    explicit_line: Boolean(mp?.explicitLine || mp?.line)
   };
 }
 
+function extractGsheetManpowerArray(rawPayload) {
+  if (Array.isArray(rawPayload)) return rawPayload;
+  if (!rawPayload || typeof rawPayload !== 'object') return [];
+  if (Array.isArray(rawPayload.manpower)) return rawPayload.manpower;
+  if (Array.isArray(rawPayload.data)) return rawPayload.data;
+  if (Array.isArray(rawPayload.master)) return rawPayload.master;
+  if (Array.isArray(rawPayload.employees)) return rawPayload.employees;
+  return [];
+}
+
+async function pullMasterManpowerFromGoogleSheets() {
+  if (typeof fetch !== 'function') return [];
+  const cb = Date.now();
+  try {
+    const res = await fetch(`/api/gsheet-proxy?action=getManpower&_cb=${cb}`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      cache: 'no-store'
+    });
+    if (!res.ok) return [];
+    const json = await res.json();
+    const arr = extractGsheetManpowerArray(json);
+    return arr.map(mapDbRowToManpower).filter(Boolean);
+  } catch (_e) {
+    return [];
+  }
+}
+
+async function syncManpowerListToSupabaseSilently(mpList) {
+  try {
+    const supabase = getSupabaseClient();
+    if (!supabase || !Array.isArray(mpList) || mpList.length === 0) return;
+    const { tables } = getRuntimeConfig();
+    const dedupMap = new Map();
+    mpList.map(mapManpowerToDbRow).filter(Boolean).forEach((row) => {
+      dedupMap.set(row.nik, row);
+    });
+    const dbRows = Array.from(dedupMap.values());
+    const chunkSize = 500;
+    for (let i = 0; i < dbRows.length; i += chunkSize) {
+      const chunk = dbRows.slice(i, i + chunkSize);
+      await supabase.from(tables.manpower).upsert(chunk, { onConflict: 'nik' });
+    }
+  } catch (_e) {
+    // non-fatal background mirror
+  }
+}
+
 async function fetchMasterManpower() {
+  // 1. Primary source for Master Manpower Database: Google Sheets (sesuai permintaan user)
+  const gsheetMps = await pullMasterManpowerFromGoogleSheets();
+
+  // 2. Also read from Supabase manpower table so any newly added MPs or offline fallback work
   const supabase = getSupabaseClient();
-  if (!supabase) throw createUnconfiguredError();
-  const { tables } = getRuntimeConfig();
-
-  const { data, error } = await supabase
-    .from(tables.manpower)
-    .select('*')
-    .order('line', { ascending: true })
-    .order('shift', { ascending: true })
-    .order('name', { ascending: true });
-
-  if (error) {
-    throw formatSupabaseError(error, 'fetchMasterManpower');
+  let sbMps = [];
+  if (supabase) {
+    try {
+      const { tables } = getRuntimeConfig();
+      const { data, error } = await supabase
+        .from(tables.manpower)
+        .select('*')
+        .order('line', { ascending: true })
+        .order('shift', { ascending: true })
+        .order('name', { ascending: true });
+      if (!error && Array.isArray(data)) {
+        sbMps = data.map(mapDbRowToManpower).filter(Boolean);
+      }
+    } catch (_e) {
+      sbMps = [];
+    }
   }
 
-  return (data || []).map(mapDbRowToManpower).filter(Boolean);
+  if (gsheetMps.length > 0) {
+    // Mirror Google Sheets Master MP into Supabase in background
+    syncManpowerListToSupabaseSilently(gsheetMps);
+    return gsheetMps;
+  }
+
+  if (sbMps.length > 0) {
+    return sbMps;
+  }
+
+  return [];
 }
 
 async function overwriteMasterManpower(records, nikHistoryMap) {
@@ -216,12 +321,16 @@ async function overwriteMasterManpower(records, nikHistoryMap) {
   if (!supabase) throw createUnconfiguredError();
   const { tables } = getRuntimeConfig();
 
-  const dbRows = (records || []).map(mapManpowerToDbRow).filter(Boolean);
+  const dedupMap = new Map();
+  (records || []).map(mapManpowerToDbRow).filter(Boolean).forEach((row) => {
+    dedupMap.set(row.nik, row);
+  });
+  const dbRows = Array.from(dedupMap.values());
   if (dbRows.length === 0) {
     return { ok: true, count: 0 };
   }
 
-  // Upsert all active manpower rows in chunks of 500
+  // 1. Upsert all active manpower rows to Supabase in chunks of 500
   const chunkSize = 500;
   for (let i = 0; i < dbRows.length; i += chunkSize) {
     const chunk = dbRows.slice(i, i + chunkSize);
@@ -233,7 +342,7 @@ async function overwriteMasterManpower(records, nikHistoryMap) {
     }
   }
 
-  // Remove rows in database whose NIK is no longer in the authoritative master list
+  // Remove rows in Supabase whose NIK is no longer in the authoritative master list
   const activeNikSet = new Set(dbRows.map((r) => r.nik));
   const { data: existingRows, error: listErr } = await supabase
     .from(tables.manpower)
@@ -250,7 +359,7 @@ async function overwriteMasterManpower(records, nikHistoryMap) {
     }
   }
 
-  // Sync NIK change history if provided
+  // Sync NIK change history to Supabase if provided
   if (nikHistoryMap && typeof nikHistoryMap === 'object') {
     const historyRows = [];
     const seenPairs = new Set();
@@ -281,11 +390,26 @@ async function overwriteMasterManpower(records, nikHistoryMap) {
     }
   }
 
+  // 2. Also forward Master MP overwrite to Google Sheets Master MP endpoint in background
+  if (typeof fetch === 'function') {
+    fetch('/api/gsheet-proxy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'overwriteMaster',
+        source: 'distribusi_mp',
+        timestamp: new Date().toISOString(),
+        data: records,
+        nikHistory: nikHistoryMap || {}
+      })
+    }).catch(() => {});
+  }
+
   return { ok: true, count: dbRows.length };
 }
 
 /* ============================================================================
- * 2. ATTENDANCE RECORDS MAPPERS + QUERIES
+ * 2. ATTENDANCE RECORDS MAPPERS + QUERIES (100% SUPABASE)
  * ============================================================================ */
 function mapAttendanceRowsToUiPayload(canonLine, year, month, rows) {
   const attendance = {};
@@ -372,13 +496,15 @@ async function saveBatchAttendance(payload) {
   const year = Number(payload?.year);
   const month = Number(payload?.month);
   const defaultDay = payload?.day ? Number(payload.day) : null;
-  const entries = Array.isArray(payload?.entries) ? payload.entries : [];
+  const entries = Array.isArray(payload?.entries)
+    ? payload.entries
+    : (Array.isArray(payload?.records) ? payload.records : []);
 
   if (!canon || !year || !month) {
     throw new Error('Parameter line, year, atau month tidak lengkap untuk simpan absensi.');
   }
 
-  const toUpsert = [];
+  const toUpsertMap = new Map();
   const toDeleteByDay = new Map();
 
   entries.forEach((item) => {
@@ -386,14 +512,17 @@ async function saveBatchAttendance(payload) {
     const day = Number(item?.day || defaultDay);
     if (!nik || !day || day < 1 || day > 31) return;
 
-    const status = String(item?.status ?? '').trim();
+    // Support both item.status and item.value (sent by attendance.js)
+    const status = String(item?.status ?? item?.value ?? item?.val ?? '').trim();
+    const rowKey = `${canon}|${nik}|${year}|${month}|${day}`;
     if (!status) {
+      toUpsertMap.delete(rowKey);
       if (!toDeleteByDay.has(day)) toDeleteByDay.set(day, []);
       toDeleteByDay.get(day).push(nik);
       return;
     }
 
-    toUpsert.push({
+    toUpsertMap.set(rowKey, {
       line: canon,
       nik,
       year,
@@ -408,6 +537,7 @@ async function saveBatchAttendance(payload) {
     });
   });
 
+  const toUpsert = Array.from(toUpsertMap.values());
   if (toUpsert.length > 0) {
     const { error: upsertErr } = await supabase
       .from(tables.attendance)
@@ -542,7 +672,7 @@ async function saveBatchAchievements(payload) {
     throw new Error('Parameter line, year, atau month tidak lengkap untuk simpan achievement.');
   }
 
-  const toUpsert = [];
+  const toUpsertMap = new Map();
   const toDeleteByDay = new Map();
 
   records.forEach((item) => {
@@ -554,14 +684,16 @@ async function saveBatchAchievements(payload) {
     const hasOut = item?.output !== undefined && item?.output !== null && item?.output !== '';
     const hasWos = item?.wos !== undefined && item?.wos !== null && item?.wos !== '';
     const hasDt = item?.downtime !== undefined && item?.downtime !== null && item?.downtime !== '';
+    const rowKey = `${canon}|${nik}|${year}|${month}|${day}`;
 
     if (!status && !hasOut && !hasWos && !hasDt) {
+      toUpsertMap.delete(rowKey);
       if (!toDeleteByDay.has(day)) toDeleteByDay.set(day, []);
       toDeleteByDay.get(day).push(nik);
       return;
     }
 
-    toUpsert.push({
+    toUpsertMap.set(rowKey, {
       line: canon,
       nik,
       year,
@@ -579,6 +711,7 @@ async function saveBatchAchievements(payload) {
     });
   });
 
+  const toUpsert = Array.from(toUpsertMap.values());
   if (toUpsert.length > 0) {
     const { error: upsertErr } = await supabase
       .from(tables.achievements)

@@ -69,6 +69,89 @@ app.get('/api/sync-latest', (_req, res) => {
   res.json({ ok: true, lastSyncEvent });
 });
 
+/* ================= GOOGLE SHEETS MASTER MANPOWER PROXY ================= */
+const GSHEET_MASTER_URL = process.env.GSHEET_MASTER_URL || 'https://script.google.com/macros/s/AKfycbxdIgLtZN8YZyozcQrZ481IbnfiwvW1XRXKzirxBdTYbbQpCnrukdRADEU8y0K3B3or9A/exec';
+const ALLOWED_MASTER_QUERY_KEYS = ['action', 'line', 'shift', '_cb'];
+
+app.get('/api/gsheet-proxy', async (req, res) => {
+  try {
+    const targetUrl = new URL(GSHEET_MASTER_URL);
+    for (const key of ALLOWED_MASTER_QUERY_KEYS) {
+      const val = req.query[key];
+      if (typeof val === 'string' && val.length > 0 && val.length <= 120) {
+        targetUrl.searchParams.set(key, val);
+      }
+    }
+    if (!targetUrl.searchParams.get('action')) {
+      targetUrl.searchParams.set('action', 'getManpower');
+    }
+
+    const upstream = await fetch(targetUrl.toString(), {
+      method: 'GET',
+      redirect: 'follow',
+      headers: { Accept: 'application/json, text/plain, */*' },
+      signal: AbortSignal.timeout(25000)
+    });
+
+    const text = await upstream.text();
+    const trimmed = String(text || '').trimStart();
+    if (trimmed.startsWith('<')) {
+      return res.status(502).json({
+        ok: false,
+        htmlError: true,
+        error: 'Web App Google Sheets Master MP mengembalikan halaman HTML.'
+      });
+    }
+    if (!upstream.ok) {
+      return res.status(502).json({ ok: false, error: `Google Sheets Master MP mengembalikan HTTP ${upstream.status}` });
+    }
+
+    const parsed = JSON.parse(text);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json(parsed);
+  } catch (_err) {
+    return res.status(504).json({ ok: false, error: 'Gagal menghubungi Google Sheets Master MP.' });
+  }
+});
+
+app.post('/api/gsheet-proxy', async (req, res) => {
+  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+    return res.status(400).json({ ok: false, error: 'Payload JSON tidak valid.' });
+  }
+  try {
+    const payload = { ...req.body };
+    delete payload.target;
+
+    const upstream = await fetch(GSHEET_MASTER_URL, {
+      method: 'POST',
+      redirect: 'follow',
+      headers: {
+        'Content-Type': 'text/plain;charset=utf-8',
+        Accept: 'application/json, text/plain, */*'
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(25000)
+    });
+
+    const text = await upstream.text();
+    const trimmed = String(text || '').trimStart();
+    if (trimmed.startsWith('<')) {
+      return res.status(502).json({
+        ok: false,
+        htmlError: true,
+        error: 'Web App Google Sheets Master MP mengembalikan halaman HTML saat simpan.'
+      });
+    }
+    try {
+      return res.json(JSON.parse(text));
+    } catch (_e) {
+      return res.json({ ok: true, raw: text.slice(0, 500) });
+    }
+  } catch (_err) {
+    return res.status(504).json({ ok: false, error: 'Gagal mengirim perubahan Master MP ke Google Sheets.' });
+  }
+});
+
 /* ================= EXCELJS RESUME REPORT EXPORT ================= */
 app.post('/api/export-resume-excel', async (req, res) => {
   try {

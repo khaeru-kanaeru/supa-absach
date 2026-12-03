@@ -289,7 +289,7 @@
     if (!C || typeof C.syncAllLinesFromGsheets !== 'function' || portalSyncBusy) return;
     portalSyncBusy = true;
     if (btnPortalSyncGsheets) btnPortalSyncGsheets.disabled = true;
-    if (portalSyncLabel) portalSyncLabel.textContent = 'Menyinkronkan GSheets...';
+    if (portalSyncLabel) portalSyncLabel.textContent = 'Menyinkronkan Cloud...';
 
     try {
       const res = await C.syncAllLinesFromGsheets((p) => {
@@ -297,7 +297,7 @@
         if (p && p.phase === 'line') {
           portalSyncLabel.textContent = `Sync ${p.step - 1}/${C.ALL_LINES.length} (${p.line})...`;
         } else if (p && p.phase === 'master_done') {
-          portalSyncLabel.textContent = `${p.masterCount} MP · Sync 8 Line...`;
+          portalSyncLabel.textContent = `${p.masterCount} MP · Sync Supabase...`;
         }
       });
       if (portalSyncLabel) {
@@ -309,12 +309,12 @@
         appFrame.src = `${url}${sep}sync=${Date.now()}`;
       }
       setTimeout(() => {
-        if (portalSyncLabel && !portalSyncBusy) portalSyncLabel.textContent = 'Sync Ulang GSheets';
+        if (portalSyncLabel && !portalSyncBusy) portalSyncLabel.textContent = 'Sync Cloud';
       }, 4000);
     } catch (_err) {
       if (portalSyncLabel) portalSyncLabel.textContent = 'Gagal Sync — Coba Lagi';
       setTimeout(() => {
-        if (portalSyncLabel && !portalSyncBusy) portalSyncLabel.textContent = 'Sync Ulang GSheets';
+        if (portalSyncLabel && !portalSyncBusy) portalSyncLabel.textContent = 'Sync Cloud';
       }, 4000);
     } finally {
       portalSyncBusy = false;
