@@ -107,6 +107,7 @@
           ${showHomeBtn ? `<a href="${C.appUrl('index.html')}" class="btn">${C.ICONS.home}<span>Portal</span></a>` : ''}
           <button type="button" class="btn" id="btnPullGsheets" title="Tarik ulang Master MP dari Google Sheets &amp; sinkronkan data 8 Line dari Supabase">${C.ICONS.refresh}<span>Tarik MP (GSheets)</span></button>
           <button type="button" class="btn btn-success" id="btnSyncAllLines" title="Push &amp; Validasi Roster ke Semua Line">${C.ICONS.refresh}<span>Push Line</span></button>
+          <button type="button" class="btn" id="btnBatchInputMp" title="Batch Input MP (Copy-Paste / Upload Excel Template Google Sheets)">${C.ICONS.excel}<span>Batch Input MP</span></button>
           <button type="button" class="btn btn-primary" id="btnAddMp" title="Tambah Manpower Baru">${C.ICONS.plus}<span>Tambah MP</span></button>
         </div>
       </header>
@@ -458,6 +459,88 @@
           </div>
         </div>
       </div>
+
+      <!-- Modal Batch Input MP (Template Identik Google Sheets Master MP) -->
+      <div id="batchInputMpModal" class="modal-backdrop hidden">
+        <div class="modal-card modal-xl">
+          <div class="modal-header">
+            <div>
+              <h3 class="modal-title">Batch Input Manpower (Template Google Sheets)</h3>
+              <p class="modal-subtitle">Urutan kolom persis dengan Google Sheets: No | Line | NIK | Join Date | Masa Kerja | Nama | Shift | Section | Kategori | Status.</p>
+            </div>
+            <button type="button" class="modal-close" id="btnCloseBatchInputMp" aria-label="Tutup">${C.ICONS.close}</button>
+          </div>
+
+          <div class="batch-mp-tools-bar">
+            <div class="batch-mp-tools-group">
+              <button type="button" class="btn btn-xs btn-success" id="btnDownloadMpTemplate">${C.ICONS.excel}<span>Download Template (.xlsx)</span></button>
+              <button type="button" class="btn btn-xs" id="btnImportMpFile">${C.ICONS.plus}<span>Upload File (.xlsx / .csv)</span></button>
+              <input type="file" id="batchMpFileInput" accept=".xlsx,.csv,.tsv,.txt" class="hidden">
+              <button type="button" class="btn btn-xs" id="btnCopyGsheetHeader" title="Salin header 10 kolom GSheet ke clipboard">Salin Header GSheet</button>
+            </div>
+            <div class="batch-mp-tools-group">
+              <button type="button" class="btn btn-xs" id="btnBatchAddRow">+ 1 Baris</button>
+              <button type="button" class="btn btn-xs" id="btnBatchAdd5Rows">+ 5 Baris</button>
+              <button type="button" class="btn btn-xs" id="btnBatchLoadSample">Muat Contoh</button>
+              <button type="button" class="btn btn-xs btn-danger-ghost" id="btnBatchClearRows">${C.ICONS.trash}<span>Bersihkan</span></button>
+            </div>
+          </div>
+
+          <div class="batch-mp-paste-box">
+            <div class="batch-mp-paste-header">
+              <span class="batch-mp-paste-title">Tempel Langsung Data dari Google Sheets / Excel</span>
+              <span class="batch-mp-paste-hint">Blok baris di Google Sheets lalu Ctrl+C dan Ctrl+V di bawah (dengan atau tanpa baris header).</span>
+            </div>
+            <textarea id="batchMpPasteArea" class="batch-mp-textarea" placeholder="Tempel (Ctrl+V) baris data dari Google Sheets di sini...&#10;Contoh format GSheet: 409&#9;CUTTING&#9;000611260032&#9;18-Nov-2026&#9;0 Tahun 0 Bulan&#9;Andi Erlangga&#9;Non-shift&#9;Cutting&#9;DIRECT&#9;< 1 BULAN"></textarea>
+            <div style="display:flex;justify-content:flex-end;margin-top:6px;">
+              <button type="button" class="btn btn-xs btn-primary" id="btnParsePasteArea">Masukkan Teks ke Tabel Input</button>
+            </div>
+          </div>
+
+          <div class="batch-mp-summary-strip">
+            <div class="batch-mp-stat-row" id="batchMpStats">
+              <span class="batch-mp-stat">Total: 0</span>
+              <span class="batch-mp-stat is-new">Baru: 0</span>
+              <span class="batch-mp-stat is-update">Update NIK: 0</span>
+              <span class="batch-mp-stat is-err">Error / Duplikat: 0</span>
+            </div>
+            <label class="check-label">
+              <input type="checkbox" id="batchUpdateExisting" checked>
+              <span>Update MP jika NIK sudah terdaftar</span>
+            </label>
+          </div>
+
+          <div class="modal-body flush">
+            <div class="batch-mp-grid-wrap custom-scroll">
+              <table class="excel-table batch-mp-table">
+                <thead>
+                  <tr>
+                    <th style="width:46px;">No</th>
+                    <th style="width:136px;">Line *</th>
+                    <th style="width:138px;">NIK *</th>
+                    <th style="width:128px;">Join Date</th>
+                    <th style="width:122px;">Masa Kerja</th>
+                    <th style="min-width:190px;" class="text-left">Nama *</th>
+                    <th style="width:108px;">Shift</th>
+                    <th style="width:146px;" class="text-left">Section</th>
+                    <th style="width:98px;">Kategori</th>
+                    <th style="width:118px;">Status</th>
+                    <th style="width:112px;">Validasi</th>
+                    <th style="width:42px;">Hapus</th>
+                  </tr>
+                </thead>
+                <tbody id="batchInputMpBody"></tbody>
+              </table>
+              <datalist id="batchInputSectionDatalist"></datalist>
+            </div>
+          </div>
+
+          <div class="modal-footer">
+            <div style="font-size:11.5px;color:#64748b;">Masa Kerja &amp; Status otomatis dihitung dari Join Date. Klik X di kanan atas untuk batal.</div>
+            <button type="button" class="btn btn-primary" id="btnSaveBatchInputMp">${C.ICONS.save} <span>Simpan Batch MP (<span id="batchSaveValidCount">0</span>)</span></button>
+          </div>
+        </div>
+      </div>
     `;
   }
 
@@ -486,17 +569,24 @@
       source: 'distribusi_mp',
       reason: reasonLabel,
       timestamp: new Date().toISOString(),
-      data: masterList.map(m => ({
-        nik: m.nik,
-        name: m.name,
-        line: m.line,
-        section: m.section,
-        shift: m.shift,
-        proses: m.proses || 'DIRECT',
-        joinDate: m.joinDate || '',
-        oldNik: m.oldNik || '',
-        nikChangeDate: m.nikChangeDate || ''
-      })),
+      data: masterList.map((m, idx) => {
+        const tenure = C.calculateTenure(m.joinDate);
+        return {
+          no: String(idx + 1),
+          nik: m.nik,
+          name: m.name,
+          line: m.line,
+          section: m.section,
+          shift: m.shift,
+          proses: m.proses || 'DIRECT',
+          kategori: m.proses || 'DIRECT',
+          joinDate: m.joinDate || '',
+          masaKerja: tenure.valid ? `${tenure.years} Tahun ${tenure.months} Bulan` : (m.masaKerja || ''),
+          status: tenure.valid ? String(tenure.bucketLabel || '').toUpperCase() : (m.status || ''),
+          oldNik: m.oldNik || '',
+          nikChangeDate: m.nikChangeDate || ''
+        };
+      }),
       nikHistory: reg.byMpId || {}
     };
 
@@ -1535,6 +1625,563 @@
     );
   }
 
+  /* ================= BATCH INPUT MP (GSHEET TEMPLATE) ================= */
+  let batchInputRows = [];
+
+  function createEmptyBatchRow(defaultLine) {
+    return {
+      no: '',
+      line: defaultLine || '',
+      nik: '',
+      joinDateRaw: '',
+      name: '',
+      shift: 'Shift A',
+      section: '',
+      kategori: 'DIRECT'
+    };
+  }
+
+  function normalizeBatchLine(raw) {
+    const val = String(raw || '').trim();
+    if (!val) return '';
+    const canon = C.canonicalLineName(val);
+    return C.ALL_LINES.includes(canon) ? canon : val.toUpperCase();
+  }
+
+  function normalizeBatchShift(raw) {
+    const s = String(raw || '').trim().toUpperCase();
+    if (!s) return 'Shift A';
+    if (s === 'A' || s === 'SHIFT A' || s === 'SHIFT_A') return 'Shift A';
+    if (s === 'B' || s === 'SHIFT B' || s === 'SHIFT_B') return 'Shift B';
+    if (s === 'NS' || s.includes('NON')) return 'Non-shift';
+    return 'Shift A';
+  }
+
+  function normalizeBatchKategori(raw) {
+    const s = String(raw || '').trim().toUpperCase();
+    if (s === 'INDIRECT' || s === 'ID' || s === 'I') return 'INDIRECT';
+    return 'DIRECT';
+  }
+
+  function computeBatchTenureInfo(joinDateRaw) {
+    const raw = String(joinDateRaw || '').trim();
+    if (!raw) {
+      return { iso: '', masaKerja: '-', status: '-', validDate: false };
+    }
+    const parsed = C.parseFlexibleDate(raw);
+    if (!parsed) {
+      return { iso: '', masaKerja: 'Format tgl salah', status: '-', validDate: false };
+    }
+    const iso = C.toISODate(parsed);
+    const tenure = C.calculateTenure(iso);
+    if (!tenure.valid) {
+      return { iso, masaKerja: '-', status: '-', validDate: false };
+    }
+    return {
+      iso,
+      masaKerja: `${tenure.years} Tahun ${tenure.months} Bulan`,
+      status: String(tenure.bucketLabel || '').toUpperCase().replace(/\s*\(DEFAULT\)/, ''),
+      validDate: true
+    };
+  }
+
+  function splitDelimitedTextToMatrix(text) {
+    const raw = String(text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const lines = raw.split('\n').filter(l => l.trim() !== '');
+    if (lines.length === 0) return [];
+
+    // Detect delimiter (TSV from Google Sheets/Excel copy-paste takes priority)
+    const sample = lines[0];
+    let delim = '\t';
+    if (!sample.includes('\t')) {
+      const semiCount = (sample.match(/;/g) || []).length;
+      const commaCount = (sample.match(/,/g) || []).length;
+      delim = semiCount > commaCount ? ';' : ',';
+    }
+
+    if (delim === '\t') {
+      return lines.map(line => line.split('\t').map(c => c.trim()));
+    }
+
+    return lines.map((line) => {
+      const cells = [];
+      let cur = '';
+      let inQuotes = false;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (ch === '"') {
+          if (inQuotes && line[i + 1] === '"') {
+            cur += '"';
+            i++;
+          } else {
+            inQuotes = !inQuotes;
+          }
+        } else if (ch === delim && !inQuotes) {
+          cells.push(cur.trim());
+          cur = '';
+        } else {
+          cur += ch;
+        }
+      }
+      cells.push(cur.trim());
+      return cells;
+    });
+  }
+
+  function detectBatchColumnMap(headerRow) {
+    const norm = headerRow.map(c => String(c || '').trim().toLowerCase().replace(/\s+/g, ' '));
+    const idxOf = (patterns) => norm.findIndex(h => patterns.some(p => h === p || h.includes(p)));
+
+    const nikIdx = idxOf(['nik']);
+    const nameIdx = idxOf(['nama', 'name', 'karyawan']);
+    const lineIdx = idxOf(['line', 'lini']);
+    const hasHeader = (nikIdx !== -1 && nameIdx !== -1) || (nikIdx !== -1 && lineIdx !== -1);
+
+    if (!hasHeader) return null;
+
+    return {
+      no: idxOf(['no']),
+      line: lineIdx,
+      nik: nikIdx,
+      joinDate: idxOf(['join date', 'join_date', 'joindate', 'tgl masuk', 'tanggal masuk']),
+      masaKerja: idxOf(['masa kerja', 'tenure']),
+      name: nameIdx,
+      shift: idxOf(['shift']),
+      section: idxOf(['section', 'bagian', 'proses section']),
+      kategori: norm.findIndex(h => h === 'kategori' || h === 'category' || h === 'proses' || h === 'tipe' || h.includes('kategori'))
+    };
+  }
+
+  function parseGsheetMatrixToBatchRows(matrix) {
+    if (!Array.isArray(matrix) || matrix.length === 0) return [];
+    const cleanedMatrix = matrix
+      .map(row => (Array.isArray(row) ? row.map(c => String(c ?? '').trim()) : []))
+      .filter(row => row.some(c => c !== ''));
+    if (cleanedMatrix.length === 0) return [];
+
+    let startIdx = 0;
+    let colMap = detectBatchColumnMap(cleanedMatrix[0]);
+    if (colMap) {
+      startIdx = 1;
+    } else if (cleanedMatrix.length > 1) {
+      const secondMap = detectBatchColumnMap(cleanedMatrix[1]);
+      if (secondMap) {
+        colMap = secondMap;
+        startIdx = 2;
+      }
+    }
+
+    const activeLineFilter = document.getElementById('distLineFilter')?.value || 'ALL';
+    const fallbackLine = activeLineFilter !== 'ALL' ? activeLineFilter : '';
+    const parsedRows = [];
+
+    for (let i = startIdx; i < cleanedMatrix.length; i++) {
+      const row = cleanedMatrix[i];
+      if (colMap) {
+        const nik = colMap.nik >= 0 ? (row[colMap.nik] || '') : '';
+        const name = colMap.name >= 0 ? (row[colMap.name] || '') : '';
+        const line = colMap.line >= 0 ? (row[colMap.line] || '') : fallbackLine;
+        const joinDateRaw = colMap.joinDate >= 0 ? (row[colMap.joinDate] || '') : '';
+        const shift = colMap.shift >= 0 ? (row[colMap.shift] || '') : 'Shift A';
+        const section = colMap.section >= 0 ? (row[colMap.section] || '') : '';
+        const kategori = colMap.kategori >= 0 ? (row[colMap.kategori] || '') : 'DIRECT';
+        const no = colMap.no >= 0 ? (row[colMap.no] || '') : '';
+
+        if (!nik && !name && !line) continue;
+        parsedRows.push({
+          no,
+          line: normalizeBatchLine(line),
+          nik: nik.trim(),
+          joinDateRaw: joinDateRaw.trim(),
+          name: name.trim(),
+          shift: normalizeBatchShift(shift),
+          section: section.trim() || '-',
+          kategori: normalizeBatchKategori(kategori)
+        });
+      } else {
+        // Exact GSheet positional order: [0:No, 1:Line, 2:NIK, 3:Join Date, 4:Masa Kerja, 5:Nama, 6:Shift, 7:Section, 8:Kategori, 9:Status]
+        // Also auto-detect if user copied starting at col B (Line) without col A (No)
+        const c0Canon = C.canonicalLineName(row[0] || '');
+        const noColZeroOffset = C.ALL_LINES.includes(c0Canon) && row.length >= 5 && /[0-9]{4,}/.test(row[1] || '');
+        const offset = noColZeroOffset ? -1 : 0;
+
+        const getCol = (idx) => {
+          const target = idx + offset;
+          return target >= 0 && target < row.length ? row[target] : '';
+        };
+
+        const no = offset === 0 ? getCol(0) : '';
+        const line = getCol(1) || fallbackLine;
+        const nik = getCol(2);
+        const joinDateRaw = getCol(3);
+        const name = getCol(5);
+        const shift = getCol(6);
+        const section = getCol(7);
+        const kategori = getCol(8);
+
+        if (!nik && !name && !line) continue;
+        parsedRows.push({
+          no,
+          line: normalizeBatchLine(line),
+          nik: nik.trim(),
+          joinDateRaw: joinDateRaw.trim(),
+          name: name.trim(),
+          shift: normalizeBatchShift(shift),
+          section: section.trim() || '-',
+          kategori: normalizeBatchKategori(kategori)
+        });
+      }
+    }
+
+    return parsedRows;
+  }
+
+  function validateBatchRows(rows) {
+    const existingNikSet = new Set(masterList.map(m => String(m.nik || '').trim()));
+    const allowUpdate = document.getElementById('batchUpdateExisting')?.checked !== false;
+    const seenBatch = new Map();
+
+    rows.forEach((r, idx) => {
+      const nik = String(r.nik || '').trim();
+      if (nik) seenBatch.set(nik, (seenBatch.get(nik) || 0) + 1);
+      r._rowIdx = idx;
+    });
+
+    let validNew = 0;
+    let validUpdate = 0;
+    let errorCount = 0;
+
+    const results = rows.map((r) => {
+      const nik = String(r.nik || '').trim();
+      const name = String(r.name || '').trim();
+      const line = normalizeBatchLine(r.line);
+      const tenureInfo = computeBatchTenureInfo(r.joinDateRaw);
+
+      let statusType = 'new';
+      let statusLabel = 'Baru';
+      let valid = true;
+
+      const isBlankRow = !nik && !name && !r.line && !r.joinDateRaw && !r.section;
+      if (isBlankRow) {
+        return { tenureInfo, statusType: 'empty', statusLabel: 'Kosong', valid: false, isBlankRow: true };
+      }
+
+      if (!line || !C.ALL_LINES.includes(line)) {
+        statusType = 'error';
+        statusLabel = 'Line tidak valid';
+        valid = false;
+      } else if (!nik) {
+        statusType = 'error';
+        statusLabel = 'NIK wajib diisi';
+        valid = false;
+      } else if (!name) {
+        statusType = 'error';
+        statusLabel = 'Nama wajib diisi';
+        valid = false;
+      } else if (r.joinDateRaw && !tenureInfo.validDate) {
+        statusType = 'error';
+        statusLabel = 'Format Join Date';
+        valid = false;
+      } else if ((seenBatch.get(nik) || 0) > 1) {
+        statusType = 'dup';
+        statusLabel = 'Duplikat NIK';
+        valid = false;
+      } else if (existingNikSet.has(nik)) {
+        if (allowUpdate) {
+          statusType = 'update';
+          statusLabel = 'Update MP Ada';
+          valid = true;
+          validUpdate++;
+        } else {
+          statusType = 'dup';
+          statusLabel = 'NIK Sudah Ada';
+          valid = false;
+        }
+      } else {
+        statusType = 'new';
+        statusLabel = 'MP Baru';
+        valid = true;
+        validNew++;
+      }
+
+      if (!valid) errorCount++;
+      return { tenureInfo, statusType, statusLabel, valid, isBlankRow: false };
+    });
+
+    return {
+      results,
+      totalNonEmpty: results.filter(x => !x.isBlankRow).length,
+      validNew,
+      validUpdate,
+      validTotal: validNew + validUpdate,
+      errorCount
+    };
+  }
+
+  function updateBatchSummaryOnly() {
+    const validation = validateBatchRows(batchInputRows);
+    const statsEl = document.getElementById('batchMpStats');
+    const saveCountEl = document.getElementById('batchSaveValidCount');
+    if (statsEl) {
+      statsEl.innerHTML = `
+        <span class="batch-mp-stat">Terisi: ${validation.totalNonEmpty}</span>
+        <span class="batch-mp-stat is-new">Baru: ${validation.validNew}</span>
+        <span class="batch-mp-stat is-update">Update NIK: ${validation.validUpdate}</span>
+        <span class="batch-mp-stat is-err">Error / Duplikat: ${validation.errorCount}</span>
+      `;
+    }
+    if (saveCountEl) {
+      saveCountEl.textContent = String(validation.validTotal);
+    }
+
+    const tbody = document.getElementById('batchInputMpBody');
+    if (tbody) {
+      const trs = tbody.querySelectorAll('tr[data-batch-idx]');
+      trs.forEach((tr) => {
+        const idx = Number(tr.dataset.batchIdx);
+        const v = validation.results[idx];
+        const row = batchInputRows[idx];
+        if (!v || !row) return;
+        tr.classList.toggle('batch-mp-row-error', !v.isBlankRow && !v.valid);
+        const mkCell = tr.querySelector('.batch-cell-mk');
+        const stCell = tr.querySelector('.batch-cell-status');
+        const valCell = tr.querySelector('.batch-cell-valid');
+        if (mkCell) mkCell.textContent = v.tenureInfo.masaKerja;
+        if (stCell) stCell.textContent = v.tenureInfo.status;
+        if (valCell) {
+          valCell.innerHTML = v.isBlankRow
+            ? '<span style="color:#94a3b8;font-size:11px;">-</span>'
+            : `<span class="batch-mp-badge st-${v.statusType}">${C.escapeHtml(v.statusLabel)}</span>`;
+        }
+      });
+    }
+    return validation;
+  }
+
+  function renderBatchInputGrid() {
+    const tbody = document.getElementById('batchInputMpBody');
+    if (!tbody) return;
+    const validation = validateBatchRows(batchInputRows);
+
+    const lineOptions = (selected) => {
+      const canon = normalizeBatchLine(selected);
+      return `<option value="">-- Pilih Line --</option>` + C.ALL_LINES.map(l =>
+        `<option value="${l}" ${canon === l ? 'selected' : ''}>${l}</option>`
+      ).join('');
+    };
+
+    const shiftOptions = (selected) => {
+      const val = normalizeBatchShift(selected);
+      return ['Shift A', 'Shift B', 'Non-shift'].map(s =>
+        `<option value="${s}" ${val === s ? 'selected' : ''}>${s}</option>`
+      ).join('');
+    };
+
+    const katOptions = (selected) => {
+      const val = normalizeBatchKategori(selected);
+      return ['DIRECT', 'INDIRECT'].map(k =>
+        `<option value="${k}" ${val === k ? 'selected' : ''}>${k}</option>`
+      ).join('');
+    };
+
+    tbody.innerHTML = batchInputRows.map((row, idx) => {
+      const v = validation.results[idx];
+      const errCls = (!v.isBlankRow && !v.valid) ? 'batch-mp-row-error' : '';
+      return `
+        <tr data-batch-idx="${idx}" class="${errCls}">
+          <td><input type="text" class="batch-mp-cell-input mono" data-field="no" value="${C.escapeHtml(row.no || String(idx + 1))}" style="text-align:center;"></td>
+          <td><select class="batch-mp-cell-select" data-field="line">${lineOptions(row.line)}</select></td>
+          <td><input type="text" class="batch-mp-cell-input mono" data-field="nik" value="${C.escapeHtml(row.nik)}" placeholder="000611260032"></td>
+          <td><input type="text" class="batch-mp-cell-input mono" data-field="joinDateRaw" value="${C.escapeHtml(row.joinDateRaw)}" placeholder="18-Nov-2026"></td>
+          <td class="batch-mp-auto-cell batch-cell-mk">${C.escapeHtml(v.tenureInfo.masaKerja)}</td>
+          <td><input type="text" class="batch-mp-cell-input" data-field="name" value="${C.escapeHtml(row.name)}" placeholder="Nama lengkap"></td>
+          <td><select class="batch-mp-cell-select" data-field="shift">${shiftOptions(row.shift)}</select></td>
+          <td><input type="text" class="batch-mp-cell-input" data-field="section" list="batchInputSectionDatalist" value="${C.escapeHtml(row.section)}" placeholder="Section"></td>
+          <td><select class="batch-mp-cell-select" data-field="kategori">${katOptions(row.kategori)}</select></td>
+          <td class="batch-mp-auto-cell batch-cell-status mono">${C.escapeHtml(v.tenureInfo.status)}</td>
+          <td class="batch-cell-valid" style="text-align:center;padding:0 6px;">
+            ${v.isBlankRow ? '<span style="color:#94a3b8;font-size:11px;">-</span>' : `<span class="batch-mp-badge st-${v.statusType}">${C.escapeHtml(v.statusLabel)}</span>`}
+          </td>
+          <td style="text-align:center;">
+            <button type="button" class="btn btn-xs btn-danger-ghost btn-batch-remove-row" data-idx="${idx}" title="Hapus baris" style="border:none;height:28px;">${C.ICONS.trash}</button>
+          </td>
+        </tr>
+      `;
+    }).join('');
+
+    updateBatchSummaryOnly();
+  }
+
+  function appendParsedRowsToBatch(newRows, sourceLabel) {
+    if (!Array.isArray(newRows) || newRows.length === 0) {
+      return C.showToast('Tidak ditemukan baris data yang dapat diproses.');
+    }
+    // Remove leading/placeholder completely empty rows before appending imported rows
+    const nonBlankExisting = batchInputRows.filter(r => r.nik || r.name || r.joinDateRaw || (r.section && r.section !== '-'));
+    batchInputRows = [...nonBlankExisting, ...newRows];
+    renderBatchInputGrid();
+    C.showToast(`${newRows.length} baris dari ${sourceLabel} dimasukkan ke tabel Batch Input MP.`);
+  }
+
+  function openBatchInputMpModal() {
+    const activeLine = document.getElementById('distLineFilter')?.value || 'ALL';
+    const defLine = activeLine !== 'ALL' ? activeLine : '';
+    if (batchInputRows.length === 0) {
+      batchInputRows = Array.from({ length: 5 }, () => createEmptyBatchRow(defLine));
+    }
+
+    const dl = document.getElementById('batchInputSectionDatalist');
+    if (dl) {
+      const secs = [...new Set(masterList.map(m => m.section).filter(s => s && s !== '-'))].sort();
+      dl.innerHTML = secs.map(s => `<option value="${C.escapeHtml(s)}"></option>`).join('');
+    }
+
+    const pasteArea = document.getElementById('batchMpPasteArea');
+    if (pasteArea) pasteArea.value = '';
+    renderBatchInputGrid();
+    document.getElementById('batchInputMpModal').classList.remove('hidden');
+  }
+
+  function processPasteAreaText() {
+    const pasteEl = document.getElementById('batchMpPasteArea');
+    const txt = pasteEl ? pasteEl.value : '';
+    if (!txt || !txt.trim()) {
+      return C.showToast('Tempel (Ctrl+V) data dari Google Sheets / Excel terlebih dahulu.');
+    }
+    const matrix = splitDelimitedTextToMatrix(txt);
+    const parsed = parseGsheetMatrixToBatchRows(matrix);
+    appendParsedRowsToBatch(parsed, 'Clipboard / Paste');
+    if (parsed.length > 0 && pasteEl) pasteEl.value = '';
+  }
+
+  async function handleBatchMpFileUpload(file) {
+    if (!file) return;
+    const name = String(file.name || '').toLowerCase();
+    try {
+      if (name.endsWith('.csv') || name.endsWith('.tsv') || name.endsWith('.txt')) {
+        const text = await file.text();
+        const matrix = splitDelimitedTextToMatrix(text);
+        const parsed = parseGsheetMatrixToBatchRows(matrix);
+        appendParsedRowsToBatch(parsed, file.name);
+        return;
+      }
+
+      if (name.endsWith('.xlsx')) {
+        const buf = await file.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let binary = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) {
+          binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+        }
+        const fileBase64 = btoa(binary);
+        const res = await fetch('/api/parse-mp-excel', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fileBase64, filename: file.name })
+        });
+        const json = await res.json();
+        if (!res.ok || !json.ok) {
+          throw new Error(json.error || 'Gagal memproses file .xlsx');
+        }
+        const parsed = parseGsheetMatrixToBatchRows(json.rows || []);
+        appendParsedRowsToBatch(parsed, `${file.name} (${json.sheetName || 'Sheet1'})`);
+        return;
+      }
+
+      C.showToast('Format file belum didukung. Gunakan .xlsx, .csv, .tsv, atau copy-paste langsung dari Google Sheets.');
+    } catch (err) {
+      C.showToast(err instanceof Error ? err.message : 'Gagal membaca file.');
+    }
+  }
+
+  async function saveBatchInputMp() {
+    const validation = validateBatchRows(batchInputRows);
+    if (validation.totalNonEmpty === 0) {
+      return C.showToast('Isi atau tempel minimal 1 baris data MP terlebih dahulu.');
+    }
+    if (validation.validTotal === 0) {
+      return C.showToast('Belum ada baris valid untuk disimpan. Periksa Line, NIK, Nama, dan format tanggal.');
+    }
+    if (validation.errorCount > 0) {
+      return C.showToast(`Masih ada ${validation.errorCount} baris error / duplikat. Perbaiki atau hapus baris yang bermasalah terlebih dahulu.`);
+    }
+
+    const btn = document.getElementById('btnSaveBatchInputMp');
+    if (btn) btn.disabled = true;
+
+    try {
+      const prevMasterSnapshot = masterList.slice();
+      const indexByNik = new Map(masterList.map((m, i) => [String(m.nik || '').trim(), i]));
+      let addedCount = 0;
+      let updatedCount = 0;
+
+      batchInputRows.forEach((row, idx) => {
+        const v = validation.results[idx];
+        if (!v || !v.valid || v.isBlankRow) return;
+
+        const nik = String(row.nik || '').trim();
+        const line = normalizeBatchLine(row.line);
+        const shift = normalizeBatchShift(row.shift);
+        const kategori = normalizeBatchKategori(row.kategori);
+        const section = String(row.section || '-').trim() || '-';
+        const joinDate = v.tenureInfo.iso || '';
+
+        const existingIdx = indexByNik.get(nik);
+        if (existingIdx !== undefined) {
+          const prev = masterList[existingIdx];
+          masterList[existingIdx] = C.normalizeMpRecord({
+            ...prev,
+            nik,
+            name: String(row.name || '').trim(),
+            line,
+            explicitLine: true,
+            section,
+            shift,
+            proses: kategori,
+            kategori,
+            joinDate: joinDate || prev.joinDate || ''
+          });
+          updatedCount++;
+        } else {
+          const created = C.normalizeMpRecord({
+            nik,
+            name: String(row.name || '').trim(),
+            line,
+            explicitLine: true,
+            section,
+            shift,
+            proses: kategori,
+            kategori,
+            joinDate
+          });
+          indexByNik.set(nik, masterList.length);
+          masterList.push(created);
+          addedCount++;
+        }
+      });
+
+      const queuedConflicts = C.queueSyncConflicts(
+        prevMasterSnapshot,
+        masterList,
+        'Batch Input MP'
+      );
+
+      masterList = C.saveMasterPool(masterList);
+      batchInputRows = [];
+      document.getElementById('batchInputMpModal').classList.add('hidden');
+
+      await pushRealtimeToAllLines(`Batch Input MP (+${addedCount} baru, ${updatedCount} update)`);
+      populateSectionFilter();
+      renderAll();
+      await pushOverwriteToGoogleSheets(`Batch Input MP (+${addedCount} baru, ${updatedCount} update)`);
+
+      const extraConflict = queuedConflicts.length > 0 ? ` · ${queuedConflicts.length} mutasi masuk Audit Log` : '';
+      C.showToast(`Batch Input MP selesai: ${addedCount} MP baru, ${updatedCount} MP diperbarui & tersimpan ke Supabase + GSheets${extraConflict}.`);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   function bindEvents() {
     // Tab switching (Master MP vs Audit Log)
     document.getElementById('tabBtnMaster').addEventListener('click', () => switchTab('master'));
@@ -1592,6 +2239,103 @@
     }
 
     document.getElementById('btnAddMp').addEventListener('click', () => openCrudModal(null));
+    document.getElementById('btnBatchInputMp').addEventListener('click', openBatchInputMpModal);
+    document.getElementById('btnCloseBatchInputMp').addEventListener('click', () => {
+      document.getElementById('batchInputMpModal').classList.add('hidden');
+    });
+    document.getElementById('btnDownloadMpTemplate').addEventListener('click', () => {
+      window.location.href = '/api/download-mp-template';
+    });
+    document.getElementById('btnCopyGsheetHeader').addEventListener('click', async () => {
+      const hdr = 'No\tLine\tNIK\tJoin Date\tMasa Kerja\tNama\tShift\tSection\tKategori\tStatus';
+      try {
+        await navigator.clipboard.writeText(hdr);
+        C.showToast('Header 10 kolom GSheet berhasil disalin ke clipboard.');
+      } catch (_e) {
+        C.showToast('Gagal menyalin otomatis. Gunakan kolom: No, Line, NIK, Join Date, Masa Kerja, Nama, Shift, Section, Kategori, Status.');
+      }
+    });
+    document.getElementById('btnImportMpFile').addEventListener('click', () => {
+      const inp = document.getElementById('batchMpFileInput');
+      if (inp) {
+        inp.value = '';
+        inp.click();
+      }
+    });
+    document.getElementById('batchMpFileInput').addEventListener('change', (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (file) handleBatchMpFileUpload(file);
+    });
+    document.getElementById('btnBatchAddRow').addEventListener('click', () => {
+      const activeLine = document.getElementById('distLineFilter')?.value || 'ALL';
+      batchInputRows.push(createEmptyBatchRow(activeLine !== 'ALL' ? activeLine : ''));
+      renderBatchInputGrid();
+    });
+    document.getElementById('btnBatchAdd5Rows').addEventListener('click', () => {
+      const activeLine = document.getElementById('distLineFilter')?.value || 'ALL';
+      const defLine = activeLine !== 'ALL' ? activeLine : '';
+      for (let i = 0; i < 5; i++) batchInputRows.push(createEmptyBatchRow(defLine));
+      renderBatchInputGrid();
+    });
+    document.getElementById('btnBatchLoadSample').addEventListener('click', () => {
+      const activeLine = document.getElementById('distLineFilter')?.value || 'ALL';
+      const line1 = activeLine !== 'ALL' ? activeLine : 'CUTTING';
+      const line2 = activeLine !== 'ALL' ? activeLine : 'CRIMPING';
+      appendParsedRowsToBatch([
+        { no: '1', line: line1, nik: '000611269901', joinDateRaw: '18-Nov-2026', name: 'Contoh Operator Baru 1', shift: 'Shift A', section: 'Cutting', kategori: 'DIRECT' },
+        { no: '2', line: line2, nik: '000608259902', joinDateRaw: '16/02/2026', name: 'Contoh Operator Baru 2', shift: 'Shift B', section: 'Crimp Semi-Auto', kategori: 'INDIRECT' }
+      ], 'Contoh Template GSheet');
+    });
+    document.getElementById('btnBatchClearRows').addEventListener('click', () => {
+      const activeLine = document.getElementById('distLineFilter')?.value || 'ALL';
+      batchInputRows = [createEmptyBatchRow(activeLine !== 'ALL' ? activeLine : '')];
+      const pasteArea = document.getElementById('batchMpPasteArea');
+      if (pasteArea) pasteArea.value = '';
+      renderBatchInputGrid();
+    });
+    document.getElementById('btnParsePasteArea').addEventListener('click', processPasteAreaText);
+    document.getElementById('batchMpPasteArea').addEventListener('paste', () => {
+      setTimeout(() => {
+        const val = document.getElementById('batchMpPasteArea')?.value || '';
+        if (val.trim()) processPasteAreaText();
+      }, 20);
+    });
+    document.getElementById('batchUpdateExisting').addEventListener('change', updateBatchSummaryOnly);
+    document.getElementById('btnSaveBatchInputMp').addEventListener('click', saveBatchInputMp);
+
+    const batchTbody = document.getElementById('batchInputMpBody');
+    batchTbody.addEventListener('input', (e) => {
+      const el = e.target.closest('[data-field]');
+      const tr = e.target.closest('tr[data-batch-idx]');
+      if (!el || !tr) return;
+      const idx = Number(tr.dataset.batchIdx);
+      const field = el.dataset.field;
+      if (!batchInputRows[idx]) return;
+      batchInputRows[idx][field] = el.value;
+      updateBatchSummaryOnly();
+    });
+    batchTbody.addEventListener('change', (e) => {
+      const el = e.target.closest('[data-field]');
+      const tr = e.target.closest('tr[data-batch-idx]');
+      if (!el || !tr) return;
+      const idx = Number(tr.dataset.batchIdx);
+      const field = el.dataset.field;
+      if (!batchInputRows[idx]) return;
+      batchInputRows[idx][field] = el.value;
+      updateBatchSummaryOnly();
+    });
+    batchTbody.addEventListener('click', (e) => {
+      const delBtn = e.target.closest('.btn-batch-remove-row');
+      if (!delBtn) return;
+      const idx = Number(delBtn.dataset.idx);
+      batchInputRows.splice(idx, 1);
+      if (batchInputRows.length === 0) {
+        const activeLine = document.getElementById('distLineFilter')?.value || 'ALL';
+        batchInputRows.push(createEmptyBatchRow(activeLine !== 'ALL' ? activeLine : ''));
+      }
+      renderBatchInputGrid();
+    });
+
     document.getElementById('btnCloseMpCrud').addEventListener('click', () => document.getElementById('mpCrudModal').classList.add('hidden'));
     document.getElementById('btnSaveMpCrud').addEventListener('click', saveCrudModal);
 

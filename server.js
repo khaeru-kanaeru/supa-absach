@@ -693,6 +693,207 @@ app.post('/api/export-resume-excel', async (req, res) => {
   }
 });
 
+/* ================= BATCH INPUT MP: GSHEET TEMPLATE DOWNLOAD & EXCEL IMPORT ================= */
+function formatExcelDateToIso(val) {
+  if (!val) return '';
+  if (val instanceof Date && !isNaN(val.getTime())) {
+    const y = val.getUTCFullYear();
+    const m = String(val.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(val.getUTCDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  if (typeof val === 'number' && Number.isFinite(val) && val > 20000 && val < 90000) {
+    const epoch = new Date(Date.UTC(1899, 11, 30));
+    const dt = new Date(epoch.getTime() + Math.round(val) * 86400000);
+    if (!isNaN(dt.getTime())) {
+      const y = dt.getUTCFullYear();
+      const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+      const d = String(dt.getUTCDate()).padStart(2, '0');
+      return `${y}-${m}-${d}`;
+    }
+  }
+  return String(val).trim();
+}
+
+function extractExcelCellText(cell) {
+  if (!cell) return '';
+  let v = cell.value;
+  if (v === null || v === undefined) return '';
+  if (typeof v === 'object' && !(v instanceof Date)) {
+    if (v.result !== undefined) v = v.result;
+    else if (Array.isArray(v.richText)) v = v.richText.map(rt => rt.text || '').join('');
+    else if (v.text !== undefined) v = v.text;
+    else if (v.hyperlink !== undefined) v = v.text || v.hyperlink;
+  }
+  if (v instanceof Date) return formatExcelDateToIso(v);
+  if (typeof v === 'number') {
+    if (cell.numFmt && /[dmy]/i.test(cell.numFmt) && !/[@#0]/.test(cell.numFmt)) {
+      return formatExcelDateToIso(v);
+    }
+    return String(v);
+  }
+  return String(v).trim();
+}
+
+app.get('/api/download-mp-template', async (_req, res) => {
+  try {
+    const wb = new ExcelJS.Workbook();
+    wb.creator = 'Production Monitoring System';
+    wb.created = new Date();
+
+    const ws = wb.addWorksheet('Master MP', {
+      views: [{ showGridLines: true, state: 'frozen', ySplit: 1 }]
+    });
+
+    const headers = ['No', 'Line', 'NIK', 'Join Date', 'Masa Kerja', 'Nama', 'Shift', 'Section', 'Kategori', 'Status'];
+    ws.columns = [
+      { key: 'no', width: 7 },
+      { key: 'line', width: 16 },
+      { key: 'nik', width: 18, style: { numFmt: '@' } },
+      { key: 'joinDate', width: 15, style: { numFmt: '@' } },
+      { key: 'masaKerja', width: 18 },
+      { key: 'nama', width: 28 },
+      { key: 'shift', width: 14 },
+      { key: 'section', width: 22 },
+      { key: 'kategori', width: 13 },
+      { key: 'status', width: 16 }
+    ];
+
+    const headRow = ws.getRow(1);
+    headRow.values = headers;
+    headRow.height = 26;
+    headRow.eachCell((cell) => {
+      cell.font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: 'FFFFFFFF' } };
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+      cell.alignment = { vertical: 'middle', horizontal: 'center' };
+      cell.border = {
+        top: { style: 'thin', color: { argb: 'FF334155' } },
+        left: { style: 'thin', color: { argb: 'FF334155' } },
+        bottom: { style: 'thin', color: { argb: 'FF334155' } },
+        right: { style: 'thin', color: { argb: 'FF334155' } }
+      };
+    });
+
+    const samples = [
+      ['1', 'CUTTING', '000611260032', '18-Nov-2026', '0 Tahun 0 Bulan', 'Andi Erlangga', 'Non-shift', 'Cutting', 'DIRECT', '< 1 BULAN'],
+      ['2', 'CRIMPING', '000608250114', '05-Aug-2025', '1 Tahun 3 Bulan', 'Siti Nurhaliza', 'Shift A', 'Crimp Semi-Auto', 'DIRECT', '> 1 TAHUN'],
+      ['3', 'ACCESSORIES', '000602260089', '16/02/2026', '0 Tahun 9 Bulan', 'Budi Hartono', 'Shift B', 'Acc Clip', 'INDIRECT', '6 - 12 BULAN']
+    ];
+
+    samples.forEach((rowVals) => {
+      const r = ws.addRow(rowVals);
+      r.height = 21;
+      r.eachCell((cell, colIdx) => {
+        cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF1E293B' } };
+        if (colIdx === 3 || colIdx === 4) {
+          cell.numFmt = '@';
+        }
+        cell.alignment = {
+          vertical: 'middle',
+          horizontal: colIdx === 1 || colIdx === 7 || colIdx === 9 ? 'center' : 'left'
+        };
+        cell.border = {
+          top: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+          left: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+          bottom: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+          right: { style: 'thin', color: { argb: 'FFE2E8F0' } }
+        };
+      });
+    });
+
+    for (let rowIdx = 2; rowIdx <= 300; rowIdx++) {
+      ws.getCell(rowIdx, 3).numFmt = '@';
+      ws.getCell(rowIdx, 2).dataValidation = {
+        type: 'list',
+        allowBlank: true,
+        formulae: ['"ACCESSORIES,CAT,CRIMPING,CUTTING,JOINTING,MVVS,SMV,WIRE COLLECT"']
+      };
+      ws.getCell(rowIdx, 7).dataValidation = {
+        type: 'list',
+        allowBlank: true,
+        formulae: ['"Shift A,Shift B,Non-shift"']
+      };
+      ws.getCell(rowIdx, 9).dataValidation = {
+        type: 'list',
+        allowBlank: true,
+        formulae: ['"DIRECT,INDIRECT"']
+      };
+    }
+
+    const guide = wb.addWorksheet('Panduan Pengisian');
+    guide.columns = [{ width: 24 }, { width: 72 }];
+    guide.addRow(['Kolom Template GSheet', 'Keterangan & Format Pengisian']).eachCell((c) => {
+      c.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+      c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
+    });
+    const guideRows = [
+      ['No', 'Nomor urut (opsional, otomatis diisi jika kosong)'],
+      ['Line', 'ACCESSORIES, CAT, CRIMPING, CUTTING, JOINTING, MVVS, SMV, WIRE COLLECT'],
+      ['NIK', 'Wajib diisi. Format teks agar angka 0 di depan tidak hilang (contoh: 000611260032)'],
+      ['Join Date', 'Format tanggal fleksibel: 18-Nov-2026, 5/Aug/2026, 16/02/2026, atau 2026-02-16'],
+      ['Masa Kerja', 'Opsional — otomatis dihitung ulang dari Join Date oleh aplikasi'],
+      ['Nama', 'Wajib diisi — Nama lengkap Manpower'],
+      ['Shift', 'Shift A, Shift B, atau Non-shift'],
+      ['Section', 'Nama section/proses kerja (contoh: Cutting Komax, Acc Clip, Crimp Manual)'],
+      ['Kategori', 'DIRECT atau INDIRECT (default: DIRECT)'],
+      ['Status', 'Opsional — otomatis dihitung (< 1 BULAN, 1 - 3 BULAN, 4 - 6 BULAN, 6 - 12 BULAN, > 1 TAHUN)']
+    ];
+    guideRows.forEach(gr => guide.addRow(gr));
+
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', 'attachment; filename="Template_Batch_Input_MP_GSheets.xlsx"');
+    res.setHeader('Cache-Control', 'no-store');
+    await wb.xlsx.write(res);
+    res.end();
+  } catch (err) {
+    console.error('Download MP template error:', err);
+    res.status(500).json({ ok: false, error: 'Gagal membuat template Excel MP.' });
+  }
+});
+
+app.post('/api/parse-mp-excel', async (req, res) => {
+  try {
+    const fileBase64 = String(req.body?.fileBase64 || '').trim();
+    if (!fileBase64) {
+      return res.status(400).json({ ok: false, error: 'File Excel kosong atau tidak terbaca.' });
+    }
+    const cleanB64 = fileBase64.replace(/^data:[^;]+;base64,/, '');
+    const buffer = Buffer.from(cleanB64, 'base64');
+    if (!buffer || buffer.length === 0) {
+      return res.status(400).json({ ok: false, error: 'Buffer file Excel tidak valid.' });
+    }
+
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(buffer);
+
+    const ws = wb.worksheets.find((s) => /master|mp|manpower|karyawan/i.test(s.name)) || wb.worksheets[0];
+    if (!ws) {
+      return res.status(400).json({ ok: false, error: 'Worksheet tidak ditemukan dalam file Excel.' });
+    }
+
+    const rawMatrix = [];
+    ws.eachRow({ includeEmpty: false }, (row) => {
+      const vals = [];
+      const maxCol = Math.max(row.cellCount || 0, 10);
+      for (let c = 1; c <= maxCol; c++) {
+        vals.push(extractExcelCellText(row.getCell(c)));
+      }
+      if (vals.some(v => v !== '')) {
+        rawMatrix.push(vals);
+      }
+    });
+
+    return res.json({
+      ok: true,
+      sheetName: ws.name,
+      rows: rawMatrix
+    });
+  } catch (err) {
+    console.error('Parse MP Excel error:', err);
+    return res.status(400).json({ ok: false, error: 'Gagal membaca file Excel (.xlsx). Pastikan format file valid atau copy-paste langsung dari Google Sheets.' });
+  }
+});
+
 /* ================= JSPDF RESUME REPORT EXPORT ================= */
 app.post('/api/export-resume-pdf', (req, res) => {
   try {
