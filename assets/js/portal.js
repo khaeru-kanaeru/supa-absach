@@ -115,6 +115,10 @@
     sidebarAdmList.innerHTML = '';
     sidebarLineList.innerHTML = '';
 
+    const orphanCount = (C && typeof C.loadOrphanMpAlerts === 'function')
+      ? C.loadOrphanMpAlerts().length
+      : 0;
+
     ADMIN_PAGES.forEach(page => {
       const li = document.createElement('li');
       const btn = document.createElement('button');
@@ -123,9 +127,12 @@
       if (activeSelection && activeSelection.type === 'adm' && activeSelection.code === page.code) {
         btn.classList.add(page.code === 'resume' ? 'active-leader' : 'active-adm');
       }
+      const alertHtml = (page.code === 'distribusi' && orphanCount > 0)
+        ? `<span class="nav-btn-alert-badge" title="${orphanCount} MP dikeluarkan &amp; tidak memiliki line lain">${orphanCount}</span>`
+        : `<span class="nav-btn-code">${page.short}</span>`;
       btn.innerHTML = `
         <span>${page.name}</span>
-        <span class="nav-btn-code">${page.short}</span>
+        ${alertHtml}
       `;
       btn.addEventListener('click', () => openModule('adm', page.code));
       li.appendChild(btn);
@@ -169,10 +176,17 @@
       !q || p.name.toLowerCase().includes(q) || p.desc.toLowerCase().includes(q) || p.code.includes(q)
     );
 
+    const orphanCount = (C && typeof C.loadOrphanMpAlerts === 'function')
+      ? C.loadOrphanMpAlerts().length
+      : 0;
+
     filteredAdm.forEach((page, idx) => {
       const statText = page.code === 'resume'
         ? 'PDF & Excel · Rekap'
         : (totalMp > 0 ? `${totalMp} MP Aktif` : '8 Line Terpadu');
+      const badgeHtml = (page.code === 'distribusi' && orphanCount > 0)
+        ? `<span class="adm-card-alert-badge" title="Ada MP yang dikeluarkan dan belum memiliki line lain">⚠ ${orphanCount} MP Tanpa Line</span>`
+        : `<span class="adm-card-role">${statText}</span>`;
       const card = document.createElement('button');
       card.type = 'button';
       card.className = `line-card adm-card type-${page.cardType || 'ach'}`;
@@ -180,7 +194,7 @@
       card.innerHTML = `
         <div class="adm-card-head">
           <span class="adm-card-icon ${page.iconClass || ''}" aria-hidden="true">${page.iconSvg || ''}</span>
-          <span class="adm-card-role">${statText}</span>
+          ${badgeHtml}
         </div>
         <div>
           <div class="line-card-name">${page.name}</div>
@@ -344,6 +358,26 @@
   // Auto-sync all 8 lines cleanly in background if no active GSheets month has been synced yet
   if (window.MonitoringCommon && typeof window.MonitoringCommon.syncAllLineTargetsFromCloud === 'function') {
     window.MonitoringCommon.syncAllLineTargetsFromCloud();
+  }
+  if (window.MonitoringCommon && typeof window.MonitoringCommon.syncOrphanMpAlertsFromCloud === 'function') {
+    window.MonitoringCommon.syncOrphanMpAlertsFromCloud().then(() => {
+      renderSidebar();
+      renderLauncherCards(launcherSearch ? launcherSearch.value : '');
+    }).catch(() => {});
+  }
+  if (window.MonitoringCommon && typeof window.MonitoringCommon.subscribeSyncSignal === 'function') {
+    window.MonitoringCommon.subscribeSyncSignal((ev) => {
+      if (!ev) return;
+      const changes = ev.changes || {};
+      if (ev.masterChanged || Array.isArray(ev.masterPool) || ev.orphanAlertsChanged || changes.orphanAlertsChanged || ev.orphanAlert || changes.orphanAlert) {
+        renderSidebar();
+        renderLauncherCards(launcherSearch ? launcherSearch.value : '');
+      }
+    }, {
+      mode: 'master',
+      intervalMs: 12000,
+      forceCloudPoll: true
+    });
   }
   if (window.MonitoringCommon && !window.MonitoringCommon.getActiveGsheetMonth()) {
     runPortalFullGsheetsSync(false);

@@ -387,7 +387,9 @@ async function pullMasterManpowerFromGoogleSheets() {
   }
 }
 
-async function syncManpowerListToSupabaseSilently(mpList) {
+let _lastLocalMasterWriteAt = 0;
+
+async function syncManpowerListToSupabaseSilently(mpList, options) {
   try {
     const supabase = getSupabaseClient();
     if (!supabase || !Array.isArray(mpList) || mpList.length === 0) return;
@@ -397,21 +399,41 @@ async function syncManpowerListToSupabaseSilently(mpList) {
       dedupMap.set(row.nik, row);
     });
     const dbRows = Array.from(dedupMap.values());
+    if (dbRows.length === 0) return;
+
     const chunkSize = 500;
     for (let i = 0; i < dbRows.length; i += chunkSize) {
       const chunk = dbRows.slice(i, i + chunkSize);
       await supabase.from(tables.manpower).upsert(chunk, { onConflict: 'nik' });
+    }
+
+    // Mirror deletions from Google Sheets into Supabase when safe (outside recent local write window)
+    const allowPrune = options?.pruneMissing !== false && (Date.now() - _lastLocalMasterWriteAt > 15000);
+    if (allowPrune) {
+      const activeNikSet = new Set(dbRows.map((r) => r.nik));
+      const { data: existingRows, error: listErr } = await supabase
+        .from(tables.manpower)
+        .select('nik');
+      if (!listErr && Array.isArray(existingRows)) {
+        const staleNiks = existingRows
+          .map((r) => String(r.nik || '').trim())
+          .filter((n) => n && !activeNikSet.has(n));
+        for (let i = 0; i < staleNiks.length; i += 200) {
+          const delChunk = staleNiks.slice(i, i + 200);
+          await supabase.from(tables.manpower).delete().in('nik', delChunk);
+        }
+      }
     }
   } catch (_e) {
     // non-fatal background mirror
   }
 }
 
-async function fetchMasterManpower() {
-  // 1. Primary source for Master Manpower Database: Google Sheets (sesuai permintaan user)
-  const gsheetMps = await pullMasterManpowerFromGoogleSheets();
+async function fetchMasterManpower(options) {
+  const opts = options || {};
+  const withinLocalWriteCooldown = !opts.forceGsheet && (Date.now() - _lastLocalMasterWriteAt < 15000);
 
-  // 2. Also read from Supabase manpower table so any newly added MPs or offline fallback work
+  // Read Supabase manpower table
   const supabase = getSupabaseClient();
   let sbMps = [];
   if (supabase) {
@@ -431,9 +453,15 @@ async function fetchMasterManpower() {
     }
   }
 
+  // Right after a local write (e.g. Distribusi MP or Jadikan Indirect), prefer fresh Supabase state
+  if (withinLocalWriteCooldown && sbMps.length > 0) {
+    return sbMps;
+  }
+
+  // Primary source for Master Manpower Database: Google Sheets -> mirror into Supabase
+  const gsheetMps = await pullMasterManpowerFromGoogleSheets();
   if (gsheetMps.length > 0) {
-    // Mirror Google Sheets Master MP into Supabase in background
-    syncManpowerListToSupabaseSilently(gsheetMps);
+    await syncManpowerListToSupabaseSilently(gsheetMps, { pruneMissing: true });
     return gsheetMps;
   }
 
@@ -448,6 +476,8 @@ async function overwriteMasterManpower(records, nikHistoryMap) {
   const supabase = getSupabaseClient();
   if (!supabase) throw createUnconfiguredError();
   const { tables } = getRuntimeConfig();
+
+  _lastLocalMasterWriteAt = Date.now();
 
   const dedupMap = new Map();
   (records || []).map(mapManpowerToDbRow).filter(Boolean).forEach((row) => {
@@ -518,16 +548,132 @@ async function overwriteMasterManpower(records, nikHistoryMap) {
     }
   }
 
-  // 2. Also forward Master MP overwrite to Google Sheets Master MP endpoint in background
-  void sendGsheetBackupWrite('master', {
-    action: 'overwriteMaster',
-    source: 'distribusi_mp',
-    timestamp: new Date().toISOString(),
-    data: records,
-    nikHistory: nikHistoryMap || {}
-  });
+  // 2. Also forward Master MP overwrite to Google Sheets Master MP endpoint
+  let gsheetResult = { ok: false };
+  try {
+    gsheetResult = await sendGsheetBackupWrite('master', {
+      action: 'overwriteMaster',
+      source: 'distribusi_mp',
+      timestamp: new Date().toISOString(),
+      data: records,
+      nikHistory: nikHistoryMap || {}
+    });
+  } catch (_e) {
+    gsheetResult = { ok: false };
+  }
+  _lastLocalMasterWriteAt = Date.now();
 
-  return { ok: true, count: dbRows.length };
+  return { ok: true, count: dbRows.length, gsheetSynced: Boolean(gsheetResult && gsheetResult.ok) };
+}
+
+async function updateSingleManpowerAndSync(mpRecord, fullMasterList, nikHistoryMap) {
+  const supabase = getSupabaseClient();
+  if (!supabase) throw createUnconfiguredError();
+  const { tables } = getRuntimeConfig();
+  const row = mapManpowerToDbRow(mpRecord);
+  if (!row) throw new Error('Data MP tidak valid untuk diperbarui.');
+
+  _lastLocalMasterWriteAt = Date.now();
+  const { error } = await supabase
+    .from(tables.manpower)
+    .upsert([row], { onConflict: 'nik' });
+  if (error) {
+    throw formatSupabaseError(error, 'updateSingleManpowerAndSync');
+  }
+
+  if (Array.isArray(fullMasterList) && fullMasterList.length > 0) {
+    void sendGsheetBackupWrite('master', {
+      action: 'overwriteMaster',
+      source: 'line_mp_update',
+      timestamp: new Date().toISOString(),
+      data: fullMasterList,
+      nikHistory: nikHistoryMap || {}
+    });
+  }
+
+  return { ok: true, nik: row.nik, proses: row.proses, line: row.line };
+}
+
+/* ============================================================================
+ * 1B. ORPHAN MP ("TIDAK MEMILIKI LINE LAIN") ALERTS IN public.mp_transfer_logs
+ * ============================================================================ */
+async function fetchOrphanMpAlerts() {
+  const supabase = getSupabaseClient();
+  if (!supabase) return [];
+  const { tables } = getRuntimeConfig();
+
+  const { data, error } = await supabase
+    .from(tables.transferLogs)
+    .select('id, transfer_type, mp_id, nik, name, from_line, to_line, from_section, to_section, approved_via_audit, created_at')
+    .eq('transfer_type', 'ORPHAN_NO_LINE')
+    .eq('approved_via_audit', false)
+    .order('created_at', { ascending: false });
+
+  if (error || !Array.isArray(data)) return [];
+  return data.map((row) => ({
+    id: row.id,
+    nik: String(row.nik || '').trim(),
+    mpId: row.mp_id ? String(row.mp_id).trim() : String(row.nik || '').trim(),
+    name: String(row.name || row.nik || '').trim(),
+    removedFromLine: canonicalLineName(row.from_line) || String(row.from_line || '').trim(),
+    section: String(row.from_section || '-').trim(),
+    shift: String(row.to_section || 'Shift A').trim(),
+    createdAt: row.created_at || new Date().toISOString()
+  })).filter((item) => Boolean(item.nik));
+}
+
+async function upsertOrphanMpAlert(alertObj) {
+  const supabase = getSupabaseClient();
+  if (!supabase) return { ok: false, skipped: true };
+  const { tables } = getRuntimeConfig();
+  const nik = String(alertObj?.nik || '').trim();
+  if (!nik) return { ok: false, skipped: true };
+
+  const row = {
+    id: `ORPHAN_${nik}`,
+    transfer_type: 'ORPHAN_NO_LINE',
+    mp_id: String(alertObj?.mpId || nik).trim(),
+    nik,
+    name: String(alertObj?.name || nik).trim(),
+    from_line: canonicalLineName(alertObj?.removedFromLine) || String(alertObj?.removedFromLine || '').trim(),
+    to_line: 'TANPA_LINE',
+    from_section: String(alertObj?.section || '-').trim(),
+    to_section: String(alertObj?.shift || 'Shift A').trim(),
+    moved_attendance_days: 0,
+    moved_achievement_days: 0,
+    approved_via_audit: false,
+    created_at: new Date().toISOString()
+  };
+
+  const { error } = await supabase
+    .from(tables.transferLogs)
+    .upsert([row], { onConflict: 'id' });
+  if (error) {
+    return { ok: false, error: error.message };
+  }
+  return { ok: true, id: row.id };
+}
+
+async function resolveOrphanMpAlert(nik, resolvedToLine) {
+  const supabase = getSupabaseClient();
+  if (!supabase) return { ok: false, skipped: true };
+  const { tables } = getRuntimeConfig();
+  const cleanNik = String(nik || '').trim();
+  if (!cleanNik) return { ok: false, skipped: true };
+
+  const { error } = await supabase
+    .from(tables.transferLogs)
+    .update({
+      transfer_type: 'ORPHAN_RESOLVED',
+      to_line: String(resolvedToLine || 'RESOLVED').trim(),
+      approved_via_audit: true
+    })
+    .eq('id', `ORPHAN_${cleanNik}`);
+
+  if (error) {
+    return { ok: false, error: error.message };
+  }
+  return { ok: true, nik: cleanNik };
 }
 
 /* ============================================================================
@@ -1352,7 +1498,8 @@ function subscribeRealtimeTables(options) {
       line: canonLine,
       masterChanged: batch.includes('manpower'),
       absChanged: batch.includes('attendance'),
-      achChanged: batch.includes('achievements')
+      achChanged: batch.includes('achievements'),
+      orphanAlertsChanged: batch.includes('orphan_alerts')
     });
   };
 
@@ -1370,6 +1517,12 @@ function subscribeRealtimeTables(options) {
     'postgres_changes',
     { event: '*', schema: 'public', table: tables.manpower },
     () => queueKind('manpower')
+  );
+
+  channel = channel.on(
+    'postgres_changes',
+    { event: '*', schema: 'public', table: tables.transferLogs },
+    () => queueKind('orphan_alerts')
   );
 
   const lineFilter = canonLine ? `line=eq.${canonLine}` : undefined;
@@ -1649,6 +1802,10 @@ const SupabaseSyncApi = {
   getSupabaseClient,
   fetchMasterManpower,
   overwriteMasterManpower,
+  updateSingleManpowerAndSync,
+  fetchOrphanMpAlerts,
+  upsertOrphanMpAlert,
+  resolveOrphanMpAlert,
   fetchAttendanceMonth,
   saveBatchAttendance,
   fetchAchievementsMonth,

@@ -2681,6 +2681,15 @@
         summary.added.push({ nik: mp.nik, name: mp.name, line: targetLine, section: mp.section });
       }
 
+      if (prev && targetLine && prev.line !== targetLine) {
+        // MP explicitly moved to another line -> clear stale exclusions & resolve any orphan alert
+        unexcludeMpFromModule(targetLine, 'both', mp);
+        try { resolveOrphanMpAlertLocalOnly(mp.nik); } catch (_e) { /* ignore */ }
+      }
+      if (prev && targetLine && String(prev.mp?.proses || 'DIRECT').toUpperCase() !== 'DIRECT' && String(mp.proses || 'DIRECT').toUpperCase() === 'DIRECT') {
+        unexcludeMpFromModule(targetLine, 'ach', mp);
+      }
+
       if (targetLine && newRosterByLine[targetLine]) {
         newRosterByLine[targetLine].push({ ...mp, line: targetLine, mpId: info.mpId });
       }
@@ -2691,18 +2700,269 @@
       if (!activeMpIdsInMaster.has(key)) {
         const prev = prevLocationByMpId[key];
         summary.removed.push({ nik: prev.mp.nik, name: prev.mp.name, line: prev.line });
+        try { resolveOrphanMpAlertLocalOnly(prev.mp.nik); } catch (_e) { /* ignore */ }
       }
     });
 
-    // Save updated rosters for all lines
+    // Also auto-resolve orphan alerts whose MP moved to a new line in Master Pool or no longer exists
+    try {
+      const activeAlerts = loadOrphanMpAlerts();
+      if (activeAlerts.length > 0) {
+        const masterByNik = new Map();
+        master.forEach(m => {
+          masterByNik.set(m.nik, m);
+          const sn = normalizeNikKey(m.nik);
+          if (sn && !masterByNik.has(sn)) masterByNik.set(sn, m);
+        });
+        activeAlerts.forEach(al => {
+          const found = masterByNik.get(al.nik) || masterByNik.get(normalizeNikKey(al.nik));
+          if (!found) {
+            void resolveOrphanMpAlert(al.nik, 'DELETED_FROM_MASTER');
+          } else {
+            const curLine = resolveMpCanonicalLine(found);
+            if (curLine && al.removedFromLine && curLine !== canonicalLineName(al.removedFromLine)) {
+              unexcludeMpFromModule(curLine, 'both', found);
+              void resolveOrphanMpAlert(al.nik, curLine);
+            }
+          }
+        });
+      }
+    } catch (_e) { /* ignore */ }
+
+    // Save updated rosters for BOTH Absensi and Achievements across all 8 lines
     ALL_LINES.forEach(line => {
-      const sorted = newRosterByLine[line].sort((a, b) =>
-        (a.shift || '').localeCompare(b.shift || '') || (a.name || '').localeCompare(b.name || '')
-      );
-      saveLineRoster(line, sorted);
+      const excludedAbs = getExcludedMpKeys(line, 'abs');
+      const excludedAch = getExcludedMpKeys(line, 'ach');
+      const sortedAbs = newRosterByLine[line]
+        .filter(m => !isMpExcludedFromModule(excludedAbs, m))
+        .sort((a, b) =>
+          (a.shift || '').localeCompare(b.shift || '') || (a.name || '').localeCompare(b.name || '')
+        );
+      saveLineRoster(line, sortedAbs);
+
+      const sortedAch = newRosterByLine[line]
+        .filter(m =>
+          String(m.proses || 'DIRECT').toUpperCase().trim() === 'DIRECT' &&
+          !isMpExcludedFromModule(excludedAch, m)
+        )
+        .sort((a, b) =>
+          (a.shift || '').localeCompare(b.shift || '') || (a.name || '').localeCompare(b.name || '')
+        );
+      saveAchievementLineRoster(line, sortedAch);
     });
 
     return summary;
+  }
+
+  /* ================= ORPHAN MP ("TIDAK MEMILIKI LINE LAIN") & INDIRECT HELPERS ================= */
+  const ORPHAN_ALERTS_KEY = 'mp_orphan_alerts_v1';
+
+  function loadOrphanMpAlerts() {
+    try {
+      const raw = safeGetItem(ORPHAN_ALERTS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed.filter(a => a && a.nik);
+      }
+    } catch (_e) { /* ignore */ }
+    return [];
+  }
+
+  function saveOrphanMpAlerts(list) {
+    const dedup = new Map();
+    (Array.isArray(list) ? list : []).forEach(item => {
+      const nik = String(item?.nik || '').trim();
+      if (!nik) return;
+      dedup.set(nik, {
+        id: item.id || `ORPHAN_${nik}`,
+        nik,
+        mpId: item.mpId || nik,
+        name: String(item.name || nik).trim(),
+        removedFromLine: canonicalLineName(item.removedFromLine) || String(item.removedFromLine || '').trim(),
+        section: String(item.section || '-').trim(),
+        shift: String(item.shift || 'Shift A').trim(),
+        createdAt: item.createdAt || new Date().toISOString()
+      });
+    });
+    const out = Array.from(dedup.values()).sort((a, b) =>
+      String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+    );
+    try {
+      safeSetItem(ORPHAN_ALERTS_KEY, JSON.stringify(out));
+    } catch (_e) { /* ignore */ }
+    return out;
+  }
+
+  function resolveOrphanMpAlertLocalOnly(nik) {
+    const cleanNik = String(nik || '').trim();
+    if (!cleanNik) return loadOrphanMpAlerts();
+    const normNik = normalizeNikKey(cleanNik);
+    const next = loadOrphanMpAlerts().filter(a =>
+      a.nik !== cleanNik && (!normNik || normalizeNikKey(a.nik) !== normNik)
+    );
+    return saveOrphanMpAlerts(next);
+  }
+
+  async function syncOrphanMpAlertsFromCloud() {
+    const sb = getSupabaseSync();
+    if (!sb || typeof sb.fetchOrphanMpAlerts !== 'function') {
+      return loadOrphanMpAlerts();
+    }
+    try {
+      const cloudAlerts = await sb.fetchOrphanMpAlerts();
+      if (Array.isArray(cloudAlerts)) {
+        return saveOrphanMpAlerts(cloudAlerts);
+      }
+    } catch (_e) { /* fallback local */ }
+    return loadOrphanMpAlerts();
+  }
+
+  function findOtherActiveLinesForMp(mpOrNik, excludedLine) {
+    const canonExcl = canonicalLineName(excludedLine) || String(excludedLine || '').trim();
+    const nik = typeof mpOrNik === 'string' ? mpOrNik.trim() : String(mpOrNik?.nik || '').trim();
+    const normNik = normalizeNikKey(nik);
+    if (!nik) return [];
+
+    const isSame = (m) => m && (m.nik === nik || (normNik && normalizeNikKey(m.nik) === normNik));
+    const otherLines = [];
+
+    ALL_LINES.forEach(line => {
+      if (line === canonExcl) return;
+      const roster = loadLineRoster(line);
+      if (roster.some(isSame)) {
+        otherLines.push(line);
+      }
+    });
+
+    return otherLines;
+  }
+
+  async function reportOrphanedMpAlert(alertInfo) {
+    const nik = String(alertInfo?.nik || '').trim();
+    if (!nik) return null;
+    const removedLine = canonicalLineName(alertInfo?.removedFromLine) || String(alertInfo?.removedFromLine || '').trim();
+    const alertObj = {
+      id: `ORPHAN_${nik}`,
+      nik,
+      mpId: String(alertInfo?.mpId || nik).trim(),
+      name: String(alertInfo?.name || nik).trim(),
+      removedFromLine: removedLine,
+      section: String(alertInfo?.section || '-').trim(),
+      shift: String(alertInfo?.shift || 'Shift A').trim(),
+      createdAt: new Date().toISOString()
+    };
+
+    const existing = loadOrphanMpAlerts().filter(a => a.nik !== nik);
+    existing.unshift(alertObj);
+    saveOrphanMpAlerts(existing);
+
+    const sb = getSupabaseSync();
+    if (sb && typeof sb.upsertOrphanMpAlert === 'function') {
+      try {
+        await sb.upsertOrphanMpAlert(alertObj);
+      } catch (_e) { /* keep local alert */ }
+    }
+
+    try {
+      await broadcastSyncSignal({
+        triggeredBy: `Keluarkan dari Line ${removedLine}`,
+        totalMp: getMasterPool().length,
+        changes: { orphanAlertsChanged: true, orphanAlert: alertObj },
+        orphanAlertsChanged: true,
+        orphanAlert: alertObj
+      });
+    } catch (_e) { /* ignore */ }
+
+    return alertObj;
+  }
+
+  async function resolveOrphanMpAlert(nik, resolvedToLine) {
+    const cleanNik = String(nik || '').trim();
+    if (!cleanNik) return false;
+    resolveOrphanMpAlertLocalOnly(cleanNik);
+
+    const sb = getSupabaseSync();
+    if (sb && typeof sb.resolveOrphanMpAlert === 'function') {
+      try {
+        await sb.resolveOrphanMpAlert(cleanNik, resolvedToLine || 'RESOLVED');
+      } catch (_e) { /* ignore */ }
+    }
+
+    try {
+      await broadcastSyncSignal({
+        triggeredBy: 'Update Status MP Tanpa Line',
+        totalMp: getMasterPool().length,
+        changes: { orphanAlertsChanged: true, resolvedOrphanNik: cleanNik },
+        orphanAlertsChanged: true,
+        resolvedOrphanNik: cleanNik
+      });
+    } catch (_e) { /* ignore */ }
+
+    return true;
+  }
+
+  async function setMpIndirectAcrossSystem(mpOrNik, activeLine) {
+    const canon = canonicalLineName(activeLine) || String(activeLine || '').trim();
+    const nik = typeof mpOrNik === 'string' ? mpOrNik.trim() : String(mpOrNik?.nik || '').trim();
+    const normNik = normalizeNikKey(nik);
+    if (!nik) return { ok: false, error: 'NIK tidak valid.' };
+
+    const isSame = (m) => m && (m.nik === nik || (normNik && normalizeNikKey(m.nik) === normNik));
+
+    // 1. Update Master Pool -> proses = 'INDIRECT'
+    let pool = getMasterPool();
+    let updatedMp = null;
+    pool = pool.map(m => {
+      if (!isSame(m)) return m;
+      updatedMp = normalizeMpRecord({ ...m, proses: 'INDIRECT', kategori: 'INDIRECT' });
+      return updatedMp;
+    });
+    if (!updatedMp && mpOrNik && typeof mpOrNik === 'object') {
+      updatedMp = normalizeMpRecord({ ...mpOrNik, line: canon || mpOrNik.line, proses: 'INDIRECT', kategori: 'INDIRECT' });
+      pool.push(updatedMp);
+    }
+    pool = saveMasterPool(pool);
+
+    // 2. Keep in Absensi roster with proses='INDIRECT', remove from Achievements roster
+    if (canon) {
+      unexcludeMpFromModule(canon, 'abs', updatedMp || nik);
+      excludeMpFromModule(canon, 'ach', updatedMp || nik);
+
+      const curAbs = loadLineRoster(canon);
+      const nextAbs = curAbs.map(m => (isSame(m) ? normalizeMpRecord({ ...m, proses: 'INDIRECT', kategori: 'INDIRECT' }) : m));
+      saveLineRoster(canon, nextAbs);
+
+      const curAch = loadAchievementLineRoster(canon);
+      const nextAch = curAch.filter(m => !isSame(m));
+      saveAchievementLineRoster(canon, nextAch);
+    }
+
+    // 3. Persist to Supabase & Google Sheets Database MP
+    const sb = getSupabaseSync();
+    if (updatedMp && sb && typeof sb.updateSingleManpowerAndSync === 'function') {
+      try {
+        const reg = loadIdentityRegistry();
+        await sb.updateSingleManpowerAndSync(updatedMp, pool, reg.byMpId || {});
+      } catch (_e) { /* ignore transient error */ }
+    }
+
+    // 4. Broadcast realtime to Distribusi MP & all lines
+    try {
+      await broadcastSyncSignal({
+        triggeredBy: `Jadikan Indirect (${canon})`,
+        totalMp: pool.length,
+        changes: { madeIndirectNik: nik, line: canon },
+        masterPool: pool
+      });
+    } catch (_e) { /* ignore */ }
+
+    return {
+      ok: true,
+      mp: updatedMp,
+      masterPool: pool,
+      lineRoster: canon ? loadLineRoster(canon) : [],
+      achRoster: canon ? loadAchievementLineRoster(canon) : []
+    };
   }
 
   /* ================= CROSS-TAB SYNC BROADCAST & SMART CLOUD POLLING ================= */
@@ -2789,7 +3049,7 @@
       }
     };
 
-    const baseIntervalMs = Number(opts.intervalMs) || (ctrl.mode === 'line' ? 30000 : 45000);
+    const baseIntervalMs = Number(opts.intervalMs) || 12000;
 
     function emitToListeners(detail) {
       ctrl.listeners.forEach(fn => {
@@ -2808,7 +3068,7 @@
       }
 
       const nowMs = Date.now();
-      if (!force && nowMs - ctrl.lastProbeAt < 3000) return;
+      if (!force && nowMs - ctrl.lastProbeAt < 2500) return;
 
       ctrl.running = true;
       ctrl.lastProbeAt = nowMs;
@@ -2817,6 +3077,21 @@
       const hints = Array.isArray(hintKinds) ? new Set(hintKinds) : null;
 
       try {
+        // Always check orphan alerts when hinted or periodically in master mode
+        let orphanAlertsChanged = false;
+        let orphanAlerts = null;
+        if ((hints && hints.has('orphan_alerts')) || ctrl.mode === 'master' || ctrl.cycleCount % 2 === 1) {
+          try {
+            const prevAlertsHash = fnv1aHash(JSON.stringify(loadOrphanMpAlerts()));
+            const latestAlerts = await syncOrphanMpAlertsFromCloud();
+            const nextAlertsHash = fnv1aHash(JSON.stringify(latestAlerts));
+            if (nextAlertsHash !== prevAlertsHash || (hints && hints.has('orphan_alerts'))) {
+              orphanAlertsChanged = true;
+              orphanAlerts = latestAlerts;
+            }
+          } catch (_e) { /* ignore */ }
+        }
+
         if (ctrl.mode === 'line' && ctrl.line) {
           const canon = canonicalLineName(ctrl.line) || ctrl.line;
           const active = getActiveGsheetMonth(canon) || { year: new Date().getFullYear(), month: new Date().getMonth() + 1 };
@@ -2826,7 +3101,7 @@
 
           const shouldPullAbs = !hints || hints.has('attendance');
           const shouldPullAch = !hints || hints.has('achievements');
-          const shouldPullMaster = (hints && hints.has('manpower')) || ctrl.cycleCount % 3 === 1 || getMasterPool().length === 0;
+          const shouldPullMaster = !hints || hints.has('manpower') || getMasterPool().length === 0;
 
           let absRes = null;
           let achRes = null;
@@ -2845,7 +3120,7 @@
               ctrl.hashes.master = masterBefore;
               const pulled = await fetchMasterManpowerFromGsheets();
               const masterAfter = fnv1aHash(JSON.stringify(pulled));
-              if (masterAfter !== masterBefore) {
+              if (pulled.length > 0 && masterAfter !== masterBefore) {
                 ctrl.hashes.master = masterAfter;
                 masterChanged = true;
                 updatedMaster = pulled;
@@ -2884,7 +3159,7 @@
             }
           }
 
-          if (masterChanged || absChanged || achChanged) {
+          if (masterChanged || absChanged || achChanged || orphanAlertsChanged) {
             emitToListeners({
               id: `CLOUD_${Date.now()}`,
               source: 'smart-cloud-sync',
@@ -2894,6 +3169,8 @@
               masterChanged,
               absChanged,
               achChanged,
+              orphanAlertsChanged,
+              orphanAlerts,
               masterPool: updatedMaster,
               attendanceStore: parsedAbs,
               achievementStore: parsedAch
@@ -2901,25 +3178,35 @@
           }
           ctrl.backoffMs = 0;
         } else {
-          // Master pool refresh
+          // Master pool refresh (GSheet Database MP -> Supabase -> App live)
           const prevHash = fnv1aHash(JSON.stringify(getMasterPool()));
           ctrl.hashes.master = prevHash;
-          const pulled = await fetchMasterManpowerFromGsheets();
-          const nextHash = fnv1aHash(JSON.stringify(pulled));
-          if (nextHash !== prevHash) {
-            ctrl.hashes.master = nextHash;
-            try { validateAndMigrateAllLines(pulled); } catch (_e) { /* ignore */ }
+          let masterChanged = false;
+          let updatedMaster = null;
+          if (!hints || hints.has('manpower')) {
+            const pulled = await fetchMasterManpowerFromGsheets();
+            const nextHash = fnv1aHash(JSON.stringify(pulled));
+            if (pulled.length > 0 && nextHash !== prevHash) {
+              ctrl.hashes.master = nextHash;
+              masterChanged = true;
+              updatedMaster = pulled;
+              try { validateAndMigrateAllLines(pulled); } catch (_e) { /* ignore */ }
+            }
+          }
+          if (masterChanged || orphanAlertsChanged) {
             emitToListeners({
               id: `CLOUD_MASTER_${Date.now()}`,
               source: 'smart-cloud-sync',
-              masterChanged: true,
-              masterPool: pulled
+              masterChanged,
+              orphanAlertsChanged,
+              orphanAlerts,
+              masterPool: updatedMaster
             });
           }
           ctrl.backoffMs = 0;
         }
       } catch (_err) {
-        ctrl.backoffMs = Math.min(60000, ctrl.backoffMs ? ctrl.backoffMs * 2 : baseIntervalMs);
+        ctrl.backoffMs = Math.min(45000, ctrl.backoffMs ? ctrl.backoffMs * 2 : baseIntervalMs);
       } finally {
         ctrl.running = false;
         scheduleNext();
@@ -2929,7 +3216,7 @@
     function scheduleNext() {
       if (ctrl.stopped) return;
       if (ctrl.timerId) clearTimeout(ctrl.timerId);
-      const delay = Math.max(15000, ctrl.backoffMs || baseIntervalMs);
+      const delay = Math.max(10000, ctrl.backoffMs || baseIntervalMs);
       ctrl.timerId = setTimeout(() => runPollCycle(false), delay);
     }
 
@@ -3000,22 +3287,24 @@
     safeAddStorageListener((e) => {
       if (e && e.key === SYNC_EVENT_KEY && e.newValue) {
         try { dispatch(JSON.parse(e.newValue)); } catch (err) { /* ignore */ }
+      } else if (e && e.key === ORPHAN_ALERTS_KEY) {
+        dispatch({ id: `ORPHAN_LS_${Date.now()}`, source: 'storage', orphanAlertsChanged: true });
       }
     });
 
-    // 3. Realtime sync transport:
-    //    - On Express backend: Server-Sent Events (/api/sync-events), auto-falling back to Smart Cloud Polling if unavailable
-    //    - On Static Hosting (GitHub Pages, etc.): Smart Cloud Polling directly to Google Apps Script (no failing SSE requests!)
-    const startCloudFallback = () => {
-      if (opts.disableCloudPoll || isEmbeddedChild()) return;
+    // 3. ALWAYS start Smart Cloud Sync (Supabase Realtime + periodic GSheet Master MP live pull)
+    //    unless explicitly disabled or inside an embedded line child frame (whose parent line-app.js runs it)
+    const allowCloudPoll = opts.forceCloudPoll || (!opts.disableCloudPoll && !isEmbeddedChild());
+    if (allowCloudPoll) {
       startSmartCloudSync({
         mode: opts.mode,
         line: opts.line,
-        intervalMs: opts.intervalMs,
+        intervalMs: opts.intervalMs || 12000,
         onUpdate: (ev) => dispatch(ev)
       });
-    };
+    }
 
+    // 4. Express SSE channel (/api/sync-events) for instant cross-tab broadcast when backend is active
     if (hasApiBackend() && typeof EventSource !== 'undefined') {
       try {
         const es = new EventSource(appUrl('api/sync-events'));
@@ -3030,14 +3319,9 @@
           if (es.readyState === 2 || sseErrors >= 2) {
             try { es.close(); } catch (_err) { /* ignore */ }
             _apiBackendAvailable = false;
-            startCloudFallback();
           }
         };
-      } catch (e) {
-        startCloudFallback();
-      }
-    } else {
-      startCloudFallback();
+      } catch (_e) { /* ignore */ }
     }
   }
 
@@ -3853,6 +4137,13 @@
     rejectMigrationAuditItem,
     migrateMpRecordsAcrossLines,
     validateAndMigrateAllLines,
+    loadOrphanMpAlerts,
+    saveOrphanMpAlerts,
+    syncOrphanMpAlertsFromCloud,
+    findOtherActiveLinesForMp,
+    reportOrphanedMpAlert,
+    resolveOrphanMpAlert,
+    setMpIndirectAcrossSystem,
     broadcastSyncSignal,
     subscribeSyncSignal,
     mountSyncBanner,

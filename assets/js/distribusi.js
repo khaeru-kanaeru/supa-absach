@@ -9,6 +9,7 @@
   const LAST_SYNC_STORAGE_KEY = 'distribusi_last_gsheet_sync_v1';
 
   let masterList = [];
+  let orphanAlerts = [];
   let selectedNiks = new Set();
   let activeTab = 'master'; // 'master' | 'audit'
   let auditStatusFilter = 'ALL'; // 'ALL' | 'PENDING' | 'APPROVED' | 'REJECTED'
@@ -99,7 +100,7 @@
         </div>
 
         <nav class="nav-tabs" aria-label="Menu Distribusi MP">
-          <button type="button" class="nav-tab active" data-tab="master" id="tabBtnMaster">Daftar Master MP</button>
+          <button type="button" class="nav-tab active" data-tab="master" id="tabBtnMaster">Daftar Master MP <span class="master-tab-orphan-count hidden" id="masterTabOrphanCount" title="MP dikeluarkan &amp; belum memiliki line lain"></span></button>
           <button type="button" class="nav-tab" data-tab="audit" id="tabBtnAudit">Audit Log <span class="audit-tab-count hidden" id="auditTabPendingCount"></span></button>
         </nav>
 
@@ -184,6 +185,7 @@
 
           <!-- VIEW 1: DAFTAR MASTER MP -->
           <div id="distMasterView" style="display:flex;flex-direction:column;gap:16px;">
+            <section class="orphan-alert-panel hidden" id="distOrphanAlertPanel" aria-live="polite"></section>
             <section class="dist-kpi-strip" id="distKpiStrip"></section>
 
             <section class="dist-card dist-card-elevated">
@@ -713,11 +715,11 @@
     if (res && res.ok) {
       const nowStr = new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
       setApiConnectionState('online', `Tersinkronisasi (${masterList.length} MP)`, ms);
-      updateGsheetMetaLabel(`Tersinkronisasi ke Supabase · ${nowStr} (${masterList.length} MP)`);
+      updateGsheetMetaLabel(`Tersinkronisasi ke Supabase & GSheets · ${nowStr} (${masterList.length} MP)`);
       return res;
     }
-    setApiConnectionState('offline', 'Gagal mengirim ke Supabase', null);
-    updateGsheetMetaLabel(`Tersimpan lokal (${masterList.length} MP) · Supabase offline`);
+    setApiConnectionState('offline', 'Gagal mengirim ke Supabase / GSheets', null);
+    updateGsheetMetaLabel(`Tersimpan lokal (${masterList.length} MP) · Cloud offline`);
     return { ok: false, error: res?.error || 'Offline' };
   }
 
@@ -958,6 +960,79 @@
     }
   }
 
+  function getOrphanAlertByNik(nik) {
+    const clean = String(nik || '').trim();
+    if (!clean || !Array.isArray(orphanAlerts) || orphanAlerts.length === 0) return null;
+    const norm = C.normalizeNikKey(clean);
+    return orphanAlerts.find(a => a && (a.nik === clean || (norm && C.normalizeNikKey(a.nik) === norm))) || null;
+  }
+
+  function renderOrphanAlertsPanel() {
+    const panel = document.getElementById('distOrphanAlertPanel');
+    const badge = document.getElementById('masterTabOrphanCount');
+    const list = Array.isArray(orphanAlerts) ? orphanAlerts : [];
+
+    if (badge) {
+      if (list.length > 0) {
+        badge.textContent = String(list.length);
+        badge.classList.remove('hidden');
+      } else {
+        badge.textContent = '';
+        badge.classList.add('hidden');
+      }
+    }
+
+    if (!panel) return;
+    if (list.length === 0) {
+      panel.classList.add('hidden');
+      panel.innerHTML = '';
+      return;
+    }
+
+    panel.classList.remove('hidden');
+    panel.innerHTML = `
+      <div class="orphan-alert-head">
+        <div>
+          <h3 class="orphan-alert-title">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
+            <span>Peringatan: ${list.length} MP Dikeluarkan &amp; Tidak Memiliki Line Lain</span>
+          </h3>
+          <p class="orphan-alert-sub">MP berikut telah dikeluarkan dari Absensi &amp; Achievements di line asalnya dan tidak terdaftar pada line lain. <strong>Himbauan:</strong> segera perbarui / pindahkan ke Line baru atau hapus dari Master Database.</p>
+        </div>
+      </div>
+      <div class="orphan-alert-list custom-scroll">
+        ${list.map(al => {
+          const ts = al.createdAt
+            ? new Date(al.createdAt).toLocaleString('id-ID', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })
+            : '';
+          const existsInMaster = masterList.some(m => m.nik === al.nik || C.normalizeNikKey(m.nik) === C.normalizeNikKey(al.nik));
+          return `
+            <div class="orphan-alert-item" data-orphan-nik="${C.escapeHtml(al.nik)}">
+              <div class="orphan-alert-info">
+                <div class="orphan-alert-mp">
+                  <span>${C.escapeHtml(al.name)}</span>
+                  <span class="mono" style="font-size:11.5px;color:#64748b;">(${C.escapeHtml(al.nik)})</span>
+                  <span class="orphan-row-pill">Tanpa Line Lain</span>
+                  ${ts ? `<span class="mono" style="font-size:11px;color:#92400e;">· ${C.escapeHtml(ts)}</span>` : ''}
+                </div>
+                <div class="orphan-alert-msg">
+                  Dikeluarkan dari <strong>Line ${C.escapeHtml(al.removedFromLine || '-')}</strong> (${C.escapeHtml(al.section || '-')}) — MP ini tidak memiliki line lain. Segera update Line tujuan atau hapus jika sudah tidak aktif.
+                </div>
+              </div>
+              <div class="orphan-alert-actions">
+                ${existsInMaster
+                  ? `<button type="button" class="btn btn-xs btn-primary btn-orphan-edit" data-nik="${C.escapeHtml(al.nik)}">Update Line / Edit</button>
+                     <button type="button" class="btn btn-xs btn-danger-ghost btn-orphan-delete" data-nik="${C.escapeHtml(al.nik)}">Hapus MP</button>`
+                  : ''}
+                <button type="button" class="btn btn-xs btn-orphan-dismiss" data-nik="${C.escapeHtml(al.nik)}">Tandai Selesai</button>
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+  }
+
   function renderTable() {
     const tbody = document.getElementById('distTableBody');
     const rows = getFilteredMaster();
@@ -990,12 +1065,17 @@
       const histCount = (idInfo.history || []).length;
       const canonLine = C.resolveMpCanonicalLine(mp) || mp.line || '-';
       const isChecked = selectedNiks.has(mp.nik);
+      const orphanInfo = getOrphanAlertByNik(mp.nik);
       const initials = String(mp.name || 'MP').trim().split(/\s+/).slice(0, 2).map(w => w[0] || '').join('').toUpperCase() || 'MP';
       const shiftStr = mp.shift || '-';
       const shiftTone = shiftStr === 'Shift A' ? 'color:#1d4ed8;font-weight:600;' : (shiftStr === 'Shift B' ? 'color:#047857;font-weight:600;' : 'color:#b45309;font-weight:600;');
+      const rowCls = [
+        isChecked ? 'batch-row-selected' : '',
+        orphanInfo ? 'orphan-row-highlight' : ''
+      ].filter(Boolean).join(' ');
 
       return `
-        <tr class="${isChecked ? 'batch-row-selected' : ''}" data-row-nik="${C.escapeHtml(mp.nik)}">
+        <tr class="${rowCls}" data-row-nik="${C.escapeHtml(mp.nik)}">
           <td style="text-align:center;">
             <input type="checkbox" class="dist-checkbox dist-row-check" data-nik="${C.escapeHtml(mp.nik)}" ${isChecked ? 'checked' : ''} aria-label="Pilih ${C.escapeHtml(mp.name)}">
           </td>
@@ -1009,7 +1089,10 @@
               <span class="dist-mp-name">${C.escapeHtml(mp.name)}</span>
             </div>
           </td>
-          <td style="font-weight:600;color:#0f172a;">${C.escapeHtml(canonLine)}</td>
+          <td style="font-weight:600;color:#0f172a;">
+            ${C.escapeHtml(canonLine)}
+            ${orphanInfo ? `<span class="orphan-row-pill" title="Dikeluarkan dari Line ${C.escapeHtml(orphanInfo.removedFromLine || canonLine)} dan tidak memiliki line lain">Tanpa Line · Perlu Update</span>` : ''}
+          </td>
           <td style="color:#334155;">${C.escapeHtml(mp.section || '-')}</td>
           <td style="${shiftTone}">${C.escapeHtml(shiftStr)}</td>
           <td style="color:#475569;">${C.escapeHtml(mp.proses || 'DIRECT')}</td>
@@ -1346,6 +1429,7 @@
 
   function renderAll() {
     updateAuditTabBadge();
+    renderOrphanAlertsPanel();
     renderLineTabs();
     renderKpis();
     renderTable();
@@ -1450,6 +1534,19 @@
 
       masterList[idx] = updated;
       masterList = C.saveMasterPool(masterList);
+      if (nextLine) {
+        if (String(updated.proses || 'DIRECT').toUpperCase() === 'INDIRECT') {
+          C.unexcludeMpFromModule(nextLine, 'abs', updated);
+          C.excludeMpFromModule(nextLine, 'ach', updated);
+        } else {
+          C.unexcludeMpFromModule(nextLine, 'both', updated);
+        }
+      }
+      if (typeof C.resolveOrphanMpAlert === 'function') {
+        await C.resolveOrphanMpAlert(updated.nik, nextLine || line);
+        if (nikChanged) await C.resolveOrphanMpAlert(editingNikOriginal, nextLine || line);
+        orphanAlerts = C.loadOrphanMpAlerts();
+      }
       document.getElementById('mpCrudModal').classList.add('hidden');
       await pushRealtimeToAllLines(`Realtime Update MP ${name}`);
       populateSectionFilter();
@@ -1469,6 +1566,19 @@
       const created = C.normalizeMpRecord({ nik, name, line, explicitLine: true, section, shift, proses, joinDate });
       masterList.push(created);
       masterList = C.saveMasterPool(masterList);
+      const createdLine = C.resolveMpCanonicalLine(created) || line;
+      if (createdLine) {
+        if (String(created.proses || 'DIRECT').toUpperCase() === 'INDIRECT') {
+          C.unexcludeMpFromModule(createdLine, 'abs', created);
+          C.excludeMpFromModule(createdLine, 'ach', created);
+        } else {
+          C.unexcludeMpFromModule(createdLine, 'both', created);
+        }
+      }
+      if (typeof C.resolveOrphanMpAlert === 'function') {
+        await C.resolveOrphanMpAlert(created.nik, createdLine);
+        orphanAlerts = C.loadOrphanMpAlerts();
+      }
       document.getElementById('mpCrudModal').classList.add('hidden');
       await pushRealtimeToAllLines(`Realtime Tambah MP ${name}`);
       populateSectionFilter();
@@ -1541,11 +1651,16 @@
 
   async function confirmDeleteMp() {
     if (!pendingDeleteNik) return;
-    const mp = masterList.find(m => m.nik === pendingDeleteNik);
-    selectedNiks.delete(pendingDeleteNik);
-    masterList = masterList.filter(m => m.nik !== pendingDeleteNik);
+    const deletedNik = pendingDeleteNik;
+    const mp = masterList.find(m => m.nik === deletedNik);
+    selectedNiks.delete(deletedNik);
+    masterList = masterList.filter(m => m.nik !== deletedNik);
     masterList = C.saveMasterPool(masterList);
     pendingDeleteNik = null;
+    if (typeof C.resolveOrphanMpAlert === 'function') {
+      await C.resolveOrphanMpAlert(deletedNik, 'DELETED');
+      orphanAlerts = C.loadOrphanMpAlerts();
+    }
     document.getElementById('deleteMpModal').classList.add('hidden');
     await pushRealtimeToAllLines(`Realtime Hapus MP ${mp ? mp.name : ''}`);
     populateSectionFilter();
@@ -1633,6 +1748,27 @@
       );
 
       masterList = C.saveMasterPool(masterList);
+      for (const nik of targets) {
+        const updatedMp = masterList.find(m => m.nik === nik);
+        if (!updatedMp) continue;
+        const targetLine = C.resolveMpCanonicalLine(updatedMp);
+        if (targetLine) {
+          if (newLine || newProses) {
+            if (String(updatedMp.proses || 'DIRECT').toUpperCase() === 'INDIRECT') {
+              C.unexcludeMpFromModule(targetLine, 'abs', updatedMp);
+              C.excludeMpFromModule(targetLine, 'ach', updatedMp);
+            } else {
+              C.unexcludeMpFromModule(targetLine, 'both', updatedMp);
+            }
+          }
+          if (newLine && typeof C.resolveOrphanMpAlert === 'function') {
+            await C.resolveOrphanMpAlert(updatedMp.nik, targetLine);
+          }
+        }
+      }
+      if (typeof C.loadOrphanMpAlerts === 'function') {
+        orphanAlerts = C.loadOrphanMpAlerts();
+      }
       selectedNiks.clear();
       document.getElementById('batchUpdateModal').classList.add('hidden');
       populateSectionFilter();
@@ -2298,6 +2434,28 @@
       );
 
       masterList = C.saveMasterPool(masterList);
+      for (let i = 0; i < batchInputRows.length; i++) {
+        const v = validation.results[i];
+        if (!v || !v.valid || v.isBlankRow) continue;
+        const rowNik = String(batchInputRows[i].nik || '').trim();
+        const savedMp = masterList.find(m => m.nik === rowNik);
+        if (!savedMp) continue;
+        const targetLine = C.resolveMpCanonicalLine(savedMp);
+        if (targetLine) {
+          if (String(savedMp.proses || 'DIRECT').toUpperCase() === 'INDIRECT') {
+            C.unexcludeMpFromModule(targetLine, 'abs', savedMp);
+            C.excludeMpFromModule(targetLine, 'ach', savedMp);
+          } else {
+            C.unexcludeMpFromModule(targetLine, 'both', savedMp);
+          }
+          if (typeof C.resolveOrphanMpAlert === 'function') {
+            await C.resolveOrphanMpAlert(savedMp.nik, targetLine);
+          }
+        }
+      }
+      if (typeof C.loadOrphanMpAlerts === 'function') {
+        orphanAlerts = C.loadOrphanMpAlerts();
+      }
       batchInputRows = [];
       document.getElementById('batchInputMpModal').classList.add('hidden');
 
@@ -3247,15 +3405,102 @@
         C.hideHoverPopover();
       }
     });
+
+    const orphanPanel = document.getElementById('distOrphanAlertPanel');
+    if (orphanPanel) {
+      orphanPanel.addEventListener('click', async (e) => {
+        const editBtn = e.target.closest('.btn-orphan-edit');
+        if (editBtn) {
+          return openCrudModal(editBtn.dataset.nik);
+        }
+        const delBtn = e.target.closest('.btn-orphan-delete');
+        if (delBtn) {
+          return openDeleteModal(delBtn.dataset.nik);
+        }
+        const dismissBtn = e.target.closest('.btn-orphan-dismiss');
+        if (dismissBtn) {
+          const nik = dismissBtn.dataset.nik;
+          if (typeof C.resolveOrphanMpAlert === 'function') {
+            await C.resolveOrphanMpAlert(nik, 'DISMISSED');
+            orphanAlerts = C.loadOrphanMpAlerts();
+            renderOrphanAlertsPanel();
+            renderTable();
+            C.showToast(`Pemberitahuan MP (${nik}) ditandai selesai.`);
+          }
+        }
+      });
+    }
+  }
+
+  function bindRealtimeSync() {
+    if (typeof C.subscribeSyncSignal !== 'function') return;
+    C.subscribeSyncSignal((ev) => {
+      if (!ev) return;
+      const changes = ev.changes || {};
+      const orphanAlertObj = ev.orphanAlert || changes.orphanAlert || null;
+      const orphanChanged = Boolean(ev.orphanAlertsChanged || changes.orphanAlertsChanged || orphanAlertObj || ev.resolvedOrphanNik || changes.resolvedOrphanNik);
+      const hasMasterUpdate = Boolean(
+        ev.masterChanged ||
+        Array.isArray(ev.masterPool) ||
+        changes.madeIndirectNik ||
+        changes.fullResync
+      );
+
+      if (hasMasterUpdate) {
+        if (Array.isArray(ev.masterPool) && ev.masterPool.length > 0 && !ev.masterChanged) {
+          C.saveMasterPool(ev.masterPool);
+        }
+        masterList = C.getMasterPool();
+        const validNiks = new Set(masterList.map(m => m.nik));
+        selectedNiks.forEach(n => { if (!validNiks.has(n)) selectedNiks.delete(n); });
+        if (typeof C.loadOrphanMpAlerts === 'function') {
+          orphanAlerts = C.loadOrphanMpAlerts();
+        }
+        const nowStr = new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        setApiConnectionState('online', `Terhubung (${masterList.length} MP) · Live`, apiConnState.latencyMs);
+        updateGsheetMetaLabel(`Tersinkron realtime (${masterList.length} MP) · ${nowStr}`);
+        populateSectionFilter();
+        renderAll();
+        if (ev.source === 'smart-cloud-sync' && ev.masterChanged) {
+          C.showToast(`Perubahan Google Sheets Database MP otomatis diterapkan realtime (${masterList.length} MP).`);
+        }
+      }
+
+      if (orphanChanged) {
+        if (Array.isArray(ev.orphanAlerts)) {
+          orphanAlerts = ev.orphanAlerts;
+        } else if (typeof C.loadOrphanMpAlerts === 'function') {
+          orphanAlerts = C.loadOrphanMpAlerts();
+        }
+        renderOrphanAlertsPanel();
+        renderTable();
+        if (orphanAlertObj && orphanAlertObj.name) {
+          C.showToast(`Peringatan: ${orphanAlertObj.name} dikeluarkan dari Line ${orphanAlertObj.removedFromLine || '-'} & tidak memiliki line lain. Segera update di Distribusi MP.`);
+        }
+      }
+    }, {
+      mode: 'master',
+      intervalMs: 12000,
+      forceCloudPoll: true
+    });
   }
 
   function init() {
     buildDom();
     renderApiStatusWidget();
     masterList = C.getMasterPool();
+    orphanAlerts = typeof C.loadOrphanMpAlerts === 'function' ? C.loadOrphanMpAlerts() : [];
     populateSectionFilter();
     bindEvents();
     renderAll();
+    bindRealtimeSync();
+    if (typeof C.syncOrphanMpAlertsFromCloud === 'function') {
+      C.syncOrphanMpAlertsFromCloud().then((list) => {
+        orphanAlerts = Array.isArray(list) ? list : [];
+        renderOrphanAlertsPanel();
+        renderTable();
+      }).catch(() => {});
+    }
     pullFromGoogleSheets(false);
   }
 

@@ -223,6 +223,8 @@
           absChanged: Boolean(ev.absChanged),
           achChanged: Boolean(ev.achChanged),
           masterPool: ev.masterPool || null,
+          lineRoster: ev.masterChanged ? C.loadLineRoster(canonLine) : null,
+          achRoster: ev.masterChanged ? C.loadAchievementLineRoster(canonLine) : null,
           attendanceStore: ev.attendanceStore || null,
           achievementStore: ev.achievementStore || null
         };
@@ -307,7 +309,11 @@
           C.saveMasterPool(msg.masterPool);
         }
         if (msg.excludedNik) {
-          C.excludeMpFromModule(canonLine, scope, msg.excludedNik);
+          if (msg.madeIndirectNik) {
+            C.excludeMpFromModule(canonLine, 'ach', msg.excludedNik);
+          } else {
+            C.excludeMpFromModule(canonLine, scope, msg.excludedNik);
+          }
         }
         if (msg.addedNik) {
           C.unexcludeMpFromModule(canonLine, scope, msg.addedNik);
