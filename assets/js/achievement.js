@@ -361,7 +361,7 @@
         </div>
 
         <div class="toolbar-group toolbar-actions">
-          <button type="button" class="btn btn-secondary" id="btnOpenExportImg" title="Export Output Harian ke Gambar Vertikal">
+          <button type="button" class="btn btn-export-img" id="btnOpenExportImg" title="Export Output Harian ke Gambar (1 Halaman)">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>
             <span>Export Gambar</span>
           </button>
@@ -2510,6 +2510,12 @@
 
     closeInputModal();
     C.showToast(`Achievement tanggal ${C.formatDisplayDate(dateVal)} berhasil disimpan.`);
+
+    // Buka modal Export Gambar otomatis menggunakan tanggal yang baru disimpan & shift terpilih
+    const exportShift = (!IS_WIRE_COLLECT && inputModeType !== 'CC')
+      ? ((document.getElementById('modalShift') && document.getElementById('modalShift').value) || currentShift || 'ALL')
+      : (currentShift || 'ALL');
+    openExportImgModal({ dateStr: dateVal, shift: exportShift });
   }
 
   /* ================= MULTI-DAY BULK EDIT (EXCEL TABLE) ================= */
@@ -4191,14 +4197,19 @@
     }
   }
 
-  function openExportImgModal() {
+  function openExportImgModal(opts) {
     const modal = document.getElementById('exportImgModal');
     const dateInput = document.getElementById('exportImgDate');
     const shiftInput = document.getElementById('exportImgShift');
     if (!modal || !dateInput || !shiftInput) return;
 
-    dateInput.value = findBestDefaultExportDate();
-    shiftInput.value = currentShift || 'ALL';
+    const cfg = (opts && typeof opts === 'object' && !(opts instanceof Event)) ? opts : {};
+    dateInput.value = cfg.dateStr || findBestDefaultExportDate();
+
+    const desiredShift = cfg.shift || currentShift || 'ALL';
+    const hasShiftOpt = Array.from(shiftInput.options).some(o => o.value === desiredShift);
+    shiftInput.value = hasShiftOpt ? desiredShift : 'ALL';
+
     modal.classList.remove('hidden');
     refreshExportImgPreview();
   }
@@ -4309,7 +4320,7 @@
       btnForceRefreshLine.addEventListener('click', forceRefreshDirectFromGsheets);
     }
     const btnOpenExportImg = document.getElementById('btnOpenExportImg');
-    if (btnOpenExportImg) btnOpenExportImg.addEventListener('click', openExportImgModal);
+    if (btnOpenExportImg) btnOpenExportImg.addEventListener('click', () => openExportImgModal());
     document.getElementById('btnExportCsv').addEventListener('click', exportGridCsv);
 
     // Export Vertical Image Modal events

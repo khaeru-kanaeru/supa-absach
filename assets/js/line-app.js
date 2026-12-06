@@ -10,7 +10,8 @@
   const lineCode = C.getLineCode(canonLine);
 
   const IS_LEADER = params.get('mode') === 'leader';
-  let activeModule = params.get('module') === 'ach' ? 'ach' : 'abs';
+  const rawMod = params.get('module');
+  let activeModule = rawMod === 'ach' ? 'ach' : (rawMod === 'dash' ? 'dash' : 'abs');
   const viewByModule = { abs: 'grid', ach: 'grid' };
   const initialActiveMonth = C.getActiveGsheetMonth(canonLine) || {
     year: new Date().getFullYear(),
@@ -18,23 +19,44 @@
   };
   const viewedMonthByModule = {
     abs: { year: initialActiveMonth.year, month: initialActiveMonth.month },
-    ach: { year: initialActiveMonth.year, month: initialActiveMonth.month }
+    ach: { year: initialActiveMonth.year, month: initialActiveMonth.month },
+    dash: { year: initialActiveMonth.year, month: initialActiveMonth.month }
   };
-  const firstVisitByMod = { abs: activeModule !== 'abs', ach: activeModule !== 'ach' };
+  const firstVisitByMod = { abs: activeModule !== 'abs', ach: activeModule !== 'ach', dash: activeModule !== 'dash' };
+  let dashController = null;
+
+  function refreshDashboard(nextPeriod) {
+    if (dashController && typeof dashController.refresh === 'function') {
+      dashController.refresh(nextPeriod);
+    }
+  }
 
   function updateHeaderUi() {
-    document.body.className = activeModule === 'ach' ? 'theme-ach' : 'theme-abs';
-    document.title = `${activeModule === 'abs' ? 'Absensi' : 'Achievements'} — Line ${canonLine}`;
+    document.body.className = activeModule === 'ach'
+      ? 'theme-ach'
+      : (activeModule === 'dash' ? 'theme-dash' : 'theme-abs');
+    const modTitle = activeModule === 'ach'
+      ? 'Achievements'
+      : (activeModule === 'dash' ? 'Performance Dashboard' : 'Absensi');
+    document.title = `${modTitle} — Line ${canonLine}`;
 
     const btnAbs = document.getElementById('lineModAbs');
     const btnAch = document.getElementById('lineModAch');
+    const btnDash = document.getElementById('lineModDash');
     if (btnAbs) btnAbs.className = `module-switch-btn ${activeModule === 'abs' ? 'active-abs' : ''}`;
     if (btnAch) btnAch.className = `module-switch-btn ${activeModule === 'ach' ? 'active-ach' : ''}`;
+    if (btnDash) btnDash.className = `module-switch-btn ${activeModule === 'dash' ? 'active-dash' : ''}`;
 
     const sub = document.getElementById('lineSubBadge');
     if (sub) {
-      sub.textContent = `${activeModule === 'abs' ? 'Attendance Monitoring' : 'Achievement Monitoring'}${IS_LEADER ? ' · View Only' : ''}`;
+      const subLabel = activeModule === 'ach'
+        ? 'Achievement Monitoring'
+        : (activeModule === 'dash' ? 'Performance Dashboard' : 'Attendance Monitoring');
+      sub.textContent = `${subLabel}${IS_LEADER ? ' · View Only' : ''}`;
     }
+
+    const navTabs = document.getElementById('lineNavTabs');
+    if (navTabs) navTabs.classList.toggle('hidden', activeModule === 'dash');
 
     const tabTarget = document.getElementById('tabBtnTarget');
     if (tabTarget) tabTarget.classList.toggle('hidden', activeModule !== 'ach');
@@ -48,8 +70,10 @@
 
     const fAbs = document.getElementById('frameAbs');
     const fAch = document.getElementById('frameAch');
+    const pDash = document.getElementById('paneDash');
     if (fAbs) fAbs.classList.toggle('active', activeModule === 'abs');
     if (fAch) fAch.classList.toggle('active', activeModule === 'ach');
+    if (pDash) pDash.classList.toggle('active', activeModule === 'dash');
   }
 
   function postToFrame(mod, payload) {
@@ -63,13 +87,19 @@
   }
 
   function switchModule(nextMod) {
-    if (nextMod !== 'abs' && nextMod !== 'ach') return;
+    if (nextMod !== 'abs' && nextMod !== 'ach' && nextMod !== 'dash') return;
     if (activeModule === nextMod) return;
     activeModule = nextMod;
     updateHeaderUi();
     const playEntrance = Boolean(firstVisitByMod[activeModule]);
     firstVisitByMod[activeModule] = false;
-    postToFrame(activeModule, { type: 'onTabActivated', playEntrance });
+    if (activeModule === 'dash') {
+      if (dashController && typeof dashController.onActivated === 'function') {
+        dashController.onActivated();
+      }
+    } else {
+      postToFrame(activeModule, { type: 'onTabActivated', playEntrance });
+    }
 
     try {
       const qs = new URLSearchParams(window.location.search);
@@ -98,9 +128,10 @@
           <div class="module-switch" role="tablist" aria-label="Pilih Modul">
             <button type="button" class="module-switch-btn active-abs" id="lineModAbs">Absensi</button>
             <button type="button" class="module-switch-btn" id="lineModAch">Achievements</button>
+            <button type="button" class="module-switch-btn" id="lineModDash">Dashboard</button>
           </div>
 
-          <nav class="nav-tabs" aria-label="Tampilan">
+          <nav class="nav-tabs" aria-label="Tampilan" id="lineNavTabs">
             <button type="button" class="nav-tab active" data-view="grid" id="tabBtnGrid">Sheet Grid</button>
             <button type="button" class="nav-tab" data-view="charts" id="tabBtnCharts">Insights &amp; Grafik</button>
             <button type="button" class="nav-tab" data-view="dossier" id="tabBtnDossier">Dossier MP</button>
@@ -127,16 +158,18 @@
       <div class="workspace-stack">
         <iframe id="frameAbs" class="workspace-pane ${activeModule === 'abs' ? 'active' : ''}" src="${C.appUrl(`abs/abs-${lineCode}.html?embedded=1${modeQs}`)}" title="Absensi Line ${C.escapeHtml(canonLine)}"></iframe>
         <iframe id="frameAch" class="workspace-pane ${activeModule === 'ach' ? 'active' : ''}" src="${C.appUrl(`ach/ach-${lineCode}.html?embedded=1${modeQs}`)}" title="Achievements Line ${C.escapeHtml(canonLine)}"></iframe>
+        <div id="paneDash" class="workspace-pane dash-workspace-pane ${activeModule === 'dash' ? 'active' : ''}" aria-label="Performance Dashboard Line ${C.escapeHtml(canonLine)}"></div>
       </div>
     `;
 
     document.getElementById('lineModAbs').addEventListener('click', () => switchModule('abs'));
     document.getElementById('lineModAch').addEventListener('click', () => switchModule('ach'));
+    document.getElementById('lineModDash').addEventListener('click', () => switchModule('dash'));
 
     document.querySelectorAll('.nav-tab').forEach(tab => {
       tab.addEventListener('click', () => {
         const view = tab.dataset.view;
-        if (!view) return;
+        if (!view || activeModule === 'dash') return;
         viewByModule[activeModule] = view;
         updateHeaderUi();
         postToFrame(activeModule, { type: 'setView', view });
@@ -145,7 +178,33 @@
 
     const btnMp = document.getElementById('btnOpenMpMgmt');
     if (btnMp && !IS_LEADER) {
-      btnMp.addEventListener('click', () => postToFrame(activeModule, { type: 'openMpMgmt' }));
+      btnMp.addEventListener('click', () => {
+        if (activeModule === 'dash') {
+          switchModule('abs');
+          setTimeout(() => postToFrame('abs', { type: 'openMpMgmt' }), 80);
+        } else {
+          postToFrame(activeModule, { type: 'openMpMgmt' });
+        }
+      });
+    }
+
+    const paneDash = document.getElementById('paneDash');
+    if (paneDash && window.LineDashboardModule && typeof window.LineDashboardModule.mount === 'function') {
+      try {
+        dashController = window.LineDashboardModule.mount(paneDash, {
+          line: canonLine,
+          year: initialActiveMonth.year,
+          month: initialActiveMonth.month,
+          onMonthChanged: (y, m) => {
+            viewedMonthByModule.dash = { year: y, month: m };
+          }
+        });
+        if (activeModule === 'dash' && typeof dashController.onActivated === 'function') {
+          dashController.onActivated();
+        }
+      } catch (err) {
+        console.error('Gagal memuat LineDashboardModule:', err);
+      }
     }
 
     const btnResume = document.getElementById('btnOpenLineResume');
@@ -181,6 +240,7 @@
           if (res && res.year && res.month) {
             viewedMonthByModule.abs = { year: res.year, month: res.month };
             viewedMonthByModule.ach = { year: res.year, month: res.month };
+            viewedMonthByModule.dash = { year: res.year, month: res.month };
           }
           const payload = {
             type: 'forceRefreshedFromCloud',
@@ -196,6 +256,7 @@
           };
           postToFrame('abs', payload);
           postToFrame('ach', payload);
+          refreshDashboard(res && res.year && res.month ? { year: res.year, month: res.month } : undefined);
           C.showToast(
             `Force Refresh selesai (${canonLine} · ${C.MONTH_LABELS[(res.month || 1) - 1]} ${res.year}): ${res.absEntries} absensi & ${res.achEntries} achievement dari Supabase.`
           );
@@ -230,6 +291,7 @@
         };
         postToFrame('abs', payload);
         postToFrame('ach', payload);
+        refreshDashboard();
         return;
       }
 
@@ -253,6 +315,7 @@
       };
       postToFrame('abs', rosterPayload);
       postToFrame('ach', rosterPayload);
+      refreshDashboard();
     }, { mode: 'line', line: canonLine });
 
     if (typeof C.subscribeLineTargetCloud === 'function') {
@@ -266,6 +329,7 @@
             targetConfig: res.targetConfig,
             fromCloud: true
           });
+          refreshDashboard();
         }
       });
     }
@@ -300,6 +364,7 @@
         if (msg.sourceModule === 'ach') {
           postToFrame('abs', { ...msg, type: 'refreshAttendanceFromParent' });
         }
+        refreshDashboard();
       } else if (msg.type === 'achievementUpdated') {
         if (Array.isArray(msg.months)) {
           msg.months.forEach(item => {
@@ -310,8 +375,10 @@
         } else if (msg.year && msg.month && msg.achievementStore) {
           C.saveMonthStore('achievements', canonLine, msg.year, msg.month, msg.achievementStore);
         }
+        refreshDashboard();
       } else if (msg.type === 'targetConfigUpdated' && msg.targetConfig) {
         C.safeSetItem(`target_proses_${canonLine}`, JSON.stringify(msg.targetConfig));
+        refreshDashboard();
       } else if (msg.type === 'rosterUpdated') {
         const scope = msg.scope || 'both';
         if (Array.isArray(msg.masterPool) && msg.masterPool.length > 0) {
@@ -340,6 +407,7 @@
         if (msg.sourceModule !== 'ach' && (scope === 'ach' || scope === 'both')) {
           postToFrame('ach', rosterPayload);
         }
+        refreshDashboard();
       } else if (msg.type === 'mpSyncSignal') {
         const evChanges = (msg.event && msg.event.changes) || {};
         const isOrphanOnly = Boolean(evChanges.orphanAlertsChanged || evChanges.orphanAlert || evChanges.resolvedOrphanNik) &&
@@ -358,7 +426,8 @@
         };
         postToFrame('abs', rosterPayload);
         postToFrame('ach', rosterPayload);
-      } else if (msg.type === 'switchModule' && (msg.module === 'abs' || msg.module === 'ach')) {
+        refreshDashboard();
+      } else if (msg.type === 'switchModule' && (msg.module === 'abs' || msg.module === 'ach' || msg.module === 'dash')) {
         switchModule(msg.module);
       } else if (msg.type === 'viewSynced' && msg.module && msg.view) {
         viewByModule[msg.module] = msg.view;
@@ -366,6 +435,8 @@
       } else if (msg.type === 'monthChanged' && msg.year && msg.month) {
         const mod = msg.module === 'ach' ? 'ach' : 'abs';
         viewedMonthByModule[mod] = { year: Number(msg.year), month: Number(msg.month) };
+        viewedMonthByModule.dash = { year: Number(msg.year), month: Number(msg.month) };
+        refreshDashboard({ year: Number(msg.year), month: Number(msg.month) });
       }
     });
   }
