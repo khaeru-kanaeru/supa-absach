@@ -14,19 +14,28 @@ const CANONICAL_LINES = [
 const LINE_ALIAS_MAP = {
   ACC: 'ACCESSORIES',
   ACCESSORIES: 'ACCESSORIES',
+  ACCESSORIS: 'ACCESSORIES',
+  AKSESORIS: 'ACCESSORIES',
+  AKSESORI: 'ACCESSORIES',
   CAT: 'CAT',
   CRIMP: 'CRIMPING',
   CRIMPING: 'CRIMPING',
+  'CRIMPING LINE': 'CRIMPING',
   CUT: 'CUTTING',
   CUTTING: 'CUTTING',
+  'CUTTING LINE': 'CUTTING',
   JOINT: 'JOINTING',
   JOINTING: 'JOINTING',
+  'JOINTING LINE': 'JOINTING',
   MVVS: 'MVVS',
   SMV: 'SMV',
   WC: 'WIRE COLLECT',
   'WIRE COLLECT': 'WIRE COLLECT',
+  'WIRE COLLECTION': 'WIRE COLLECT',
   WIRE_COLLECT: 'WIRE COLLECT',
-  WIRECOLLECT: 'WIRE COLLECT'
+  WIRE_COLLECTION: 'WIRE COLLECT',
+  WIRECOLLECT: 'WIRE COLLECT',
+  WIRECOLLECTION: 'WIRE COLLECT'
 };
 
 const TENURE_KEYS = ['lt1m', '1_3m', '4_6m', '6_12m', 'gt1y'];
@@ -186,7 +195,14 @@ function getSupabaseClient() {
   _supabaseInstance = createClient(url, anonKey, {
     auth: {
       persistSession: false,
-      autoRefreshToken: false
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+      storageKey: 'sb-monitoring-nopersist'
+    },
+    global: {
+      headers: {
+        'x-client-info': 'production-monitoring-web'
+      }
     },
     realtime: {
       params: {
@@ -196,6 +212,30 @@ function getSupabaseClient() {
   });
   _supabaseConfigSignature = sig;
   return _supabaseInstance;
+}
+
+/**
+ * Fetches all matching rows across PostgREST 1,000-row page limits using deterministic pagination.
+ * `buildQuery(from, to)` must return a Supabase query builder with `.range(from, to)` applied.
+ */
+async function fetchAllPagedRows(buildQuery, pageSize = 1000) {
+  const allRows = [];
+  let from = 0;
+  const maxPages = 100; // safety guard up to 100,000 rows
+  for (let page = 0; page < maxPages; page++) {
+    const to = from + pageSize - 1;
+    const { data, error } = await buildQuery(from, to);
+    if (error) {
+      return { data: null, error };
+    }
+    const batch = Array.isArray(data) ? data : [];
+    allRows.push(...batch);
+    if (batch.length < pageSize) {
+      break;
+    }
+    from += pageSize;
+  }
+  return { data: allRows, error: null };
 }
 
 function createUnconfiguredError() {
@@ -223,7 +263,10 @@ function toIsoDate(year, month, day) {
   const y = Number(year);
   const m = Number(month);
   const d = Number(day);
-  if (!y || !m || !d) return null;
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return null;
+  if (y < 1900 || y > 2100 || m < 1 || m > 12 || d < 1) return null;
+  const maxDay = new Date(y, m, 0).getDate();
+  if (d > maxDay) return null;
   return `${y}-${pad2(m)}-${pad2(d)}`;
 }
 
@@ -389,7 +432,7 @@ async function pullMasterManpowerFromGoogleSheets() {
 
 let _lastLocalMasterWriteAt = 0;
 
-async function syncManpowerListToSupabaseSilently(mpList, options) {
+async function syncManpowerListToSupabaseSilently(mpList) {
   try {
     const supabase = getSupabaseClient();
     if (!supabase || !Array.isArray(mpList) || mpList.length === 0) return;
@@ -406,24 +449,8 @@ async function syncManpowerListToSupabaseSilently(mpList, options) {
       const chunk = dbRows.slice(i, i + chunkSize);
       await supabase.from(tables.manpower).upsert(chunk, { onConflict: 'nik' });
     }
-
-    // Mirror deletions from Google Sheets into Supabase when safe (outside recent local write window)
-    const allowPrune = options?.pruneMissing !== false && (Date.now() - _lastLocalMasterWriteAt > 15000);
-    if (allowPrune) {
-      const activeNikSet = new Set(dbRows.map((r) => r.nik));
-      const { data: existingRows, error: listErr } = await supabase
-        .from(tables.manpower)
-        .select('nik');
-      if (!listErr && Array.isArray(existingRows)) {
-        const staleNiks = existingRows
-          .map((r) => String(r.nik || '').trim())
-          .filter((n) => n && !activeNikSet.has(n));
-        for (let i = 0; i < staleNiks.length; i += 200) {
-          const delChunk = staleNiks.slice(i, i + 200);
-          await supabase.from(tables.manpower).delete().in('nik', delChunk);
-        }
-      }
-    }
+    // Note: Pruning stale NIKs is intentionally skipped during routine reads to prevent full-table scans.
+    // Deletion of removed MPs is performed explicitly via overwriteMasterManpower() from Distribusi MP.
   } catch (_e) {
     // non-fatal background mirror
   }
@@ -433,18 +460,22 @@ async function fetchMasterManpower(options) {
   const opts = options || {};
   const withinLocalWriteCooldown = !opts.forceGsheet && (Date.now() - _lastLocalMasterWriteAt < 15000);
 
-  // Read Supabase manpower table
+  // Read Supabase manpower table (paginated across PostgREST 1,000-row limit)
   const supabase = getSupabaseClient();
   let sbMps = [];
   if (supabase) {
     try {
       const { tables } = getRuntimeConfig();
-      const { data, error } = await supabase
-        .from(tables.manpower)
-        .select('*')
-        .order('line', { ascending: true })
-        .order('shift', { ascending: true })
-        .order('name', { ascending: true });
+      const { data, error } = await fetchAllPagedRows((from, to) =>
+        supabase
+          .from(tables.manpower)
+          .select('*')
+          .order('line', { ascending: true })
+          .order('shift', { ascending: true })
+          .order('name', { ascending: true })
+          .order('nik', { ascending: true })
+          .range(from, to)
+      );
       if (!error && Array.isArray(data)) {
         sbMps = data.map(mapDbRowToManpower).filter(Boolean);
       }
@@ -461,7 +492,7 @@ async function fetchMasterManpower(options) {
   // Primary source for Master Manpower Database: Google Sheets -> mirror into Supabase
   const gsheetMps = await pullMasterManpowerFromGoogleSheets();
   if (gsheetMps.length > 0) {
-    await syncManpowerListToSupabaseSilently(gsheetMps, { pruneMissing: true });
+    await syncManpowerListToSupabaseSilently(gsheetMps);
     return gsheetMps;
   }
 
@@ -502,9 +533,13 @@ async function overwriteMasterManpower(records, nikHistoryMap) {
 
   // Remove rows in Supabase whose NIK is no longer in the authoritative master list
   const activeNikSet = new Set(dbRows.map((r) => r.nik));
-  const { data: existingRows, error: listErr } = await supabase
-    .from(tables.manpower)
-    .select('nik');
+  const { data: existingRows, error: listErr } = await fetchAllPagedRows((from, to) =>
+    supabase
+      .from(tables.manpower)
+      .select('nik')
+      .order('nik', { ascending: true })
+      .range(from, to)
+  );
 
   if (!listErr && Array.isArray(existingRows)) {
     const niksToDelete = existingRows
@@ -602,12 +637,16 @@ async function fetchOrphanMpAlerts() {
   if (!supabase) return [];
   const { tables } = getRuntimeConfig();
 
-  const { data, error } = await supabase
-    .from(tables.transferLogs)
-    .select('id, transfer_type, mp_id, nik, name, from_line, to_line, from_section, to_section, approved_via_audit, created_at')
-    .eq('transfer_type', 'ORPHAN_NO_LINE')
-    .eq('approved_via_audit', false)
-    .order('created_at', { ascending: false });
+  const { data, error } = await fetchAllPagedRows((from, to) =>
+    supabase
+      .from(tables.transferLogs)
+      .select('id, transfer_type, mp_id, nik, name, from_line, to_line, from_section, to_section, approved_via_audit, created_at')
+      .eq('transfer_type', 'ORPHAN_NO_LINE')
+      .eq('approved_via_audit', false)
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: true })
+      .range(from, to)
+  );
 
   if (error || !Array.isArray(data)) return [];
   return data.map((row) => ({
@@ -677,6 +716,134 @@ async function resolveOrphanMpAlert(nik, resolvedToLine) {
 }
 
 /* ============================================================================
+ * 1C. PERSISTENT LINE EXCLUSIONS (Keluarkan dari Line) IN public.mp_transfer_logs
+ * ============================================================================ */
+function normalizeNikKeySimple(nik) {
+  const s = String(nik || '').trim();
+  if (!s) return '';
+  if (/^\d+$/.test(s)) return s.replace(/^0+/, '') || '0';
+  return s;
+}
+
+async function fetchLineExclusions() {
+  const supabase = getSupabaseClient();
+  if (!supabase) return [];
+  const { tables } = getRuntimeConfig();
+
+  const { data, error } = await fetchAllPagedRows((from, to) =>
+    supabase
+      .from(tables.transferLogs)
+      .select('id, transfer_type, mp_id, nik, name, from_line, to_line, approved_via_audit, created_at')
+      .eq('transfer_type', 'LINE_EXCLUSION')
+      .eq('approved_via_audit', false)
+      .order('id', { ascending: true })
+      .range(from, to)
+  );
+
+  if (error || !Array.isArray(data)) return [];
+  return data
+    .map((row) => ({
+      id: row.id,
+      line: canonicalLineName(row.from_line) || String(row.from_line || '').trim(),
+      mod: String(row.to_line || '').trim().toLowerCase() === 'ach' ? 'ach' : 'abs',
+      nik: String(row.nik || '').trim(),
+      mpId: row.mp_id ? String(row.mp_id).trim() : String(row.nik || '').trim(),
+      name: String(row.name || row.nik || '').trim(),
+      createdAt: row.created_at || ''
+    }))
+    .filter((item) => Boolean(item.line && item.nik));
+}
+
+async function upsertLineExclusion(line, scope, mpObjOrNik) {
+  const supabase = getSupabaseClient();
+  if (!supabase) return { ok: false, skipped: true };
+  const { tables } = getRuntimeConfig();
+
+  const canon = canonicalLineName(line) || String(line || '').trim();
+  const isObj = mpObjOrNik && typeof mpObjOrNik === 'object';
+  const nik = isObj ? String(mpObjOrNik.nik || '').trim() : String(mpObjOrNik || '').trim();
+  if (!canon || !nik) return { ok: false, skipped: true };
+
+  const mods = scope === 'both' ? ['abs', 'ach'] : [scope === 'ach' ? 'ach' : 'abs'];
+  const mpId = (isObj && mpObjOrNik.mpId) ? String(mpObjOrNik.mpId).trim() : nik;
+  const name = (isObj && mpObjOrNik.name) ? String(mpObjOrNik.name).trim() : nik;
+  const nowIso = new Date().toISOString();
+
+  const rows = mods.map((mod) => ({
+    id: `EXCL_${canon}_${mod}_${nik}`,
+    transfer_type: 'LINE_EXCLUSION',
+    mp_id: mpId,
+    nik,
+    name,
+    from_line: canon,
+    to_line: mod,
+    from_section: '-',
+    to_section: '-',
+    moved_attendance_days: 0,
+    moved_achievement_days: 0,
+    approved_via_audit: false,
+    created_at: nowIso
+  }));
+
+  const { error } = await supabase
+    .from(tables.transferLogs)
+    .upsert(rows, { onConflict: 'id' });
+
+  if (error) {
+    return { ok: false, error: error.message };
+  }
+  return { ok: true, count: rows.length };
+}
+
+async function removeLineExclusion(line, scope, mpObjOrNik) {
+  const supabase = getSupabaseClient();
+  if (!supabase) return { ok: false, skipped: true };
+  const { tables } = getRuntimeConfig();
+
+  const canon = canonicalLineName(line) || String(line || '').trim();
+  const isObj = mpObjOrNik && typeof mpObjOrNik === 'object';
+  const nik = isObj ? String(mpObjOrNik.nik || '').trim() : String(mpObjOrNik || '').trim();
+  if (!canon || !nik) return { ok: false, skipped: true };
+
+  const mods = scope === 'both' ? ['abs', 'ach'] : [scope === 'ach' ? 'ach' : 'abs'];
+  const candidateNiks = new Set([nik, normalizeNikKeySimple(nik)]);
+  if (isObj && Array.isArray(mpObjOrNik.allNiks)) {
+    mpObjOrNik.allNiks.forEach((n) => {
+      const s = String(n || '').trim();
+      if (s) {
+        candidateNiks.add(s);
+        candidateNiks.add(normalizeNikKeySimple(s));
+      }
+    });
+  }
+  const nikArr = Array.from(candidateNiks).filter(Boolean);
+
+  let lastErr = null;
+  for (const mod of mods) {
+    const ids = nikArr.map((n) => `EXCL_${canon}_${mod}_${n}`);
+    const { error: err1 } = await supabase
+      .from(tables.transferLogs)
+      .delete()
+      .in('id', ids);
+    if (err1) lastErr = err1;
+
+    const { error: err2 } = await supabase
+      .from(tables.transferLogs)
+      .delete()
+      .eq('transfer_type', 'LINE_EXCLUSION')
+      .eq('from_line', canon)
+      .eq('to_line', mod)
+      .in('nik', nikArr);
+    if (err2) lastErr = err2;
+  }
+
+  if (lastErr) {
+    return { ok: false, error: lastErr.message };
+  }
+  return { ok: true };
+}
+
+/* ============================================================================
  * 2. ATTENDANCE RECORDS MAPPERS + QUERIES (100% SUPABASE)
  * ============================================================================ */
 function mapAttendanceRowsToUiPayload(canonLine, year, month, rows) {
@@ -741,12 +908,16 @@ async function fetchAttendanceMonth(line, year, month) {
     targetM = latest.month;
   }
 
-  const { data, error } = await supabase
-    .from(tables.attendance)
-    .select('nik, day, status, name, section, shift, mode')
-    .eq('line', canon)
-    .eq('year', targetY)
-    .eq('month', targetM);
+  const { data, error } = await fetchAllPagedRows((from, to) =>
+    supabase
+      .from(tables.attendance)
+      .select('id, nik, day, status, name, section, shift, mode')
+      .eq('line', canon)
+      .eq('year', targetY)
+      .eq('month', targetM)
+      .order('id', { ascending: true })
+      .range(from, to)
+  );
 
   if (error) {
     throw formatSupabaseError(error, 'fetchAttendanceMonth');
@@ -778,15 +949,16 @@ async function saveBatchAttendance(payload) {
   entries.forEach((item) => {
     const nik = String(item?.nik || '').trim();
     const day = Number(item?.day || defaultDay);
-    if (!nik || !day || day < 1 || day > 31) return;
+    const workDate = toIsoDate(year, month, day);
+    if (!nik || !day || !workDate) return;
 
     // Support both item.status and item.value (sent by attendance.js)
     const status = String(item?.status ?? item?.value ?? item?.val ?? '').trim();
     const rowKey = `${canon}|${nik}|${year}|${month}|${day}`;
     if (!status) {
       toUpsertMap.delete(rowKey);
-      if (!toDeleteByDay.has(day)) toDeleteByDay.set(day, []);
-      toDeleteByDay.get(day).push(nik);
+      if (!toDeleteByDay.has(day)) toDeleteByDay.set(day, new Set());
+      toDeleteByDay.get(day).add(nik);
       return;
     }
 
@@ -796,7 +968,7 @@ async function saveBatchAttendance(payload) {
       year,
       month,
       day,
-      work_date: toIsoDate(year, month, day),
+      work_date: workDate,
       status,
       name: item?.name ? String(item.name).trim() : null,
       section: item?.section ? String(item.section).trim() : '-',
@@ -806,17 +978,22 @@ async function saveBatchAttendance(payload) {
   });
 
   const toUpsert = Array.from(toUpsertMap.values());
-  if (toUpsert.length > 0) {
+  const chunkSize = 400;
+  for (let i = 0; i < toUpsert.length; i += chunkSize) {
+    const chunk = toUpsert.slice(i, i + chunkSize);
     const { error: upsertErr } = await supabase
       .from(tables.attendance)
-      .upsert(toUpsert, { onConflict: 'line,nik,year,month,day' });
+      .upsert(chunk, { onConflict: 'line,nik,year,month,day' });
     if (upsertErr) {
       throw formatSupabaseError(upsertErr, 'saveBatchAttendance:upsert');
     }
   }
 
-  for (const [day, niks] of toDeleteByDay.entries()) {
-    if (niks.length > 0) {
+  let deletedTotal = 0;
+  for (const [day, nikSet] of toDeleteByDay.entries()) {
+    const niks = Array.from(nikSet);
+    for (let i = 0; i < niks.length; i += 200) {
+      const delChunk = niks.slice(i, i + 200);
       const { error: delErr } = await supabase
         .from(tables.attendance)
         .delete()
@@ -824,10 +1001,11 @@ async function saveBatchAttendance(payload) {
         .eq('year', year)
         .eq('month', month)
         .eq('day', day)
-        .in('nik', niks);
+        .in('nik', delChunk);
       if (delErr) {
         throw formatSupabaseError(delErr, 'saveBatchAttendance:delete');
       }
+      deletedTotal += delChunk.length;
     }
   }
 
@@ -864,7 +1042,7 @@ async function saveBatchAttendance(payload) {
     ok: true,
     status: 'success',
     upserted: toUpsert.length,
-    deleted: Array.from(toDeleteByDay.values()).reduce((acc, arr) => acc + arr.length, 0)
+    deleted: deletedTotal
   };
 }
 
@@ -938,12 +1116,16 @@ async function fetchAchievementsMonth(line, year, month) {
     targetM = latest.month;
   }
 
-  const { data, error } = await supabase
-    .from(tables.achievements)
-    .select('nik, day, output, wos, downtime, status, name, section, shift, mode')
-    .eq('line', canon)
-    .eq('year', targetY)
-    .eq('month', targetM);
+  const { data, error } = await fetchAllPagedRows((from, to) =>
+    supabase
+      .from(tables.achievements)
+      .select('id, nik, day, output, wos, downtime, status, name, section, shift, mode')
+      .eq('line', canon)
+      .eq('year', targetY)
+      .eq('month', targetM)
+      .order('id', { ascending: true })
+      .range(from, to)
+  );
 
   if (error) {
     throw formatSupabaseError(error, 'fetchAchievementsMonth');
@@ -975,7 +1157,8 @@ async function saveBatchAchievements(payload) {
   records.forEach((item) => {
     const nik = String(item?.nik || '').trim();
     const day = Number(item?.day || defaultDay);
-    if (!nik || !day || day < 1 || day > 31) return;
+    const workDate = toIsoDate(year, month, day);
+    if (!nik || !day || !workDate) return;
 
     const status = String(item?.status || '').trim().toUpperCase();
     const hasOut = item?.output !== undefined && item?.output !== null && item?.output !== '';
@@ -985,8 +1168,8 @@ async function saveBatchAchievements(payload) {
 
     if (!status && !hasOut && !hasWos && !hasDt) {
       toUpsertMap.delete(rowKey);
-      if (!toDeleteByDay.has(day)) toDeleteByDay.set(day, []);
-      toDeleteByDay.get(day).push(nik);
+      if (!toDeleteByDay.has(day)) toDeleteByDay.set(day, new Set());
+      toDeleteByDay.get(day).add(nik);
       return;
     }
 
@@ -996,7 +1179,7 @@ async function saveBatchAchievements(payload) {
       year,
       month,
       day,
-      work_date: toIsoDate(year, month, day),
+      work_date: workDate,
       output: hasOut ? Number(item.output) || 0 : 0,
       wos: hasWos ? Number(item.wos) || 0 : 0,
       downtime: hasDt ? Number(item.downtime) || 0 : 0,
@@ -1009,17 +1192,22 @@ async function saveBatchAchievements(payload) {
   });
 
   const toUpsert = Array.from(toUpsertMap.values());
-  if (toUpsert.length > 0) {
+  const chunkSize = 400;
+  for (let i = 0; i < toUpsert.length; i += chunkSize) {
+    const chunk = toUpsert.slice(i, i + chunkSize);
     const { error: upsertErr } = await supabase
       .from(tables.achievements)
-      .upsert(toUpsert, { onConflict: 'line,nik,year,month,day' });
+      .upsert(chunk, { onConflict: 'line,nik,year,month,day' });
     if (upsertErr) {
       throw formatSupabaseError(upsertErr, 'saveBatchAchievements:upsert');
     }
   }
 
-  for (const [day, niks] of toDeleteByDay.entries()) {
-    if (niks.length > 0) {
+  let deletedTotal = 0;
+  for (const [day, nikSet] of toDeleteByDay.entries()) {
+    const niks = Array.from(nikSet);
+    for (let i = 0; i < niks.length; i += 200) {
+      const delChunk = niks.slice(i, i + 200);
       const { error: delErr } = await supabase
         .from(tables.achievements)
         .delete()
@@ -1027,10 +1215,11 @@ async function saveBatchAchievements(payload) {
         .eq('year', year)
         .eq('month', month)
         .eq('day', day)
-        .in('nik', niks);
+        .in('nik', delChunk);
       if (delErr) {
         throw formatSupabaseError(delErr, 'saveBatchAchievements:delete');
       }
+      deletedTotal += delChunk.length;
     }
   }
 
@@ -1067,7 +1256,7 @@ async function saveBatchAchievements(payload) {
     ok: true,
     success: true,
     upserted: toUpsert.length,
-    deleted: Array.from(toDeleteByDay.values()).reduce((acc, arr) => acc + arr.length, 0)
+    deleted: deletedTotal
   };
 }
 
@@ -1195,11 +1384,14 @@ async function fetchAllLineTargets() {
   if (!supabase) return {};
   const { tables } = getRuntimeConfig();
 
-  const { data, error } = await supabase
-    .from(tables.lineTargets)
-    .select('*')
-    .order('line', { ascending: true })
-    .order('section', { ascending: true });
+  const { data, error } = await fetchAllPagedRows((from, to) =>
+    supabase
+      .from(tables.lineTargets)
+      .select('*')
+      .order('line', { ascending: true })
+      .order('section', { ascending: true })
+      .range(from, to)
+  );
 
   if (error) {
     throw formatSupabaseError(error, 'fetchAllLineTargets');
@@ -1343,14 +1535,42 @@ async function executeMutation(target, payload) {
 }
 
 /* ============================================================================
- * 6. SUPABASE REALTIME SUBSCRIPTIONS (postgres_changes + AUTO FALLBACK REFRESH)
+ * 6. SUPABASE REALTIME SUBSCRIPTIONS (LIGHTWEIGHT TABLES ONLY + SINGLETON GUARD)
  * ============================================================================ */
+const _activeLineTargetStops = new Map();
+let _activeAllLineTargetsStop = null;
+let _activeRealtimeTablesSub = null;
+
+function registerUnloadCleanup(cleanupFn) {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+    return () => {};
+  }
+  const onUnload = () => {
+    try { cleanupFn(); } catch (_e) { /* ignore */ }
+  };
+  window.addEventListener('beforeunload', onUnload);
+  window.addEventListener('pagehide', onUnload);
+  return () => {
+    try {
+      window.removeEventListener('beforeunload', onUnload);
+      window.removeEventListener('pagehide', onUnload);
+    } catch (_e) { /* ignore */ }
+  };
+}
+
 function subscribeLineTarget(line, onUpdate, onError) {
   const canon = canonicalLineName(line);
   if (!CANONICAL_LINES.includes(canon)) return () => {};
   const supabase = getSupabaseClient();
   if (!supabase) return () => {};
   const { tables } = getRuntimeConfig();
+
+  // Clean up any previous subscription for the same line before creating a new channel
+  const prevStop = _activeLineTargetStops.get(canon);
+  if (typeof prevStop === 'function') {
+    try { prevStop(); } catch (_e) { /* ignore */ }
+    _activeLineTargetStops.delete(canon);
+  }
 
   let disposed = false;
   let debounceTimer = null;
@@ -1372,44 +1592,64 @@ function subscribeLineTarget(line, onUpdate, onError) {
   // Initial fetch
   pullAndEmit();
 
-  const channelName = `realtime_line_targets_${canon.replace(/\s+/g, '_')}_${Date.now().toString(36)}`;
+  const channelName = `realtime_line_targets_${canon.replace(/\s+/g, '_')}`;
+  const hasSpaces = /\s/.test(canon);
+  const targetSubConfig = hasSpaces
+    ? { event: '*', schema: 'public', table: tables.lineTargets }
+    : { event: '*', schema: 'public', table: tables.lineTargets, filter: `line=eq.${canon}` };
   const channel = supabase
     .channel(channelName)
     .on(
       'postgres_changes',
-      {
-        event: '*',
-        schema: 'public',
-        table: tables.lineTargets,
-        filter: `line=eq.${canon}`
-      },
-      () => {
+      targetSubConfig,
+      (payload) => {
         if (disposed) return;
+        if (hasSpaces) {
+          const evLine = canonicalLineName(payload?.new?.line || payload?.old?.line);
+          if (evLine && evLine !== canon) return;
+        }
         if (debounceTimer) clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(pullAndEmit, 160);
+        debounceTimer = setTimeout(pullAndEmit, 1000);
       }
     )
     .subscribe((status, err) => {
       if (disposed) return;
       if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
         if (typeof onError === 'function' && err) onError(err);
-        setTimeout(pullAndEmit, 2500);
+        if (debounceTimer) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(pullAndEmit, 3000);
       }
     });
 
-  return () => {
+  let detachUnload = () => {};
+  const stop = () => {
+    if (disposed) return;
     disposed = true;
+    detachUnload();
     if (debounceTimer) clearTimeout(debounceTimer);
+    if (_activeLineTargetStops.get(canon) === stop) {
+      _activeLineTargetStops.delete(canon);
+    }
     try {
       supabase.removeChannel(channel);
     } catch (_e) { /* ignore */ }
   };
+
+  detachUnload = registerUnloadCleanup(stop);
+  _activeLineTargetStops.set(canon, stop);
+  return stop;
 }
 
 function subscribeAllLineTargets(onLineUpdate, onError) {
   const supabase = getSupabaseClient();
   if (!supabase) return () => {};
   const { tables } = getRuntimeConfig();
+
+  // Clean up any previous channel before creating a new one
+  if (typeof _activeAllLineTargetsStop === 'function') {
+    try { _activeAllLineTargetsStop(); } catch (_e) { /* ignore */ }
+    _activeAllLineTargetsStop = null;
+  }
 
   let disposed = false;
   const pendingLines = new Set();
@@ -1431,7 +1671,7 @@ function subscribeAllLineTargets(onLineUpdate, onError) {
     }
   };
 
-  const channelName = `realtime_all_line_targets_${Date.now().toString(36)}`;
+  const channelName = 'realtime_all_line_targets_singleton';
   const channel = supabase
     .channel(channelName)
     .on(
@@ -1451,7 +1691,7 @@ function subscribeAllLineTargets(onLineUpdate, onError) {
           CANONICAL_LINES.forEach((l) => pendingLines.add(l));
         }
         if (debounceTimer) clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(flushLines, 200);
+        debounceTimer = setTimeout(flushLines, 1000);
       }
     )
     .subscribe((status, err) => {
@@ -1461,28 +1701,48 @@ function subscribeAllLineTargets(onLineUpdate, onError) {
       }
     });
 
-  return () => {
+  let detachUnload = () => {};
+  const stop = () => {
+    if (disposed) return;
     disposed = true;
+    detachUnload();
     if (debounceTimer) clearTimeout(debounceTimer);
+    if (_activeAllLineTargetsStop === stop) {
+      _activeAllLineTargetsStop = null;
+    }
     try {
       supabase.removeChannel(channel);
     } catch (_e) { /* ignore */ }
   };
+
+  detachUnload = registerUnloadCleanup(stop);
+  _activeAllLineTargetsStop = stop;
+  return stop;
 }
 
 /**
- * Subscribes to Supabase Realtime `postgres_changes` on manpower, attendance_records,
- * and achievement_records with automatic fallback refresh if the connection drops.
+ * Subscribes to Supabase Realtime `postgres_changes` ONLY on lightweight tables
+ * (`manpower`, `mp_transfer_logs`, `line_targets`) with a strict 1500ms debounce,
+ * single-channel-per-page singleton guard, and automatic unload teardown.
+ * Bulk transactional tables (`attendance_records`, `achievement_records`) are intentionally
+ * NOT subscribed to prevent Realtime message storms during batch upserts.
  */
 function subscribeRealtimeTables(options) {
   const opts = options || {};
   const supabase = getSupabaseClient();
   if (!supabase) return { stop: () => {}, isActive: false };
 
+  // Singleton guard: clean up any previous Realtime channel on this page before creating one
+  if (_activeRealtimeTablesSub && typeof _activeRealtimeTablesSub.stop === 'function') {
+    try { _activeRealtimeTablesSub.stop(); } catch (_e) { /* ignore */ }
+    _activeRealtimeTablesSub = null;
+  }
+
   const { tables } = getRuntimeConfig();
   const canonLine = opts.line ? (canonicalLineName(opts.line) || opts.line) : '';
   const onTableChange = typeof opts.onTableChange === 'function' ? opts.onTableChange : () => {};
   const onReconnect = typeof opts.onReconnect === 'function' ? opts.onReconnect : () => {};
+  const debounceMs = Math.max(1500, Number(opts.debounceMs) || 1500);
 
   let disposed = false;
   let hadDisconnect = false;
@@ -1497,8 +1757,9 @@ function subscribeRealtimeTables(options) {
       kinds: batch,
       line: canonLine,
       masterChanged: batch.includes('manpower'),
-      absChanged: batch.includes('attendance'),
-      achChanged: batch.includes('achievements'),
+      lineTargetsChanged: batch.includes('line_targets'),
+      absChanged: false,
+      achChanged: false,
       orphanAlertsChanged: batch.includes('orphan_alerts')
     });
   };
@@ -1507,10 +1768,10 @@ function subscribeRealtimeTables(options) {
     if (disposed) return;
     changedKinds.add(kind);
     if (debounceTimer) clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(flushChanges, 220);
+    debounceTimer = setTimeout(flushChanges, debounceMs);
   };
 
-  const channelName = `realtime_prod_${(canonLine || 'global').replace(/\s+/g, '_')}_${Date.now().toString(36)}`;
+  const channelName = `realtime_light_${(canonLine || 'global').replace(/\s+/g, '_')}_singleton`;
   let channel = supabase.channel(channelName);
 
   channel = channel.on(
@@ -1525,22 +1786,20 @@ function subscribeRealtimeTables(options) {
     () => queueKind('orphan_alerts')
   );
 
-  const lineFilter = canonLine ? `line=eq.${canonLine}` : undefined;
-
+  const hasSpaces = Boolean(canonLine && /\s/.test(canonLine));
+  const targetLineFilter = (canonLine && !hasSpaces) ? `line=eq.${canonLine}` : undefined;
   channel = channel.on(
     'postgres_changes',
-    lineFilter
-      ? { event: '*', schema: 'public', table: tables.attendance, filter: lineFilter }
-      : { event: '*', schema: 'public', table: tables.attendance },
-    () => queueKind('attendance')
-  );
-
-  channel = channel.on(
-    'postgres_changes',
-    lineFilter
-      ? { event: '*', schema: 'public', table: tables.achievements, filter: lineFilter }
-      : { event: '*', schema: 'public', table: tables.achievements },
-    () => queueKind('achievements')
+    targetLineFilter
+      ? { event: '*', schema: 'public', table: tables.lineTargets, filter: targetLineFilter }
+      : { event: '*', schema: 'public', table: tables.lineTargets },
+    (payload) => {
+      if (canonLine && hasSpaces) {
+        const evLine = canonicalLineName(payload?.new?.line || payload?.old?.line);
+        if (evLine && evLine !== canonLine) return;
+      }
+      queueKind('line_targets');
+    }
   );
 
   channel.subscribe((status) => {
@@ -1553,16 +1812,27 @@ function subscribeRealtimeTables(options) {
     }
   });
 
-  return {
+  let detachUnload = () => {};
+  const handle = {
     isActive: true,
     stop: () => {
+      if (disposed) return;
       disposed = true;
+      handle.isActive = false;
+      detachUnload();
       if (debounceTimer) clearTimeout(debounceTimer);
+      if (_activeRealtimeTablesSub === handle) {
+        _activeRealtimeTablesSub = null;
+      }
       try {
         supabase.removeChannel(channel);
       } catch (_e) { /* ignore */ }
     }
   };
+
+  detachUnload = registerUnloadCleanup(handle.stop);
+  _activeRealtimeTablesSub = handle;
+  return handle;
 }
 
 /* ============================================================================
@@ -1579,6 +1849,11 @@ async function fetchSupabaseMigrationStats() {
     supabase.from(tables.achievements).select('id', { count: 'exact', head: true }),
     supabase.from(tables.nikHistory).select('id', { count: 'exact', head: true })
   ]);
+
+  const firstErr = mpRes.error || attRes.error || achRes.error || histRes.error;
+  if (firstErr) {
+    throw formatSupabaseError(firstErr, 'fetchSupabaseMigrationStats');
+  }
 
   return {
     ok: true,
@@ -1646,9 +1921,13 @@ async function migrateManpowerToSupabase(records, options) {
   let deletedCount = 0;
   if (opts.replaceExisting === true) {
     const activeNikSet = new Set(dbRows.map((r) => r.nik));
-    const { data: existingRows, error: listErr } = await supabase
-      .from(tables.manpower)
-      .select('nik');
+    const { data: existingRows, error: listErr } = await fetchAllPagedRows((from, to) =>
+      supabase
+        .from(tables.manpower)
+        .select('nik')
+        .order('nik', { ascending: true })
+        .range(from, to)
+    );
     if (!listErr && Array.isArray(existingRows)) {
       const toDel = existingRows
         .map((r) => String(r.nik || '').trim())
@@ -1678,7 +1957,8 @@ async function migrateAttendanceRecordsToSupabase(records, onProgress) {
     const month = Number(item?.month);
     const day = Number(item?.day);
     const status = String(item?.status ?? item?.value ?? '').trim();
-    if (!canon || !nik || !status || year < 2020 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+    const workDate = toIsoDate(year, month, day);
+    if (!canon || !nik || !status || !workDate || year < 2020 || year > 2100) {
       return;
     }
     const key = `${canon}|${nik}|${year}|${month}|${day}`;
@@ -1688,7 +1968,7 @@ async function migrateAttendanceRecordsToSupabase(records, onProgress) {
       year,
       month,
       day,
-      work_date: toIsoDate(year, month, day),
+      work_date: workDate,
       status,
       name: item?.name ? String(item.name).trim() : null,
       section: item?.section ? String(item.section).trim() : '-',
@@ -1730,7 +2010,8 @@ async function migrateAchievementRecordsToSupabase(records, onProgress) {
     const year = Number(item?.year);
     const month = Number(item?.month);
     const day = Number(item?.day);
-    if (!canon || !nik || year < 2020 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+    const workDate = toIsoDate(year, month, day);
+    if (!canon || !nik || !workDate || year < 2020 || year > 2100) {
       return;
     }
     const status = String(item?.status || '').trim().toUpperCase();
@@ -1746,7 +2027,7 @@ async function migrateAchievementRecordsToSupabase(records, onProgress) {
       year,
       month,
       day,
-      work_date: toIsoDate(year, month, day),
+      work_date: workDate,
       output: hasOut ? Number(item.output) || 0 : 0,
       wos: hasWos ? Number(item.wos) || 0 : 0,
       downtime: hasDt ? Number(item.downtime) || 0 : 0,
@@ -1806,6 +2087,9 @@ const SupabaseSyncApi = {
   fetchOrphanMpAlerts,
   upsertOrphanMpAlert,
   resolveOrphanMpAlert,
+  fetchLineExclusions,
+  upsertLineExclusion,
+  removeLineExclusion,
   fetchAttendanceMonth,
   saveBatchAttendance,
   fetchAchievementsMonth,

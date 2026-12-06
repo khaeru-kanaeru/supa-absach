@@ -375,7 +375,7 @@
       }
     }, {
       mode: 'master',
-      intervalMs: 12000,
+      intervalMs: 180000,
       forceCloudPoll: true
     });
   }

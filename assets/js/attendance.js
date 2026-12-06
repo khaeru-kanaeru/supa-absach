@@ -753,39 +753,66 @@
       if (!nik || !parsed[rawNik]) return;
       next[nik] = { ...parsed[rawNik] };
     });
+    if (typeof C.applyPendingQueueToAttendanceStore === 'function') {
+      C.applyPendingQueueToAttendanceStore(ACTIVE_LINE, y, m, next);
+    }
     monthDataCache[mk] = next;
     saveMonthData(y, m);
   }
 
+  let _initialSyncInFlight = null;
+
   function syncFromGoogleSheetsMaster(showFeedback) {
-    const syncBtn = document.getElementById('btnSyncGsheets');
+    if (!showFeedback && _initialSyncInFlight) {
+      return _initialSyncInFlight;
+    }
+    const syncBtn = document.getElementById('btnForceRefreshLine') || document.getElementById('btnSyncGsheets');
+    const hasCachedMaster = Array.isArray(masterManpowerPool) && masterManpowerPool.length > 0;
+
     if (syncBtn) syncBtn.disabled = true;
 
-    C.fetchMasterManpowerFromGsheets()
-      .then(pulled => {
-        if (Array.isArray(pulled) && pulled.length > 0) {
-          masterManpowerPool = pulled;
-          initDefaultLineManpower([]);
-          populateSectionDropdowns();
-          renderTable();
-          if (showFeedback) {
-            C.showToast(`Master MP GSheets termuat (${lineManpowerList.length} MP Line ${ACTIVE_LINE} / ${masterManpowerPool.length} total). Menarik data absensi dari Supabase...`);
+    const flushTask = (typeof C.flushPendingSyncQueue === 'function')
+      ? C.flushPendingSyncQueue({ force: true, silent: true }).catch(() => null)
+      : Promise.resolve(null);
+
+    const runSync = flushTask.then(() => {
+      const masterTask = (!showFeedback && hasCachedMaster)
+        ? Promise.resolve(masterManpowerPool)
+        : C.fetchMasterManpowerFromGsheets();
+
+      return masterTask
+        .then(pulled => {
+          if (Array.isArray(pulled) && pulled.length > 0) {
+            masterManpowerPool = pulled;
+            initDefaultLineManpower([]);
+            populateSectionDropdowns();
+            renderTable();
+            if (showFeedback) {
+              C.showToast(`Master MP termuat (${lineManpowerList.length} MP Line ${ACTIVE_LINE} / ${masterManpowerPool.length} total). Menarik data absensi dari Supabase...`);
+            }
+          }
+          // Single lightweight fetch for active month; max 1 fallback to latest active month if empty
+          return fetchAttendanceFromGoogleSheets(currentYear, currentMonth, false, true);
+        })
+        .catch(err => {
+          if (err && err.htmlError) {
+            C.showToast(err.message);
+          } else if (showFeedback) {
+            C.showToast('Gagal mengambil Master MP dari Supabase. Menggunakan data tersimpan.');
           }
           return fetchAttendanceFromGoogleSheets(currentYear, currentMonth, false, true);
-        }
-        return fetchAttendanceFromGoogleSheets(currentYear, currentMonth, false, true);
-      })
-      .catch(err => {
-        if (err && err.htmlError) {
-          C.showToast(err.message);
-        } else if (showFeedback) {
-          C.showToast('Gagal mengambil Master MP dari Google Sheets. Menggunakan data tersimpan.');
-        }
-        return fetchAttendanceFromGoogleSheets(currentYear, currentMonth, false, true);
-      })
-      .finally(() => {
-        if (syncBtn) syncBtn.disabled = false;
-      });
+        });
+    }).finally(() => {
+      if (syncBtn) syncBtn.disabled = false;
+      if (_initialSyncInFlight === runSync) {
+        _initialSyncInFlight = null;
+      }
+    });
+
+    if (!showFeedback) {
+      _initialSyncInFlight = runSync;
+    }
+    return runSync;
   }
 
   function fetchAttendanceFromGoogleSheets(y, m, silent, autoDetectActiveMonth) {
@@ -909,12 +936,16 @@
     }, SCRIPT_URL)
       .then(res => {
         if (res && res.ok === false) {
-          C.showToast(res.error || 'Gagal menyimpan absensi ke database Supabase.');
+          if (res.queued) {
+            C.showToast('Absensi tersimpan lokal & masuk antrean sinkronisasi — akan dikirim otomatis saat koneksi kembali.');
+          } else {
+            C.showToast(res.error || 'Gagal menyimpan absensi ke database Supabase.');
+          }
         }
       })
       .catch(err => {
         if (err && err.message) {
-          C.showToast(`Gagal menyimpan ke Supabase: ${err.message}`);
+          C.showToast(`Absensi tersimpan lokal & masuk antrean sinkronisasi (${err.message}).`);
         }
       });
   }
@@ -2467,7 +2498,9 @@
       const targetNorm = C.normalizeNikKey(targetNik);
       const mpObj = findMpByNik(lineManpowerList, targetNik) || findMpByNik(masterManpowerPool, targetNik);
       const isTarget = (m) => m && (m.nik === targetNik || (targetNorm && C.normalizeNikKey(m.nik) === targetNorm));
+      const mpName = (mpObj && mpObj.name) || targetNik;
 
+      // 1. Immediately exclude locally + persist to Supabase & update both Absensi + Achievements rosters
       C.excludeMpFromModule(ACTIVE_LINE, 'both', mpObj || targetNik);
       lineManpowerList = lineManpowerList.filter(m => !isTarget(m));
       C.saveLineRoster(ACTIVE_LINE, lineManpowerList);
@@ -2487,7 +2520,13 @@
         masterPool: masterManpowerPool
       });
 
-      const mpName = (mpObj && mpObj.name) || targetNik;
+      // 2. Refresh UI immediately before awaiting background cloud notifications
+      cancelDeleteMp();
+      populateSectionDropdowns();
+      renderMpManagementList();
+      renderGdocsPoolList();
+      renderTable();
+
       const otherLines = typeof C.findOtherActiveLinesForMp === 'function'
         ? C.findOtherActiveLinesForMp(mpObj || targetNik, ACTIVE_LINE)
         : [];
@@ -2505,11 +2544,6 @@
       } else {
         C.showToast(`${mpName} dikeluarkan dari Line ${ACTIVE_LINE} (Absensi & Achievements).`);
       }
-
-      cancelDeleteMp();
-      populateSectionDropdowns();
-      renderMpManagementList();
-      renderTable();
     }
 
     async function executeMakeIndirect() {
@@ -2592,6 +2626,39 @@
 
     bindTableHoverPopovers();
 
+    let messageRenderTimer = null;
+    let pendingMsgFlags = { sections: false, modals: false, toastSilent: true, reloadRoster: false };
+
+    function scheduleMessageRender(opts) {
+      if (opts) {
+        if (opts.sections) pendingMsgFlags.sections = true;
+        if (opts.modals) pendingMsgFlags.modals = true;
+        if (opts.reloadRoster) pendingMsgFlags.reloadRoster = true;
+        if (opts.toastSilent === false) pendingMsgFlags.toastSilent = false;
+      }
+      if (messageRenderTimer) clearTimeout(messageRenderTimer);
+      messageRenderTimer = setTimeout(() => {
+        messageRenderTimer = null;
+        const flags = pendingMsgFlags;
+        pendingMsgFlags = { sections: false, modals: false, toastSilent: true, reloadRoster: false };
+        if (flags.reloadRoster) {
+          reloadFromUnifiedStorage(flags.toastSilent);
+          return;
+        }
+        if (flags.sections) populateSectionDropdowns();
+        renderTable();
+        if (flags.modals) {
+          const mpModal = document.getElementById('mpManagementModal');
+          if (mpModal && !mpModal.classList.contains('hidden')) {
+            renderMpManagementList();
+            renderGdocsPoolList();
+          }
+        }
+        if (activeView === 'charts') renderDashboardCharts();
+        if (activeView === 'dossier') renderDossierTable();
+      }, 150);
+    }
+
     window.addEventListener('message', (e) => {
       if (e.origin && window.location.origin && window.location.origin !== 'null' && e.origin !== window.location.origin) {
         return;
@@ -2604,10 +2671,8 @@
         openMpManagementModal();
       } else if (msg.type === 'onTabActivated') {
         if (msg.playEntrance) pendingGridEntrance = true;
-        renderTable();
         refreshTodayBtn();
-        if (activeView === 'charts') renderDashboardCharts();
-        if (activeView === 'dossier') renderDossierTable();
+        scheduleMessageRender({});
       } else if (msg.type === 'refreshAttendanceFromParent') {
         if (Array.isArray(msg.months)) {
           msg.months.forEach(item => {
@@ -2623,9 +2688,7 @@
         if (msg.year && msg.month && msg.attendanceMeta) {
           C.saveMonthStore('attendance_meta', ACTIVE_LINE, msg.year, msg.month, msg.attendanceMeta);
         }
-        renderTable();
-        if (activeView === 'charts') renderDashboardCharts();
-        if (activeView === 'dossier') renderDossierTable();
+        scheduleMessageRender({});
       } else if (msg.type === 'cloudDataUpdated') {
         if (Array.isArray(msg.masterPool) && msg.masterPool.length > 0) {
           C.saveMasterPool(msg.masterPool);
@@ -2641,16 +2704,9 @@
           C.saveMonthStore('attendance', ACTIVE_LINE, msg.year, msg.month, msg.attendanceStore);
           delete monthDataCache[getMonthKey(msg.year, msg.month)];
         }
-        populateSectionDropdowns();
-        renderTable();
-        const mpModal = document.getElementById('mpManagementModal');
-        if (mpModal && !mpModal.classList.contains('hidden')) {
-          renderMpManagementList();
-          renderGdocsPoolList();
-        }
-        if (activeView === 'charts') renderDashboardCharts();
-        if (activeView === 'dossier') renderDossierTable();
+        scheduleMessageRender({ sections: true, modals: true });
       } else if (msg.type === 'forceRefreshedFromCloud') {
+        if (messageRenderTimer) { clearTimeout(messageRenderTimer); messageRenderTimer = null; }
         monthDataCache = {};
         if (Array.isArray(msg.masterPool) && msg.masterPool.length > 0) {
           C.saveMasterPool(msg.masterPool);
@@ -2686,10 +2742,10 @@
       } else if (msg.type === 'refreshRoster') {
         const appliesToAbs = !msg.scope || msg.scope === 'abs' || msg.scope === 'both';
         if (msg.excludedNik && appliesToAbs && !msg.madeIndirectNik) {
-          C.excludeMpFromModule(ACTIVE_LINE, 'abs', msg.excludedNik);
+          C.excludeMpFromModule(ACTIVE_LINE, 'abs', msg.excludedNik, { localOnly: true });
         }
         if (msg.addedNik && appliesToAbs) {
-          C.unexcludeMpFromModule(ACTIVE_LINE, 'abs', msg.addedNik);
+          C.unexcludeMpFromModule(ACTIVE_LINE, 'abs', msg.addedNik, { localOnly: true });
         }
         if (Array.isArray(msg.masterPool) && msg.masterPool.length > 0) {
           C.saveMasterPool(msg.masterPool);
@@ -2698,7 +2754,7 @@
           C.saveLineRoster(ACTIVE_LINE, msg.lineRoster);
         }
         if (appliesToAbs) {
-          reloadFromUnifiedStorage(Boolean(msg.silentSync));
+          scheduleMessageRender({ reloadRoster: true, toastSilent: Boolean(msg.silentSync) });
         }
       }
     });

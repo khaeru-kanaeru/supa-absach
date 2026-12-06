@@ -61,103 +61,73 @@
     }
   }
 
-  /* ================= SESSION + SAME-DAY STORAGE (LOGIN-LIKE CACHE) ================= */
+  /* ================= PERSISTENT LOCALSTORAGE CACHE (24H TTL + MEMORY FALLBACK) ================= */
   const _memStorage = new Map();
-  let _sessionStorageRef = null;
-  let _sessionStorageChecked = false;
-  const SESSION_DAY_KEY = '__mon_session_day__';
-  const LEGACY_LS_CLEANED_FLAG = '__mon_ls_purged_v1__';
-
-  function getTodaySessionStamp() {
-    try {
-      const d = new Date();
-      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-    } catch (_e) {
-      return '';
-    }
-  }
+  let _persistentStorageRef = null;
+  let _persistentStorageChecked = false;
+  const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+  const PENDING_SYNC_QUEUE_KEY = 'pending_sync_queue';
 
   function isMonitoringStorageKey(k) {
-    return /^(?:master_mp_pool_global|line_mp_|attendance_|achievements_|target_proses_|gsheet_active_month_|mp_|cc_sel_|resume_|__mon_)/.test(String(k || ''));
+    return /^(?:master_mp_pool_global|line_mp_|attendance_|achievements_|target_proses_|gsheet_active_month_|pending_sync_queue|persisted_line_excl|mp_|cc_sel_|resume_|__mon_)/.test(String(k || ''));
   }
 
-  function purgeLegacyLocalStorageOnce() {
+  function getSafePersistentStorage() {
+    if (_persistentStorageChecked) {
+      return _persistentStorageRef;
+    }
+    _persistentStorageChecked = true;
     try {
       const ls = window.localStorage;
-      if (!ls || typeof ls.length !== 'number') return;
-      const ss = _sessionStorageRef;
-      if (ss && ss.getItem(LEGACY_LS_CLEANED_FLAG) === '1') return;
-      const toRemove = [];
-      for (let i = 0; i < ls.length; i++) {
-        const k = ls.key(i);
-        if (k && isMonitoringStorageKey(k)) toRemove.push(k);
-      }
-      toRemove.forEach(k => {
-        try { ls.removeItem(k); } catch (_e) { /* ignore */ }
-      });
-      if (ss) {
-        try { ss.setItem(LEGACY_LS_CLEANED_FLAG, '1'); } catch (_e) { /* ignore */ }
-      }
-    } catch (_e) { /* ignore partitioned/blocked localStorage */ }
-  }
-
-  function ensureSameDaySessionValid(ss) {
-    const todayStamp = getTodaySessionStamp();
-    if (!todayStamp) return;
-    try {
-      const prevDay = ss ? ss.getItem(SESSION_DAY_KEY) : _memStorage.get(SESSION_DAY_KEY);
-      if (prevDay && prevDay !== todayStamp) {
-        _memStorage.clear();
-        if (ss) {
-          const toRemove = [];
-          for (let i = 0; i < ss.length; i++) {
-            const k = ss.key(i);
-            if (k && isMonitoringStorageKey(k)) toRemove.push(k);
-          }
-          toRemove.forEach(k => {
-            try { ss.removeItem(k); } catch (_e) { /* ignore */ }
-          });
-        }
-      }
-      if (ss) ss.setItem(SESSION_DAY_KEY, todayStamp);
-      _memStorage.set(SESSION_DAY_KEY, todayStamp);
-    } catch (_e) { /* ignore */ }
-  }
-
-  function getSafeSessionStorage() {
-    if (_sessionStorageChecked) {
-      ensureSameDaySessionValid(_sessionStorageRef);
-      return _sessionStorageRef;
-    }
-    _sessionStorageChecked = true;
-    try {
-      const ss = window.sessionStorage;
-      if (ss && typeof ss.getItem === 'function' && typeof ss.setItem === 'function') {
-        const probe = '__mon_ss_probe__';
-        ss.setItem(probe, '1');
-        ss.removeItem(probe);
-        _sessionStorageRef = ss;
+      if (ls && typeof ls.getItem === 'function' && typeof ls.setItem === 'function') {
+        const probe = '__mon_ls_probe__';
+        ls.setItem(probe, '1');
+        ls.removeItem(probe);
+        _persistentStorageRef = ls;
       }
     } catch (_e) {
-      _sessionStorageRef = null;
+      _persistentStorageRef = null;
     }
-    ensureSameDaySessionValid(_sessionStorageRef);
-    purgeLegacyLocalStorageOnce();
-    return _sessionStorageRef;
+    return _persistentStorageRef;
+  }
+
+  function pruneExpiredCacheEntries(ls) {
+    if (!ls || typeof ls.length !== 'number') return;
+    const now = Date.now();
+    const toRemove = [];
+    try {
+      for (let i = 0; i < ls.length; i++) {
+        const k = ls.key(i);
+        if (!k || k === PENDING_SYNC_QUEUE_KEY || !isMonitoringStorageKey(k)) continue;
+        const raw = ls.getItem(k);
+        if (!raw || raw[0] !== '{') continue;
+        try {
+          const parsed = JSON.parse(raw);
+          const meta = parsed && (parsed.__meta || parsed.__ttlMeta);
+          if (meta && meta.expiresAt && Number(meta.expiresAt) < now) {
+            toRemove.push(k);
+          }
+        } catch (_e) { /* ignore non-envelope */ }
+      }
+      toRemove.forEach((k) => {
+        try { ls.removeItem(k); } catch (_e) { /* ignore */ }
+        _memStorage.delete(k);
+      });
+    } catch (_e) { /* ignore */ }
   }
 
   function safeGetItem(key) {
     const k = String(key);
     try {
-      const ss = getSafeSessionStorage();
-      if (ss) {
-        const v = ss.getItem(k);
+      const ls = getSafePersistentStorage();
+      if (ls) {
+        const v = ls.getItem(k);
         if (v !== null) {
           _memStorage.set(k, v);
           return v;
         }
       }
-    } catch (_e) { /* ignore */ }
+    } catch (_e) { /* ignore blocked storage */ }
     return _memStorage.has(k) ? _memStorage.get(k) : null;
   }
 
@@ -166,27 +136,35 @@
     const s = String(val);
     _memStorage.set(k, s);
     try {
-      const ss = getSafeSessionStorage();
-      if (ss) ss.setItem(k, s);
-    } catch (_e) { /* ignore */ }
+      const ls = getSafePersistentStorage();
+      if (ls) {
+        try {
+          ls.setItem(k, s);
+        } catch (_quotaErr) {
+          // Evict expired cache entries once and retry write safely
+          pruneExpiredCacheEntries(ls);
+          try { ls.setItem(k, s); } catch (_retryErr) { /* fallback to _memStorage */ }
+        }
+      }
+    } catch (_e) { /* fallback to _memStorage */ }
   }
 
   function safeRemoveItem(key) {
     const k = String(key);
     _memStorage.delete(k);
     try {
-      const ss = getSafeSessionStorage();
-      if (ss) ss.removeItem(k);
+      const ls = getSafePersistentStorage();
+      if (ls) ls.removeItem(k);
     } catch (_e) { /* ignore */ }
   }
 
   function safeListKeys() {
     const keys = new Set(_memStorage.keys());
     try {
-      const ss = getSafeSessionStorage();
-      if (ss) {
-        for (let i = 0; i < ss.length; i++) {
-          const k = ss.key(i);
+      const ls = getSafePersistentStorage();
+      if (ls) {
+        for (let i = 0; i < ls.length; i++) {
+          const k = ls.key(i);
           if (k) keys.add(k);
         }
       }
@@ -199,8 +177,12 @@
     try {
       window.addEventListener('storage', (e) => {
         try {
-          if (e && e.storageArea === window.sessionStorage && e.key && typeof e.newValue === 'string') {
-            _memStorage.set(e.key, e.newValue);
+          if (e && e.storageArea === window.localStorage && e.key) {
+            if (typeof e.newValue === 'string') {
+              _memStorage.set(e.key, e.newValue);
+            } else {
+              _memStorage.delete(e.key);
+            }
             handler(e);
           }
         } catch (_err) { /* ignore */ }
@@ -797,7 +779,8 @@
     const m = Number(month);
     const rawCanon = canonicalLineName(line) || line;
     const canonVariants = [rawCanon, rawCanon.replace(/\s+/g, '_'), rawCanon.replace(/_/g, ' ')];
-    
+    const now = Date.now();
+
     for (const canon of canonVariants) {
       const key = monthKey(prefix, canon, y, m);
       try {
@@ -808,8 +791,9 @@
             const meta = parsed.__meta;
             const sameMonth = Number(meta.year) === y && Number(meta.month) === m;
             const sameLine = !meta.line || (canonicalLineName(meta.line) || meta.line).replace(/\s+/g, '_') === canon.replace(/\s+/g, '_');
-            const sameDay = !meta.sessionDay || meta.sessionDay === getTodaySessionStamp();
-            if (sameMonth && sameLine && sameDay && parsed.data !== undefined) {
+            const expiresAt = Number(meta.expiresAt) || (meta.savedAt ? (Date.parse(meta.savedAt) + CACHE_TTL_MS) : (now + CACHE_TTL_MS));
+            const notExpired = Number.isFinite(expiresAt) ? (now <= expiresAt) : true;
+            if (sameMonth && sameLine && notExpired && parsed.data !== undefined) {
               return parsed.data;
             }
             safeRemoveItem(key);
@@ -828,14 +812,15 @@
     const canon = canonicalLineName(line) || line;
     const key = monthKey(prefix, canon, y, m);
     try {
+      const now = Date.now();
       const envelope = {
         __meta: {
           prefix,
           line: canon,
           year: y,
           month: m,
-          sessionDay: getTodaySessionStamp(),
-          savedAt: new Date().toISOString()
+          savedAt: new Date(now).toISOString(),
+          expiresAt: now + CACHE_TTL_MS
         },
         data
       };
@@ -1409,30 +1394,432 @@
     return sb.executeQuery(target, params || {});
   }
 
+  /* ================= LOCAL OUTBOX / RETRY QUEUE (pending_sync_queue) ================= */
+  const MAX_OUTBOX_ITEMS = 200;
+  const MAX_OUTBOX_AUTO_ATTEMPTS = 5;
+  const OUTBOX_RETRY_DELAYS_MS = [10000, 30000, 60000, 120000, 300000];
+  let _isFlushingSyncQueue = false;
+  let _outboxRetryTimer = null;
+  let _outboxOnlineListenerAttached = false;
+
+  function loadPendingSyncQueue() {
+    try {
+      const raw = safeGetItem(PENDING_SYNC_QUEUE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.filter(item => item && item.id && item.kind) : [];
+    } catch (_e) {
+      return [];
+    }
+  }
+
+  function savePendingSyncQueue(items) {
+    try {
+      const arr = Array.isArray(items) ? items.slice(-MAX_OUTBOX_ITEMS) : [];
+      if (arr.length === 0) {
+        safeRemoveItem(PENDING_SYNC_QUEUE_KEY);
+      } else {
+        safeSetItem(PENDING_SYNC_QUEUE_KEY, JSON.stringify(arr));
+      }
+      return arr;
+    } catch (_e) {
+      return [];
+    }
+  }
+
+  function getPendingSyncCount() {
+    return loadPendingSyncQueue().length;
+  }
+
+  function buildOutboxDedupeKey(kind, target, payload) {
+    const p = payload || {};
+    if (kind === 'gsheetPost') {
+      const action = String(p.action || target || '').trim();
+      if (action === 'saveBatchAttendance' || p.altAction === 'saveAttendance' || target === 'abs') {
+        const line = canonicalLineName(p.line || '') || String(p.line || '').trim();
+        return `abs:${line}:${Number(p.year || 0)}:${Number(p.month || 0)}:${Number(p.day || 0)}`;
+      }
+      if (action === 'saveBatchAchievements' || p.altAction === 'saveAchievements' || target === 'ach') {
+        const line = canonicalLineName(p.line || '') || String(p.line || '').trim();
+        return `ach:${line}:${Number(p.year || 0)}:${Number(p.month || 0)}:${Number(p.day || 0)}`;
+      }
+      if (action === 'overwriteMaster') {
+        return 'master:overwriteMaster';
+      }
+      return `post:${target}:${action}`;
+    }
+    if (kind === 'saveLineTarget') {
+      return `target:${canonicalLineName(p.line || '') || p.line || ''}`;
+    }
+    if (kind === 'upsertLineExclusion' || kind === 'removeLineExclusion') {
+      const nik = normalizeNikKey(p.mpObj && p.mpObj.nik) || String((p.mpObj && p.mpObj.nik) || '').trim();
+      return `excl:${canonicalLineName(p.line || '') || p.line || ''}:${p.scope || 'both'}:${nik}`;
+    }
+    if (kind === 'updateSingleManpower') {
+      const nik = normalizeNikKey(p.mp && p.mp.nik) || String((p.mp && p.mp.nik) || '').trim();
+      return `mp_single:${nik}`;
+    }
+    return '';
+  }
+
+  function mergeQueuedPayloads(existingItem, nextPayload) {
+    const prevP = (existingItem && existingItem.payload) || {};
+    const nextP = nextPayload || {};
+    // Merge batch attendance entries by normalized NIK so earlier edits on the same date are preserved
+    if (Array.isArray(prevP.entries) && Array.isArray(nextP.entries)) {
+      const byNik = new Map();
+      prevP.entries.forEach((e) => {
+        if (!e) return;
+        const k = normalizeNikKey(e.nik) || String(e.nik || '').trim();
+        if (k) byNik.set(k, e);
+      });
+      nextP.entries.forEach((e) => {
+        if (!e) return;
+        const k = normalizeNikKey(e.nik) || String(e.nik || '').trim();
+        if (k) byNik.set(k, e);
+      });
+      return { ...prevP, ...nextP, entries: Array.from(byNik.values()) };
+    }
+    // Merge batch achievement records by normalized NIK
+    if (Array.isArray(prevP.records) && Array.isArray(nextP.records)) {
+      const byNik = new Map();
+      prevP.records.forEach((r) => {
+        if (!r) return;
+        const k = normalizeNikKey(r.nik) || String(r.nik || '').trim();
+        if (k) byNik.set(k, r);
+      });
+      nextP.records.forEach((r) => {
+        if (!r) return;
+        const k = normalizeNikKey(r.nik) || String(r.nik || '').trim();
+        if (k) byNik.set(k, r);
+      });
+      return { ...prevP, ...nextP, records: Array.from(byNik.values()) };
+    }
+    return nextP;
+  }
+
+  function enqueuePendingSyncItem(kind, target, payload) {
+    const queue = loadPendingSyncQueue();
+    const dedupeKey = buildOutboxDedupeKey(kind, target, payload);
+    const now = Date.now();
+    const existingIdx = dedupeKey ? queue.findIndex((it) => it && it.dedupeKey === dedupeKey) : -1;
+
+    if (existingIdx >= 0) {
+      const existing = queue[existingIdx];
+      const mergedItem = {
+        ...existing,
+        kind,
+        target: target || existing.target || '',
+        payload: existing.kind === kind ? mergeQueuedPayloads(existing, payload) : payload,
+        updatedAt: now,
+        attempts: 0,
+        nextRetryAt: 0,
+        lastError: ''
+      };
+      queue[existingIdx] = mergedItem;
+      savePendingSyncQueue(queue);
+      return mergedItem;
+    }
+
+    const item = {
+      id: `q_${now}_${Math.random().toString(36).slice(2, 8)}`,
+      kind,
+      target: target || '',
+      dedupeKey,
+      payload: payload || {},
+      createdAt: now,
+      updatedAt: now,
+      attempts: 0,
+      nextRetryAt: 0,
+      lastError: ''
+    };
+    queue.push(item);
+    savePendingSyncQueue(queue);
+    return item;
+  }
+
+  function removePendingSyncItem(itemId) {
+    if (!itemId) return;
+    const queue = loadPendingSyncQueue();
+    const next = queue.filter((it) => it && it.id !== itemId);
+    if (next.length !== queue.length) {
+      savePendingSyncQueue(next);
+    }
+  }
+
+  function markPendingSyncItemFailed(itemId, errMsg) {
+    if (!itemId) return;
+    const queue = loadPendingSyncQueue();
+    let updatedItem = null;
+    const next = queue.map((it) => {
+      if (!it || it.id !== itemId) return it;
+      const attempts = Number(it.attempts || 0) + 1;
+      const delay = OUTBOX_RETRY_DELAYS_MS[Math.min(attempts - 1, OUTBOX_RETRY_DELAYS_MS.length - 1)];
+      updatedItem = {
+        ...it,
+        attempts,
+        nextRetryAt: Date.now() + delay,
+        lastError: String(errMsg || '').slice(0, 240)
+      };
+      return updatedItem;
+    });
+    savePendingSyncQueue(next);
+    scheduleOutboxRetryIfNeeded();
+    return updatedItem;
+  }
+
+  async function dispatchOutboxItem(item) {
+    const sb = getSupabaseSync();
+    if (!sb) {
+      return { ok: false, error: 'Klien Supabase belum termuat.' };
+    }
+    if (typeof sb.isSupabaseConfigured === 'function' && !sb.isSupabaseConfigured()) {
+      return { ok: false, unconfigured: true, error: 'Supabase belum dikonfigurasi di config.js.' };
+    }
+
+    const p = item.payload || {};
+    if (item.kind === 'gsheetPost') {
+      if (typeof sb.executeMutation !== 'function') {
+        return { ok: false, error: 'executeMutation Supabase belum tersedia.' };
+      }
+      const res = await sb.executeMutation(item.target, p);
+      return { ok: true, data: res || {} };
+    }
+    if (item.kind === 'saveLineTarget') {
+      if (typeof sb.saveLineTarget !== 'function') {
+        return { ok: false, error: 'saveLineTarget Supabase belum tersedia.' };
+      }
+      const res = await sb.saveLineTarget(p.line, p.targetConfig, { updatedBy: p.updatedBy || 'Monitoring Line' });
+      return { ok: true, data: res || {} };
+    }
+    if (item.kind === 'upsertLineExclusion') {
+      if (typeof sb.upsertLineExclusion !== 'function') {
+        return { ok: false, error: 'upsertLineExclusion Supabase belum tersedia.' };
+      }
+      const res = await sb.upsertLineExclusion(p.line, p.scope, p.mpObj);
+      return { ok: true, data: res || {} };
+    }
+    if (item.kind === 'removeLineExclusion') {
+      if (typeof sb.removeLineExclusion !== 'function') {
+        return { ok: false, error: 'removeLineExclusion Supabase belum tersedia.' };
+      }
+      const res = await sb.removeLineExclusion(p.line, p.scope, p.mpObj);
+      return { ok: true, data: res || {} };
+    }
+    if (item.kind === 'updateSingleManpower') {
+      if (typeof sb.updateSingleManpowerAndSync !== 'function') {
+        return { ok: false, error: 'updateSingleManpowerAndSync Supabase belum tersedia.' };
+      }
+      const res = await sb.updateSingleManpowerAndSync(p.mp, p.pool || getMasterPool(), p.nikHistory || {});
+      return { ok: true, data: res || {} };
+    }
+    return { ok: true, data: {} };
+  }
+
+  function scheduleOutboxRetryIfNeeded() {
+    if (_outboxRetryTimer) {
+      clearTimeout(_outboxRetryTimer);
+      _outboxRetryTimer = null;
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    const queue = loadPendingSyncQueue();
+    if (queue.length === 0) return;
+
+    // Only auto-schedule items below MAX_OUTBOX_AUTO_ATTEMPTS to avoid infinite loops
+    const eligible = queue.filter((it) => Number(it.attempts || 0) < MAX_OUTBOX_AUTO_ATTEMPTS);
+    if (eligible.length === 0) return;
+
+    const now = Date.now();
+    const earliestNext = eligible.reduce((minTs, it) => {
+      const ts = Number(it.nextRetryAt || now);
+      return ts < minTs ? ts : minTs;
+    }, now + OUTBOX_RETRY_DELAYS_MS[0]);
+    const waitMs = Math.max(5000, Math.min(300000, earliestNext - now));
+
+    _outboxRetryTimer = setTimeout(() => {
+      _outboxRetryTimer = null;
+      flushPendingSyncQueue({ silent: true }).catch(() => {});
+    }, waitMs);
+  }
+
+  async function flushPendingSyncQueue(options) {
+    const opts = options || {};
+    if (_isFlushingSyncQueue) return { ok: true, skipped: true, remaining: getPendingSyncCount() };
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return { ok: false, offline: true, remaining: getPendingSyncCount() };
+    }
+    const initialQueue = loadPendingSyncQueue();
+    if (initialQueue.length === 0) {
+      return { ok: true, flushed: 0, remaining: 0 };
+    }
+
+    _isFlushingSyncQueue = true;
+    let flushedCount = 0;
+    let failedCount = 0;
+    const now = Date.now();
+
+    try {
+      for (let i = 0; i < initialQueue.length; i++) {
+        const item = initialQueue[i];
+        if (!item || !item.id) continue;
+        // Skip items still inside backoff unless forced (e.g., browser 'online' event or initial page open)
+        if (!opts.force && item.nextRetryAt && now < Number(item.nextRetryAt)) {
+          continue;
+        }
+        try {
+          const res = await dispatchOutboxItem(item);
+          if (res && res.ok) {
+            removePendingSyncItem(item.id);
+            flushedCount += 1;
+          } else {
+            failedCount += 1;
+            if (res && res.unconfigured) break;
+            markPendingSyncItemFailed(item.id, (res && res.error) || 'Gagal mengirim antrean.');
+            // Stop flushing rest on network error to avoid hammering offline endpoint
+            break;
+          }
+        } catch (err) {
+          failedCount += 1;
+          markPendingSyncItemFailed(item.id, err instanceof Error ? err.message : String(err));
+          break;
+        }
+      }
+    } finally {
+      _isFlushingSyncQueue = false;
+      const remaining = getPendingSyncCount();
+      if (remaining > 0) {
+        scheduleOutboxRetryIfNeeded();
+      }
+      if (flushedCount > 0 && !opts.silent) {
+        showToast(`${flushedCount} perubahan tertunda berhasil disinkronkan ke Supabase.`);
+      }
+    }
+
+    return { ok: failedCount === 0, flushed: flushedCount, failed: failedCount, remaining: getPendingSyncCount() };
+  }
+
+  function applyPendingQueueToAttendanceStore(line, year, month, store) {
+    const canon = canonicalLineName(line) || line;
+    const y = Number(year);
+    const m = Number(month);
+    const next = (store && typeof store === 'object') ? store : {};
+    const queue = loadPendingSyncQueue();
+    queue.forEach((item) => {
+      if (!item || item.kind !== 'gsheetPost') return;
+      const p = item.payload || {};
+      const isAtt = p.action === 'saveBatchAttendance' || p.altAction === 'saveAttendance' || item.target === 'abs';
+      if (!isAtt) return;
+      const itemLine = canonicalLineName(p.line || '') || p.line;
+      if (itemLine !== canon || Number(p.year) !== y || Number(p.month) !== m) return;
+      const day = Number(p.day);
+      if (!day || !Array.isArray(p.entries)) return;
+      p.entries.forEach((entry) => {
+        if (!entry || !entry.nik) return;
+        const nik = String(entry.nik).trim();
+        if (!next[nik]) next[nik] = {};
+        if (!entry.status) {
+          delete next[nik][day];
+        } else {
+          next[nik][day] = entry.status;
+        }
+      });
+    });
+    return next;
+  }
+
+  function applyPendingQueueToAchievementStore(line, year, month, store) {
+    const canon = canonicalLineName(line) || line;
+    const y = Number(year);
+    const m = Number(month);
+    const next = (store && typeof store === 'object') ? store : { OUTPUT: {}, WOS: {}, DOWNTIME: {}, STATUS: {} };
+    ['OUTPUT', 'WOS', 'DOWNTIME', 'STATUS'].forEach((k) => {
+      if (!next[k] || typeof next[k] !== 'object') next[k] = {};
+    });
+    const queue = loadPendingSyncQueue();
+    queue.forEach((item) => {
+      if (!item || item.kind !== 'gsheetPost') return;
+      const p = item.payload || {};
+      const isAch = p.action === 'saveBatchAchievements' || p.altAction === 'saveAchievements' || item.target === 'ach';
+      if (!isAch) return;
+      const itemLine = canonicalLineName(p.line || '') || p.line;
+      if (itemLine !== canon || Number(p.year) !== y || Number(p.month) !== m) return;
+      const day = Number(p.day);
+      if (!day || !Array.isArray(p.records)) return;
+      p.records.forEach((rec) => {
+        if (!rec || !rec.nik) return;
+        const nik = String(rec.nik).trim();
+        ['OUTPUT', 'WOS', 'DOWNTIME', 'STATUS'].forEach((k) => {
+          if (!next[k][nik]) next[k][nik] = {};
+        });
+        if (rec.status) {
+          next.STATUS[nik][day] = rec.status;
+          delete next.OUTPUT[nik][day];
+          delete next.WOS[nik][day];
+          delete next.DOWNTIME[nik][day];
+        } else {
+          delete next.STATUS[nik][day];
+          if (rec.output === '' || rec.output === null || rec.output === undefined) delete next.OUTPUT[nik][day];
+          else next.OUTPUT[nik][day] = Number(rec.output);
+          if (rec.wos === '' || rec.wos === null || rec.wos === undefined) delete next.WOS[nik][day];
+          else next.WOS[nik][day] = Number(rec.wos);
+          if (rec.downtime === '' || rec.downtime === null || rec.downtime === undefined) delete next.DOWNTIME[nik][day];
+          else next.DOWNTIME[nik][day] = Number(rec.downtime);
+        }
+      });
+    });
+    return next;
+  }
+
+  function ensureOutboxOnlineListener() {
+    if (_outboxOnlineListenerAttached) return;
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+    _outboxOnlineListenerAttached = true;
+    window.addEventListener('online', () => {
+      flushPendingSyncQueue({ force: true, silent: false }).catch(() => {});
+    });
+  }
+  ensureOutboxOnlineListener();
+
   let _supabaseWriteQueue = Promise.resolve();
 
   async function gsheetPost(target, payload, _fallbackUrl) {
+    const queuedItem = enqueuePendingSyncItem('gsheetPost', target, payload || {});
     return new Promise((resolve) => {
       _supabaseWriteQueue = _supabaseWriteQueue.then(async () => {
         try {
           const sb = getSupabaseSync();
           if (!sb || typeof sb.executeMutation !== 'function') {
-            resolve({ ok: false, error: 'Klien Supabase belum termuat.' });
+            markPendingSyncItemFailed(queuedItem.id, 'Klien Supabase belum termuat.');
+            resolve({ ok: false, queued: true, queueId: queuedItem.id, error: 'Klien Supabase belum termuat.' });
             return;
           }
-          const res = await sb.executeMutation(target, payload || {});
+          const res = await sb.executeMutation(target, queuedItem.payload || payload || {});
+          removePendingSyncItem(queuedItem.id);
           resolve({ ok: true, data: res || {} });
         } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const unconfigured = Boolean(err && err.unconfigured);
+          if (unconfigured) {
+            removePendingSyncItem(queuedItem.id);
+          } else {
+            markPendingSyncItemFailed(queuedItem.id, msg);
+          }
           resolve({
             ok: false,
-            unconfigured: Boolean(err && err.unconfigured),
-            error: err instanceof Error ? err.message : String(err)
+            queued: !unconfigured,
+            queueId: unconfigured ? '' : queuedItem.id,
+            unconfigured,
+            error: msg
           });
         }
       }).catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        markPendingSyncItemFailed(queuedItem.id, msg);
         resolve({
           ok: false,
-          error: err instanceof Error ? err.message : String(err)
+          queued: true,
+          queueId: queuedItem.id,
+          error: msg
         });
       });
     });
@@ -1456,7 +1843,12 @@
       if (!map || typeof map !== 'object') return null;
       const canon = line ? (canonicalLineName(line) || line) : '__GLOBAL__';
       const hit = map[canon] || map.__GLOBAL__;
+      const now = Date.now();
       if (hit && Number(hit.year) >= 2020 && Number(hit.month) >= 1 && Number(hit.month) <= 12) {
+        const expiresAt = Number(hit.expiresAt) || (hit.updatedAt ? (Date.parse(hit.updatedAt) + CACHE_TTL_MS) : (now + CACHE_TTL_MS));
+        if (Number.isFinite(expiresAt) && now > expiresAt) {
+          return null;
+        }
         return { year: Number(hit.year), month: Number(hit.month), updatedAt: hit.updatedAt || '' };
       }
     } catch (_e) { /* ignore */ }
@@ -1470,7 +1862,8 @@
     try {
       const raw = safeGetItem(GSHEET_ACTIVE_MONTH_KEY);
       const map = raw ? JSON.parse(raw) : {};
-      const entry = { year: y, month: m, updatedAt: new Date().toISOString() };
+      const now = Date.now();
+      const entry = { year: y, month: m, updatedAt: new Date(now).toISOString(), expiresAt: now + CACHE_TTL_MS };
       if (line) {
         map[canonicalLineName(line) || line] = entry;
       }
@@ -1493,7 +1886,10 @@
     if (!sb || typeof sb.fetchMasterManpower !== 'function') {
       throw new Error('Klien Supabase belum termuat.');
     }
-    const rawList = await sb.fetchMasterManpower();
+    const [rawList] = await Promise.all([
+      sb.fetchMasterManpower(),
+      syncLineExclusionsFromCloud().catch(() => null)
+    ]);
     const cleaned = (Array.isArray(rawList) ? rawList : []).map(normalizeMpRecord).filter(m => m.nik);
     if (cleaned.length > 0) {
       return saveMasterPool(cleaned);
@@ -1661,6 +2057,7 @@
       if (!nik || !parsed[rawNik]) return;
       next[nik] = { ...parsed[rawNik] };
     });
+    applyPendingQueueToAttendanceStore(canon, year, month, next);
     saveMonthStore('attendance', canon, year, month, next);
     return next;
   }
@@ -1677,6 +2074,7 @@
         next[metric][nik] = { ...(next[metric][nik] || {}), ...parsed[metric][rawNik] };
       });
     });
+    applyPendingQueueToAchievementStore(canon, year, month, next);
     saveMonthStore('achievements', canon, year, month, next);
     return next;
   }
@@ -1715,7 +2113,21 @@
     try {
       const raw = safeGetItem(MASTER_POOL_KEY);
       if (raw) {
-        const arr = JSON.parse(raw);
+        const parsed = JSON.parse(raw);
+        let arr = null;
+        if (Array.isArray(parsed)) {
+          arr = parsed;
+        } else if (parsed && typeof parsed === 'object' && Array.isArray(parsed.data)) {
+          const meta = parsed.__ttlMeta || parsed.__meta;
+          const now = Date.now();
+          const expiresAt = meta && Number(meta.expiresAt) ? Number(meta.expiresAt) : (now + CACHE_TTL_MS);
+          if (now <= expiresAt) {
+            arr = parsed.data;
+          } else {
+            safeRemoveItem(MASTER_POOL_KEY);
+            return [];
+          }
+        }
         if (Array.isArray(arr)) {
           const norm = arr.map(normalizeMpRecord);
           // If real GSheets MPs exist, exclude lingering demo MPs
@@ -1736,7 +2148,15 @@
     }
     syncIdentities(normalized);
     try {
-      safeSetItem(MASTER_POOL_KEY, JSON.stringify(normalized));
+      const now = Date.now();
+      const envelope = {
+        __ttlMeta: {
+          savedAt: new Date(now).toISOString(),
+          expiresAt: now + CACHE_TTL_MS
+        },
+        data: normalized
+      };
+      safeSetItem(MASTER_POOL_KEY, JSON.stringify(envelope));
     } catch (e) { /* ignore */ }
     return normalized;
   }
@@ -1798,26 +2218,115 @@
     return norm;
   }
 
-  /* ================= INDEPENDENT PER-MODULE MP EXCLUSIONS ================= */
+  /* ================= INDEPENDENT PER-MODULE MP EXCLUSIONS (LOCAL + SUPABASE CLOUD) ================= */
+  const PERSISTED_EXCL_LS_KEY = 'persisted_line_exclusions_v1';
+  const PERSISTED_EXCL_TS_LS_KEY = 'persisted_line_excl_ts_v1';
+  let _lastLocalExclMutationAt = 0;
+
+  function markLocalExclMutation() {
+    const now = Date.now();
+    _lastLocalExclMutationAt = now;
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(PERSISTED_EXCL_TS_LS_KEY, String(now));
+      }
+    } catch (_e) { /* ignore */ }
+  }
+
+  function isWithinLocalExclSettleWindow() {
+    let lastTs = _lastLocalExclMutationAt || 0;
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        const stored = Number(window.localStorage.getItem(PERSISTED_EXCL_TS_LS_KEY) || 0);
+        if (stored > lastTs) lastTs = stored;
+      }
+    } catch (_e) { /* ignore */ }
+    return (Date.now() - lastTs) < 6000;
+  }
+
   function excludedModuleKey(line, mod) {
     const canon = canonicalLineName(line) || line;
     return `mp_excluded_${mod === 'ach' ? 'ach' : 'abs'}_${canon}`;
   }
 
-  function getExcludedMpKeys(line, mod) {
+  function readPersistedExclusionsMap() {
     try {
-      const raw = safeGetItem(excludedModuleKey(line, mod));
-      if (raw) {
-        const arr = JSON.parse(raw);
-        if (Array.isArray(arr)) return new Set(arr.map(x => String(x || '').trim()).filter(Boolean));
+      if (typeof window !== 'undefined' && window.localStorage) {
+        const raw = window.localStorage.getItem(PERSISTED_EXCL_LS_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object') return parsed;
+        }
       }
     } catch (_e) { /* ignore */ }
-    return new Set();
+    return {};
+  }
+
+  function writePersistedExclusionsMap(mapObj) {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(PERSISTED_EXCL_LS_KEY, JSON.stringify(mapObj || {}));
+      }
+    } catch (_e) { /* ignore */ }
+  }
+
+  function getExcludedMpKeys(line, mod) {
+    const canon = canonicalLineName(line) || line;
+    const m = mod === 'ach' ? 'ach' : 'abs';
+    const result = new Set();
+
+    try {
+      const raw = safeGetItem(excludedModuleKey(canon, m));
+      if (raw) {
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) {
+          arr.forEach(x => {
+            const s = String(x || '').trim();
+            if (s) result.add(s);
+          });
+        }
+      }
+    } catch (_e) { /* ignore */ }
+
+    try {
+      const lsMap = readPersistedExclusionsMap();
+      const lsArr = lsMap && lsMap[canon] && Array.isArray(lsMap[canon][m]) ? lsMap[canon][m] : [];
+      lsArr.forEach(x => {
+        const s = String(x || '').trim();
+        if (s) result.add(s);
+      });
+    } catch (_e) { /* ignore */ }
+
+    // Any MP with an active orphan alert removed from this line MUST stay excluded from both Absensi & Achievements
+    try {
+      const orphans = loadOrphanMpAlerts();
+      orphans.forEach(al => {
+        if (!al || !al.nik) return;
+        const alLine = canonicalLineName(al.removedFromLine) || al.removedFromLine;
+        if (alLine === canon) {
+          result.add(al.nik);
+          const norm = normalizeNikKey(al.nik);
+          if (norm) result.add(norm);
+          if (al.mpId) result.add(String(al.mpId).trim());
+        }
+      });
+    } catch (_e) { /* ignore */ }
+
+    return result;
   }
 
   function saveExcludedMpKeys(line, mod, set) {
+    const canon = canonicalLineName(line) || line;
+    const m = mod === 'ach' ? 'ach' : 'abs';
+    const arr = Array.from(set || []).map(x => String(x || '').trim()).filter(Boolean);
     try {
-      safeSetItem(excludedModuleKey(line, mod), JSON.stringify(Array.from(set)));
+      safeSetItem(excludedModuleKey(canon, m), JSON.stringify(arr));
+    } catch (_e) { /* ignore */ }
+    try {
+      const lsMap = readPersistedExclusionsMap();
+      if (!lsMap[canon] || typeof lsMap[canon] !== 'object') lsMap[canon] = { abs: [], ach: [] };
+      lsMap[canon][m] = arr;
+      writePersistedExclusionsMap(lsMap);
     } catch (_e) { /* ignore */ }
   }
 
@@ -1833,34 +2342,174 @@
     return false;
   }
 
-  function excludeMpFromModule(line, scope, nikOrMp) {
+  function excludeMpFromModule(line, scope, nikOrMp, options) {
     const canon = canonicalLineName(line) || line;
     const mods = scope === 'both' ? ['abs', 'ach'] : [scope === 'ach' ? 'ach' : 'abs'];
     const mpObj = (nikOrMp && typeof nikOrMp === 'object') ? nikOrMp : { nik: String(nikOrMp || '').trim() };
     const info = getIdentityInfo(mpObj);
     const keysToAdd = new Set([mpObj.nik, normalizeNikKey(mpObj.nik), info.mpId, ...(info.allNiks || [])].filter(Boolean));
+    (info.allNiks || []).forEach(n => {
+      const sn = normalizeNikKey(n);
+      if (sn) keysToAdd.add(sn);
+    });
 
+    markLocalExclMutation();
     mods.forEach(mod => {
       const set = getExcludedMpKeys(canon, mod);
       keysToAdd.forEach(k => set.add(k));
       saveExcludedMpKeys(canon, mod, set);
     });
+
+    if (!(options && options.localOnly)) {
+      const sb = getSupabaseSync();
+      if (sb && typeof sb.upsertLineExclusion === 'function' && mpObj.nik) {
+        const cleanMp = { ...mpObj, mpId: info.mpId || mpObj.mpId || mpObj.nik };
+        const qItem = enqueuePendingSyncItem('upsertLineExclusion', 'excl', { line: canon, scope, mpObj: cleanMp });
+        return sb.upsertLineExclusion(canon, scope, cleanMp)
+          .then((res) => {
+            removePendingSyncItem(qItem.id);
+            return res;
+          })
+          .catch((err) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            markPendingSyncItemFailed(qItem.id, msg);
+            return { ok: false, queued: true, error: msg };
+          });
+      }
+    }
+    return Promise.resolve({ ok: true });
   }
 
-  function unexcludeMpFromModule(line, scope, nikOrMp) {
+  function unexcludeMpFromModule(line, scope, nikOrMp, options) {
     const canon = canonicalLineName(line) || line;
     const mods = scope === 'both' ? ['abs', 'ach'] : [scope === 'ach' ? 'ach' : 'abs'];
     const mpObj = (nikOrMp && typeof nikOrMp === 'object') ? nikOrMp : { nik: String(nikOrMp || '').trim() };
     const info = getIdentityInfo(mpObj);
     const keysToRemove = new Set([mpObj.nik, normalizeNikKey(mpObj.nik), info.mpId, ...(info.allNiks || [])].filter(Boolean));
-    (info.allNiks || []).forEach(n => keysToRemove.add(normalizeNikKey(n)));
+    (info.allNiks || []).forEach(n => {
+      const sn = normalizeNikKey(n);
+      if (sn) keysToRemove.add(sn);
+    });
 
+    markLocalExclMutation();
     mods.forEach(mod => {
-      const set = getExcludedMpKeys(canon, mod);
+      const set = new Set();
+      try {
+        const raw = safeGetItem(excludedModuleKey(canon, mod));
+        if (raw) (JSON.parse(raw) || []).forEach(k => { if (k) set.add(String(k).trim()); });
+      } catch (_e) { /* ignore */ }
+      try {
+        const lsMap = readPersistedExclusionsMap();
+        const lsArr = lsMap && lsMap[canon] && Array.isArray(lsMap[canon][mod]) ? lsMap[canon][mod] : [];
+        lsArr.forEach(k => { if (k) set.add(String(k).trim()); });
+      } catch (_e) { /* ignore */ }
       let changed = false;
       keysToRemove.forEach(k => { if (set.delete(k)) changed = true; });
-      if (changed) saveExcludedMpKeys(canon, mod, set);
+      if (changed || set.size === 0) saveExcludedMpKeys(canon, mod, set);
     });
+
+    if (!(options && options.localOnly)) {
+      const sb = getSupabaseSync();
+      if (sb && typeof sb.removeLineExclusion === 'function' && mpObj.nik) {
+        const cleanMp = { ...mpObj, allNiks: info.allNiks || [] };
+        const qItem = enqueuePendingSyncItem('removeLineExclusion', 'excl', { line: canon, scope, mpObj: cleanMp });
+        return sb.removeLineExclusion(canon, scope, cleanMp)
+          .then((res) => {
+            removePendingSyncItem(qItem.id);
+            return res;
+          })
+          .catch((err) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            markPendingSyncItemFailed(qItem.id, msg);
+            return { ok: false, queued: true, error: msg };
+          });
+      }
+    }
+    return Promise.resolve({ ok: true });
+  }
+
+  async function syncLineExclusionsFromCloud() {
+    const sb = getSupabaseSync();
+    if (!sb) return { ok: false, changed: false };
+
+    // Avoid overwriting an in-flight local exclusion/unexclusion write during its 6-second settle window (shared across frames)
+    const recentlyMutated = isWithinLocalExclSettleWindow();
+
+    const [cloudExcl, cloudOrphans] = await Promise.all([
+      typeof sb.fetchLineExclusions === 'function' ? sb.fetchLineExclusions().catch(() => null) : Promise.resolve(null),
+      typeof sb.fetchOrphanMpAlerts === 'function' ? sb.fetchOrphanMpAlerts().catch(() => null) : Promise.resolve(null)
+    ]);
+
+    if (Array.isArray(cloudOrphans) && !recentlyMutated) {
+      saveOrphanMpAlerts(cloudOrphans);
+    }
+
+    if (!Array.isArray(cloudExcl) || recentlyMutated) {
+      return { ok: true, changed: false };
+    }
+
+    const prevMapJson = JSON.stringify(readPersistedExclusionsMap());
+    const nextByLine = {};
+    ALL_LINES.forEach(l => {
+      nextByLine[l] = { abs: new Set(), ach: new Set() };
+    });
+
+    cloudExcl.forEach(item => {
+      const canon = canonicalLineName(item.line) || item.line;
+      const mod = item.mod === 'ach' ? 'ach' : 'abs';
+      if (!canon || !item.nik) return;
+      if (!nextByLine[canon]) nextByLine[canon] = { abs: new Set(), ach: new Set() };
+      nextByLine[canon][mod].add(item.nik);
+      const norm = normalizeNikKey(item.nik);
+      if (norm) nextByLine[canon][mod].add(norm);
+      if (item.mpId) nextByLine[canon][mod].add(item.mpId);
+    });
+
+    // Also include active cloud orphan alerts so removed MPs stay excluded in their removedFromLine
+    (Array.isArray(cloudOrphans) ? cloudOrphans : loadOrphanMpAlerts()).forEach(al => {
+      const canon = canonicalLineName(al.removedFromLine) || al.removedFromLine;
+      if (!canon || !al.nik) return;
+      if (!nextByLine[canon]) nextByLine[canon] = { abs: new Set(), ach: new Set() };
+      ['abs', 'ach'].forEach(mod => {
+        nextByLine[canon][mod].add(al.nik);
+        const norm = normalizeNikKey(al.nik);
+        if (norm) nextByLine[canon][mod].add(norm);
+        if (al.mpId) nextByLine[canon][mod].add(al.mpId);
+      });
+    });
+
+    const plainMap = {};
+    Object.keys(nextByLine).forEach(line => {
+      const absArr = Array.from(nextByLine[line].abs).sort();
+      const achArr = Array.from(nextByLine[line].ach).sort();
+      plainMap[line] = { abs: absArr, ach: achArr };
+      try {
+        safeSetItem(excludedModuleKey(line, 'abs'), JSON.stringify(absArr));
+        safeSetItem(excludedModuleKey(line, 'ach'), JSON.stringify(achArr));
+      } catch (_e) { /* ignore */ }
+    });
+    writePersistedExclusionsMap(plainMap);
+
+    const nextMapJson = JSON.stringify(plainMap);
+    const changed = nextMapJson !== prevMapJson;
+
+    // Immediately filter any cached line rosters so excluded MPs vanish without waiting for master change
+    if (changed) {
+      ALL_LINES.forEach(line => {
+        const exAbs = getExcludedMpKeys(line, 'abs');
+        const exAch = getExcludedMpKeys(line, 'ach');
+        if (exAbs.size > 0 && safeGetItem(`line_mp_abs_${line}`)) {
+          const curAbs = loadLineRoster(line);
+          saveLineRoster(line, curAbs.filter(m => !isMpExcludedFromModule(exAbs, m)));
+        }
+        if (exAch.size > 0 && safeGetItem(`line_mp_ach_${line}`)) {
+          const curAch = loadAchievementLineRoster(line);
+          saveAchievementLineRoster(line, curAch.filter(m => !isMpExcludedFromModule(exAch, m)));
+        }
+      });
+    }
+
+    return { ok: true, changed };
   }
 
   function loadAchievementLineRoster(activeLine) {
@@ -2191,7 +2840,8 @@
 
     const [results, cloudTarget] = await Promise.all([
       Promise.all(tasks),
-      targetTask
+      targetTask,
+      syncLineExclusionsFromCloud().catch(() => null)
     ]);
     const masterList = masterIdx >= 0 && Array.isArray(results[masterIdx]) ? results[masterIdx] : existingMaster;
     const absRes = absIdx >= 0 ? results[absIdx] : null;
@@ -2705,6 +3355,8 @@
     });
 
     // Also auto-resolve orphan alerts whose MP moved to a new line in Master Pool or no longer exists
+    // Collect all changes first and emit at most ONE broadcastSyncSignal at the end to avoid sync storms
+    const resolvedOrphansBatch = [];
     try {
       const activeAlerts = loadOrphanMpAlerts();
       if (activeAlerts.length > 0) {
@@ -2717,12 +3369,14 @@
         activeAlerts.forEach(al => {
           const found = masterByNik.get(al.nik) || masterByNik.get(normalizeNikKey(al.nik));
           if (!found) {
-            void resolveOrphanMpAlert(al.nik, 'DELETED_FROM_MASTER');
+            resolveOrphanMpAlertLocalOnly(al.nik);
+            resolvedOrphansBatch.push({ nik: al.nik, resolvedToLine: 'DELETED_FROM_MASTER' });
           } else {
             const curLine = resolveMpCanonicalLine(found);
             if (curLine && al.removedFromLine && curLine !== canonicalLineName(al.removedFromLine)) {
               unexcludeMpFromModule(curLine, 'both', found);
-              void resolveOrphanMpAlert(al.nik, curLine);
+              resolveOrphanMpAlertLocalOnly(al.nik);
+              resolvedOrphansBatch.push({ nik: al.nik, resolvedToLine: curLine });
             }
           }
         });
@@ -2750,6 +3404,27 @@
         );
       saveAchievementLineRoster(line, sortedAch);
     });
+
+    if (resolvedOrphansBatch.length > 0) {
+      const sb = getSupabaseSync();
+      if (sb && typeof sb.resolveOrphanMpAlert === 'function') {
+        void Promise.allSettled(
+          resolvedOrphansBatch.map(item => sb.resolveOrphanMpAlert(item.nik, item.resolvedToLine))
+        );
+      }
+      const lastNik = resolvedOrphansBatch[resolvedOrphansBatch.length - 1].nik;
+      void broadcastSyncSignal({
+        triggeredBy: 'Update Status MP Tanpa Line',
+        totalMp: master.length,
+        changes: {
+          orphanAlertsChanged: true,
+          resolvedOrphanNik: lastNik,
+          resolvedOrphanNiks: resolvedOrphansBatch.map(item => item.nik)
+        },
+        orphanAlertsChanged: true,
+        resolvedOrphanNik: lastNik
+      }).catch(() => {});
+    }
 
     return summary;
   }
@@ -2937,13 +3612,20 @@
       saveAchievementLineRoster(canon, nextAch);
     }
 
-    // 3. Persist to Supabase & Google Sheets Database MP
+    // 3. Persist to Supabase & Google Sheets Database MP (with local outbox retry queue)
     const sb = getSupabaseSync();
     if (updatedMp && sb && typeof sb.updateSingleManpowerAndSync === 'function') {
+      const reg = loadIdentityRegistry();
+      const qItem = enqueuePendingSyncItem('updateSingleManpower', 'master', {
+        mp: updatedMp,
+        nikHistory: reg.byMpId || {}
+      });
       try {
-        const reg = loadIdentityRegistry();
         await sb.updateSingleManpowerAndSync(updatedMp, pool, reg.byMpId || {});
-      } catch (_e) { /* ignore transient error */ }
+        removePendingSyncItem(qItem.id);
+      } catch (err) {
+        markPendingSyncItemFailed(qItem.id, err instanceof Error ? err.message : String(err));
+      }
     }
 
     // 4. Broadcast realtime to Distribusi MP & all lines
@@ -3037,6 +3719,8 @@
       line: canonicalLineName(opts.line || (global.APP_CONFIG && global.APP_CONFIG.line) || '') || '',
       listeners: new Set([onSyncUpdate]),
       timerId: null,
+      realtimeDebounceId: null,
+      pendingRealtimeHints: new Set(),
       running: false,
       stopped: false,
       cycleCount: 0,
@@ -3049,12 +3733,34 @@
       }
     };
 
-    const baseIntervalMs = Number(opts.intervalMs) || 12000;
+    const MIN_POLL_INTERVAL_MS = 120000; // 2 minutes minimum
+    const DEFAULT_POLL_INTERVAL_MS = 180000; // 3 minutes default
+    const REALTIME_DEBOUNCE_MS = 1500; // 1.5 seconds debounce for Realtime table hints
+    const baseIntervalMs = Math.max(MIN_POLL_INTERVAL_MS, Number(opts.intervalMs) || DEFAULT_POLL_INTERVAL_MS);
 
     function emitToListeners(detail) {
       ctrl.listeners.forEach(fn => {
         try { fn(detail); } catch (_e) { /* ignore */ }
       });
+    }
+
+    function scheduleRealtimePoll(kinds) {
+      if (ctrl.stopped) return;
+      if (Array.isArray(kinds) && kinds.length > 0) {
+        kinds.forEach(k => ctrl.pendingRealtimeHints.add(k));
+      } else {
+        ctrl.pendingRealtimeHints.add('orphan_alerts');
+      }
+      if (ctrl.realtimeDebounceId) clearTimeout(ctrl.realtimeDebounceId);
+      ctrl.realtimeDebounceId = setTimeout(() => {
+        ctrl.realtimeDebounceId = null;
+        if (ctrl.stopped) return;
+        const batch = Array.from(ctrl.pendingRealtimeHints);
+        ctrl.pendingRealtimeHints.clear();
+        if (batch.length > 0) {
+          runPollCycle(true, batch);
+        }
+      }, REALTIME_DEBOUNCE_MS);
     }
 
     async function runPollCycle(force, hintKinds) {
@@ -3068,22 +3774,29 @@
       }
 
       const nowMs = Date.now();
-      if (!force && nowMs - ctrl.lastProbeAt < 2500) return;
+      const hasHints = Array.isArray(hintKinds) && hintKinds.length > 0;
+      if (!force && nowMs - ctrl.lastProbeAt < 30000) return;
 
       ctrl.running = true;
       ctrl.lastProbeAt = nowMs;
       ctrl.cycleCount++;
 
-      const hints = Array.isArray(hintKinds) ? new Set(hintKinds) : null;
+      const hints = hasHints ? new Set(hintKinds) : null;
 
       try {
-        // Always check orphan alerts when hinted or periodically in master mode
+        // Check orphan alerts & cloud line exclusions only when hinted or during routine cycles
         let orphanAlertsChanged = false;
+        let exclusionsChanged = false;
         let orphanAlerts = null;
-        if ((hints && hints.has('orphan_alerts')) || ctrl.mode === 'master' || ctrl.cycleCount % 2 === 1) {
+        const shouldCheckExclusions = hints ? hints.has('orphan_alerts') : true;
+        if (shouldCheckExclusions) {
           try {
             const prevAlertsHash = fnv1aHash(JSON.stringify(loadOrphanMpAlerts()));
-            const latestAlerts = await syncOrphanMpAlertsFromCloud();
+            const exclRes = await syncLineExclusionsFromCloud();
+            if (exclRes && exclRes.changed) {
+              exclusionsChanged = true;
+            }
+            const latestAlerts = loadOrphanMpAlerts();
             const nextAlertsHash = fnv1aHash(JSON.stringify(latestAlerts));
             if (nextAlertsHash !== prevAlertsHash || (hints && hints.has('orphan_alerts'))) {
               orphanAlertsChanged = true;
@@ -3099,18 +3812,27 @@
           const m = active.month;
           const ymKey = `${canon}_${y}_${pad2(m)}`;
 
-          const shouldPullAbs = !hints || hints.has('attendance');
-          const shouldPullAch = !hints || hints.has('achievements');
-          const shouldPullMaster = !hints || hints.has('manpower') || getMasterPool().length === 0;
+          // When triggered by Realtime hints, ONLY pull tables explicitly hinted (never pull attendance/achievements on manpower/target/orphan events!)
+          const shouldPullAbs = hints ? hints.has('attendance') : true;
+          const shouldPullAch = hints ? hints.has('achievements') : true;
+          // Do NOT refetch Master MP on routine polls if masterPool is already populated in session
+          const masterAlreadyCached = getMasterPool().length > 0;
+          const shouldPullMaster = hints ? hints.has('manpower') : !masterAlreadyCached;
+          const shouldPullTarget = Boolean(hints && hints.has('line_targets'));
 
           let absRes = null;
           let achRes = null;
+          let targetConfig = null;
           const results = await Promise.allSettled([
             shouldPullAbs ? gsheetGet('abs', { action: 'getAttendance', year: y, month: m, line: canon }, DEFAULT_GSHEET_ABS_URL) : Promise.resolve(null),
-            shouldPullAch ? gsheetGet('ach', { action: 'getAchievements', year: y, month: m, line: canon }, DEFAULT_GSHEET_ACH_URL) : Promise.resolve(null)
+            shouldPullAch ? gsheetGet('ach', { action: 'getAchievements', year: y, month: m, line: canon }, DEFAULT_GSHEET_ACH_URL) : Promise.resolve(null),
+            shouldPullTarget && typeof fetchLineTargetFromCloud === 'function' ? fetchLineTargetFromCloud(canon) : Promise.resolve(null)
           ]);
           if (results[0].status === 'fulfilled') absRes = results[0].value;
           if (results[1].status === 'fulfilled') achRes = results[1].value;
+          if (results[2].status === 'fulfilled' && results[2].value && results[2].value.targetConfig) {
+            targetConfig = results[2].value.targetConfig;
+          }
 
           let masterChanged = false;
           let updatedMaster = null;
@@ -3159,31 +3881,43 @@
             }
           }
 
-          if (masterChanged || absChanged || achChanged || orphanAlertsChanged) {
+          if (exclusionsChanged && !masterChanged) {
+            const curPool = getMasterPool();
+            if (curPool.length > 0) {
+              reconcileLineRosterWithMaster(canon, curPool, [], { directOnly: false });
+              reconcileLineRosterWithMaster(canon, curPool, [], { directOnly: true });
+            }
+          }
+
+          if (masterChanged || exclusionsChanged || absChanged || achChanged || orphanAlertsChanged || Boolean(targetConfig)) {
             emitToListeners({
               id: `CLOUD_${Date.now()}`,
               source: 'smart-cloud-sync',
               line: canon,
               year: y,
               month: m,
-              masterChanged,
+              masterChanged: masterChanged || exclusionsChanged,
+              exclusionsChanged,
               absChanged,
               achChanged,
               orphanAlertsChanged,
               orphanAlerts,
-              masterPool: updatedMaster,
+              targetConfig,
+              masterPool: updatedMaster || (exclusionsChanged ? getMasterPool() : null),
               attendanceStore: parsedAbs,
               achievementStore: parsedAch
             });
           }
           ctrl.backoffMs = 0;
         } else {
-          // Master pool refresh (GSheet Database MP -> Supabase -> App live)
-          const prevHash = fnv1aHash(JSON.stringify(getMasterPool()));
+          // Master pool refresh: ONLY pull Master MP when empty in session or explicitly hinted by Realtime 'manpower'
+          const currentPool = getMasterPool();
+          const prevHash = fnv1aHash(JSON.stringify(currentPool));
           ctrl.hashes.master = prevHash;
           let masterChanged = false;
           let updatedMaster = null;
-          if (!hints || hints.has('manpower')) {
+          const shouldPullMaster = hints ? hints.has('manpower') : (currentPool.length === 0);
+          if (shouldPullMaster) {
             const pulled = await fetchMasterManpowerFromGsheets();
             const nextHash = fnv1aHash(JSON.stringify(pulled));
             if (pulled.length > 0 && nextHash !== prevHash) {
@@ -3193,11 +3927,12 @@
               try { validateAndMigrateAllLines(pulled); } catch (_e) { /* ignore */ }
             }
           }
-          if (masterChanged || orphanAlertsChanged) {
+          if (masterChanged || orphanAlertsChanged || exclusionsChanged) {
             emitToListeners({
               id: `CLOUD_MASTER_${Date.now()}`,
               source: 'smart-cloud-sync',
               masterChanged,
+              exclusionsChanged,
               orphanAlertsChanged,
               orphanAlerts,
               masterPool: updatedMaster
@@ -3206,7 +3941,7 @@
           ctrl.backoffMs = 0;
         }
       } catch (_err) {
-        ctrl.backoffMs = Math.min(45000, ctrl.backoffMs ? ctrl.backoffMs * 2 : baseIntervalMs);
+        ctrl.backoffMs = Math.min(600000, ctrl.backoffMs ? ctrl.backoffMs * 2 : baseIntervalMs);
       } finally {
         ctrl.running = false;
         scheduleNext();
@@ -3216,43 +3951,70 @@
     function scheduleNext() {
       if (ctrl.stopped) return;
       if (ctrl.timerId) clearTimeout(ctrl.timerId);
-      const delay = Math.max(10000, ctrl.backoffMs || baseIntervalMs);
+      const delay = Math.max(MIN_POLL_INTERVAL_MS, ctrl.backoffMs || baseIntervalMs);
       ctrl.timerId = setTimeout(() => runPollCycle(false), delay);
     }
 
-    // Subscribe to Supabase Realtime (postgres_changes) with automatic reconnect fallback
+    // Subscribe to lightweight Supabase Realtime tables only (manpower, mp_transfer_logs, line_targets)
     let realtimeSub = null;
     const sb = getSupabaseSync();
     if (sb && typeof sb.subscribeRealtimeTables === 'function') {
       realtimeSub = sb.subscribeRealtimeTables({
         line: ctrl.line,
+        debounceMs: REALTIME_DEBOUNCE_MS,
         onTableChange: (evt) => {
-          runPollCycle(true, evt && evt.kinds);
+          scheduleRealtimePoll(evt && evt.kinds);
         },
         onReconnect: () => {
-          runPollCycle(true);
+          scheduleRealtimePoll(['orphan_alerts']);
         }
       });
     }
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && (Date.now() - ctrl.lastProbeAt >= MIN_POLL_INTERVAL_MS)) {
+        runPollCycle(false);
+      }
+    };
+    const onOnline = () => {
+      flushPendingSyncQueue({ force: true, silent: true }).catch(() => {});
+      if (Date.now() - ctrl.lastProbeAt >= 30000) {
+        runPollCycle(false);
+      }
+    };
+    const onUnload = () => {
+      if (ctrl && typeof ctrl.stop === 'function') ctrl.stop();
+    };
 
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-      document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') {
-          runPollCycle(true);
-        }
-      });
+      document.addEventListener('visibilitychange', onVisibilityChange);
     }
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-      window.addEventListener('focus', () => runPollCycle(false));
-      window.addEventListener('online', () => runPollCycle(true));
+      window.addEventListener('online', onOnline);
+      window.addEventListener('beforeunload', onUnload);
+      window.addEventListener('pagehide', onUnload);
     }
 
-    ctrl.triggerNow = () => runPollCycle(true);
+    ctrl.triggerNow = (hintKinds) => runPollCycle(true, hintKinds);
     ctrl.stop = () => {
+      if (ctrl.stopped) return;
       ctrl.stopped = true;
       if (ctrl.timerId) clearTimeout(ctrl.timerId);
+      if (ctrl.realtimeDebounceId) clearTimeout(ctrl.realtimeDebounceId);
+      ctrl.pendingRealtimeHints.clear();
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('online', onOnline);
+        window.removeEventListener('beforeunload', onUnload);
+        window.removeEventListener('pagehide', onUnload);
+      }
       if (realtimeSub && typeof realtimeSub.stop === 'function') {
         realtimeSub.stop();
+      }
+      if (_smartCloudSyncCtrl === ctrl) {
+        _smartCloudSyncCtrl = null;
       }
     };
 
@@ -3292,14 +4054,14 @@
       }
     });
 
-    // 3. ALWAYS start Smart Cloud Sync (Supabase Realtime + periodic GSheet Master MP live pull)
+    // 3. Start Smart Cloud Sync (lightweight Supabase Realtime + low-frequency 3-minute polling)
     //    unless explicitly disabled or inside an embedded line child frame (whose parent line-app.js runs it)
     const allowCloudPoll = opts.forceCloudPoll || (!opts.disableCloudPoll && !isEmbeddedChild());
     if (allowCloudPoll) {
       startSmartCloudSync({
         mode: opts.mode,
         line: opts.line,
-        intervalMs: opts.intervalMs || 12000,
+        intervalMs: Math.max(120000, Number(opts.intervalMs) || 180000),
         onUpdate: (ev) => dispatch(ev)
       });
     }
@@ -3477,10 +4239,21 @@
     if (!pushToCloud || !sb || typeof sb.saveLineTarget !== 'function' || (typeof sb.isSupabaseConfigured === 'function' && !sb.isSupabaseConfigured())) {
       return { ok: true, localOnly: true, line: canon, targetConfig: normalized };
     }
-    const res = await sb.saveLineTarget(canon, normalized, {
-      updatedBy: (options && options.updatedBy) || 'Monitoring Line'
+    const updatedBy = (options && options.updatedBy) || 'Monitoring Line';
+    const qItem = enqueuePendingSyncItem('saveLineTarget', 'target', {
+      line: canon,
+      targetConfig: normalized,
+      updatedBy
     });
-    return { ok: true, localOnly: false, line: canon, targetConfig: { main: res.main, matrix: res.matrix }, version: res.version };
+    try {
+      const res = await sb.saveLineTarget(canon, normalized, { updatedBy });
+      removePendingSyncItem(qItem.id);
+      return { ok: true, localOnly: false, line: canon, targetConfig: { main: res.main, matrix: res.matrix }, version: res.version };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      markPendingSyncItemFailed(qItem.id, msg);
+      return { ok: false, queued: true, localOnly: true, line: canon, targetConfig: normalized, error: msg };
+    }
   }
 
   async function fetchLineTargetFromCloud(line, options) {
@@ -4089,6 +4862,11 @@
     getLineCode,
     gsheetGet,
     gsheetPost,
+    loadPendingSyncQueue,
+    getPendingSyncCount,
+    flushPendingSyncQueue,
+    applyPendingQueueToAttendanceStore,
+    applyPendingQueueToAchievementStore,
     isDemoNik,
     hasRealManpower,
     getActiveGsheetMonth,
@@ -4122,6 +4900,7 @@
     excludeMpFromModule,
     unexcludeMpFromModule,
     isMpExcludedFromModule,
+    syncLineExclusionsFromCloud,
     reconcileLineRosterWithMaster,
     reconcileAllLineRostersFromMaster,
     syncAllLinesFromGsheets,

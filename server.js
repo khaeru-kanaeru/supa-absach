@@ -1,9 +1,26 @@
 import express from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import ExcelJS from 'exceljs';
-import { jsPDF } from 'jspdf';
-import autoTable from 'jspdf-autotable';
+
+let _excelJsPromise = null;
+function getExcelJS() {
+  if (!_excelJsPromise) {
+    _excelJsPromise = import('exceljs').then((m) => m.default || m);
+  }
+  return _excelJsPromise;
+}
+
+let _pdfLibsPromise = null;
+function getPdfLibs() {
+  if (!_pdfLibsPromise) {
+    _pdfLibsPromise = Promise.all([import('jspdf'), import('jspdf-autotable')]).then(([jspdfMod, autoTableMod]) => ({
+      jsPDF: jspdfMod.jsPDF || jspdfMod.default?.jsPDF || jspdfMod.default,
+      autoTable: autoTableMod.default || autoTableMod.autoTable || autoTableMod
+    }));
+  }
+  return _pdfLibsPromise;
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -14,6 +31,10 @@ const HOST = '0.0.0.0';
 
 app.use(express.json({ limit: '12mb' }));
 
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, status: 'ready' });
+});
+
 // Lightweight in-memory SSE hub for realtime Distribusi MP sync across tabs & windows
 const syncClients = new Set();
 let lastSyncEvent = null;
@@ -22,6 +43,7 @@ app.get('/api/sync-events', (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
 
   res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, lastSyncEvent })}\n\n`);
@@ -233,14 +255,15 @@ app.get('/api/gsheet-proxy', async (req, res) => {
     const trimmed = String(text || '').replace(/^\uFEFF/, '').trimStart();
 
     if (trimmed.startsWith('<')) {
-      return res.status(502).json({
+      return res.status(500).json({
         ok: false,
         htmlError: true,
+        upstreamStatus: 502,
         error: 'Google Sheets / Apps Script mengembalikan halaman HTML (periksa izin akses Anyone / publikasi Web App).'
       });
     }
     if (!upstream.ok) {
-      return res.status(502).json({ ok: false, error: `Google Sheets mengembalikan HTTP ${upstream.status}` });
+      return res.status(500).json({ ok: false, upstreamStatus: upstream.status, error: `Google Sheets mengembalikan HTTP ${upstream.status}` });
     }
 
     res.setHeader('Cache-Control', 'no-store');
@@ -251,8 +274,9 @@ app.get('/api/gsheet-proxy', async (req, res) => {
     const parsed = JSON.parse(text);
     return res.json(parsed);
   } catch (err) {
-    return res.status(504).json({
+    return res.status(500).json({
       ok: false,
+      timeout: true,
       error: err instanceof Error ? err.message : 'Gagal menghubungi Google Sheets.'
     });
   }
@@ -274,9 +298,10 @@ app.post('/api/gsheet-proxy', async (req, res) => {
     const text = await upstream.text();
     const trimmed = String(text || '').replace(/^\uFEFF/, '').trimStart();
     if (trimmed.startsWith('<')) {
-      return res.status(502).json({
+      return res.status(500).json({
         ok: false,
         htmlError: true,
+        upstreamStatus: 502,
         target: resolved.kind,
         error: `Web App Google Sheets (${resolved.kind}) mengembalikan halaman HTML saat simpan backup.`
       });
@@ -288,8 +313,9 @@ app.post('/api/gsheet-proxy', async (req, res) => {
       return res.json({ ok: true, target: resolved.kind, raw: trimmed.slice(0, 500) });
     }
   } catch (err) {
-    return res.status(504).json({
+    return res.status(500).json({
       ok: false,
+      timeout: true,
       error: err instanceof Error ? err.message : 'Gagal mengirim backup ke Google Sheets.'
     });
   }
@@ -313,6 +339,7 @@ app.post('/api/export-resume-excel', async (req, res) => {
     const achievementDetail = Array.isArray(payload.achievementDetail) ? payload.achievementDetail : [];
     const dates = Array.isArray(payload.dates) ? payload.dates : [];
 
+    const ExcelJS = await getExcelJS();
     const wb = new ExcelJS.Workbook();
     wb.creator = 'Production Attendance & Achievement Monitoring';
     wb.created = new Date();
@@ -880,6 +907,7 @@ function extractExcelCellText(cell) {
 
 app.get('/api/download-mp-template', async (_req, res) => {
   try {
+    const ExcelJS = await getExcelJS();
     const wb = new ExcelJS.Workbook();
     wb.creator = 'Production Monitoring System';
     wb.created = new Date();
@@ -1006,6 +1034,7 @@ app.post('/api/parse-mp-excel', async (req, res) => {
       return res.status(400).json({ ok: false, error: 'Buffer file Excel tidak valid.' });
     }
 
+    const ExcelJS = await getExcelJS();
     const wb = new ExcelJS.Workbook();
     await wb.xlsx.load(buffer);
 
@@ -1038,7 +1067,7 @@ app.post('/api/parse-mp-excel', async (req, res) => {
 });
 
 /* ================= JSPDF RESUME REPORT EXPORT ================= */
-app.post('/api/export-resume-pdf', (req, res) => {
+app.post('/api/export-resume-pdf', async (req, res) => {
   try {
     const payload = req.body;
     if (!payload || typeof payload !== 'object') {
@@ -1054,6 +1083,7 @@ app.post('/api/export-resume-pdf', (req, res) => {
     const absences = Array.isArray(payload.absences) ? payload.absences : [];
     const dates = Array.isArray(payload.dates) ? payload.dates : [];
 
+    const { jsPDF, autoTable } = await getPdfLibs();
     const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
     const pageW = doc.internal.pageSize.getWidth();
     const pageH = doc.internal.pageSize.getHeight();
@@ -1314,6 +1344,81 @@ const noCacheStaticOpts = {
   }
 };
 
+const CLIENT_BUNDLES = [
+  {
+    route: '/assets/js/firebase-sync.bundle.js',
+    entry: path.join(__dirname, 'src', 'firebase-sync.js'),
+    deps: [
+      path.join(__dirname, 'src', 'firebase-sync.js'),
+      path.join(__dirname, 'src', 'supabaseClient.js')
+    ],
+    outfile: path.join(__dirname, 'assets', 'js', 'firebase-sync.bundle.js')
+  },
+  {
+    route: '/assets/js/resume-charts.bundle.js',
+    entry: path.join(__dirname, 'src', 'resume-charts.jsx'),
+    deps: [path.join(__dirname, 'src', 'resume-charts.jsx')],
+    outfile: path.join(__dirname, 'assets', 'js', 'resume-charts.bundle.js')
+  }
+];
+
+const _bundleBuildInflight = new Map();
+
+function isBundleMissingOrStale(spec) {
+  try {
+    const outStat = fs.statSync(spec.outfile);
+    if (!outStat.isFile() || outStat.size < 100) return true;
+    for (const dep of spec.deps) {
+      try {
+        const depStat = fs.statSync(dep);
+        if (depStat.mtimeMs > outStat.mtimeMs) return true;
+      } catch (_e) { /* ignore missing optional dep */ }
+    }
+    return false;
+  } catch (_e) {
+    return true;
+  }
+}
+
+async function ensureBundleBuilt(spec) {
+  if (!isBundleMissingOrStale(spec)) return spec.outfile;
+  if (_bundleBuildInflight.has(spec.outfile)) {
+    return _bundleBuildInflight.get(spec.outfile);
+  }
+  const job = (async () => {
+    const esbuild = await import('esbuild');
+    fs.mkdirSync(path.dirname(spec.outfile), { recursive: true });
+    await esbuild.build({
+      entryPoints: [spec.entry],
+      bundle: true,
+      minify: true,
+      format: 'iife',
+      outfile: spec.outfile
+    });
+    return spec.outfile;
+  })().finally(() => {
+    _bundleBuildInflight.delete(spec.outfile);
+  });
+  _bundleBuildInflight.set(spec.outfile, job);
+  return job;
+}
+
+CLIENT_BUNDLES.forEach((spec) => {
+  app.get(spec.route, async (_req, res) => {
+    try {
+      await ensureBundleBuilt(spec);
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+      res.sendFile(spec.outfile);
+    } catch (err) {
+      console.error(`Failed to build ${spec.route}:`, err);
+      res.status(500).type('application/javascript').send(`console.error(${JSON.stringify('Gagal membangun bundle: ' + (err?.message || String(err)))});`);
+    }
+  });
+});
+
 app.get('/adm/leader.html', (_req, res) => {
   res.redirect(302, '/index.html');
 });
@@ -1347,11 +1452,45 @@ app.get('/line.html', (_req, res) => {
   res.sendFile(path.join(__dirname, 'line.html'));
 });
 
-app.use((_req, res) => {
+app.use((req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  if (req.path.startsWith('/api/')) {
+    return res.status(404).json({ ok: false, error: `Endpoint tidak ditemukan: ${req.path}` });
+  }
+  if (/\.(?:js|mjs|cjs|css|map|json|png|jpg|jpeg|gif|svg|ico|woff2?|ttf)$/i.test(req.path)) {
+    return res.status(404).type('text/plain').send(`Asset tidak ditemukan: ${req.path}`);
+  }
   res.status(404).sendFile(path.join(__dirname, 'index.html'));
 });
 
-app.listen(PORT, HOST, () => {
+const server = app.listen(PORT, () => {
   console.log(`Server listening on http://${HOST}:${PORT}`);
+  // Warm missing/stale client bundles in the background right after port bind
+  Promise.all(CLIENT_BUNDLES.map((spec) => ensureBundleBuilt(spec))).catch((err) => {
+    console.error('Background client bundle build warning:', err);
+  });
+});
+
+server.on('error', (err) => {
+  console.error('Server listen error:', err);
+  process.exit(1);
+});
+
+let shuttingDown = false;
+function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  for (const client of syncClients) {
+    try { client.end(); } catch (_e) { /* ignore */ }
+  }
+  syncClients.clear();
+  try { server.closeAllConnections?.(); } catch (_e) { /* ignore */ }
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 500).unref();
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('unhandledRejection', (err) => {
+  console.error('Unhandled promise rejection:', err);
 });

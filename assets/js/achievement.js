@@ -1072,6 +1072,9 @@
           });
         });
       }
+      if (typeof C.applyPendingQueueToAchievementStore === 'function') {
+        C.applyPendingQueueToAchievementStore(ACTIVE_LINE, y, m, cur);
+      }
       monthDataCache[mk] = cur;
       saveMonthData(y, m);
       return;
@@ -1084,6 +1087,9 @@
         cur[metric][nik] = { ...parsed[metric][rawNik] };
       });
     });
+    if (typeof C.applyPendingQueueToAchievementStore === 'function') {
+      C.applyPendingQueueToAchievementStore(ACTIVE_LINE, y, m, cur);
+    }
     monthDataCache[mk] = cur;
     saveMonthData(y, m);
   }
@@ -1118,41 +1124,70 @@
       });
   }
 
+  let _initialSyncInFlight = null;
+
   function syncFromGoogleSheetsMaster(showFeedback) {
-    const syncBtn = document.getElementById('btnSyncGsheets');
+    if (!showFeedback && _initialSyncInFlight) {
+      return _initialSyncInFlight;
+    }
+    const syncBtn = document.getElementById('btnForceRefreshLine') || document.getElementById('btnSyncGsheets');
+    const hasCachedMaster = Array.isArray(masterManpowerPool) && masterManpowerPool.length > 0;
+
     if (syncBtn) syncBtn.disabled = true;
 
-    C.fetchMasterManpowerFromGsheets()
-      .then(pulled => {
-        if (Array.isArray(pulled) && pulled.length > 0) {
-          masterManpowerPool = pulled;
-          initDefaultLineManpower([]);
-          populateSectionDropdowns();
-          renderTable();
-          renderTargetViews();
-          if (showFeedback) {
-            C.showToast(`Master MP GSheets termuat (${lineManpowerList.length} MP Line ${ACTIVE_LINE} / ${masterManpowerPool.length} total). Menarik data achievement dari Supabase...`);
-          }
+    const flushTask = (typeof C.flushPendingSyncQueue === 'function')
+      ? C.flushPendingSyncQueue({ force: true, silent: true }).catch(() => null)
+      : Promise.resolve(null);
+
+    const runMonthSync = () => {
+      // Single lightweight fetch for active month; max 1 fallback to latest active month if empty
+      return fetchAchievementsFromGoogleSheets(currentYear, currentMonth, false, true).then(() => {
+        const activeMk = getMonthKey(currentYear, currentMonth);
+        if (syncedAttMonths.has(activeMk)) {
+          return null;
         }
-        return Promise.all([
-          fetchAchievementsFromGoogleSheets(currentYear, currentMonth, false, true),
-          syncGatekeeperAttendanceMonth(currentYear, currentMonth)
-        ]);
-      })
-      .catch(err => {
-        if (err && err.htmlError) {
-          C.showToast(err.message);
-        } else if (showFeedback) {
-          C.showToast('Gagal mengambil Master MP dari Google Sheets. Menggunakan data tersimpan.');
-        }
-        return Promise.all([
-          fetchAchievementsFromGoogleSheets(currentYear, currentMonth, false, true),
-          syncGatekeeperAttendanceMonth(currentYear, currentMonth)
-        ]);
-      })
-      .finally(() => {
-        if (syncBtn) syncBtn.disabled = false;
+        return syncGatekeeperAttendanceMonth(currentYear, currentMonth);
       });
+    };
+
+    const runSync = flushTask.then(() => {
+      const masterTask = (!showFeedback && hasCachedMaster)
+        ? Promise.resolve(masterManpowerPool)
+        : C.fetchMasterManpowerFromGsheets();
+
+      return masterTask
+        .then(pulled => {
+          if (Array.isArray(pulled) && pulled.length > 0) {
+            masterManpowerPool = pulled;
+            initDefaultLineManpower([]);
+            populateSectionDropdowns();
+            renderTable();
+            renderTargetViews();
+            if (showFeedback) {
+              C.showToast(`Master MP termuat (${lineManpowerList.length} MP Line ${ACTIVE_LINE} / ${masterManpowerPool.length} total). Menarik data achievement dari Supabase...`);
+            }
+          }
+          return runMonthSync();
+        })
+        .catch(err => {
+          if (err && err.htmlError) {
+            C.showToast(err.message);
+          } else if (showFeedback) {
+            C.showToast('Gagal mengambil Master MP dari Supabase. Menggunakan data tersimpan.');
+          }
+          return runMonthSync();
+        });
+    }).finally(() => {
+      if (syncBtn) syncBtn.disabled = false;
+      if (_initialSyncInFlight === runSync) {
+        _initialSyncInFlight = null;
+      }
+    });
+
+    if (!showFeedback) {
+      _initialSyncInFlight = runSync;
+    }
+    return runSync;
   }
 
   function fetchAchievementsFromGoogleSheets(y, m, silent, autoDetectActiveMonth) {
@@ -1185,87 +1220,84 @@
           return result;
         }
 
-        // If requested month is empty on initial load, discover GSheets active month via no-date probe
+        // If requested month is empty on initial load, perform at most ONE fallback to latest active month in Supabase
         if (autoDetectActiveMonth) {
-          return Promise.all([
-            C.gsheetGet('abs', { action: 'getAttendance', line: ACTIVE_LINE }, C.DEFAULT_GSHEET_ABS_URL)
-              .then(r => C.parseAttendanceResponse(r))
-              .catch(() => ({ parsed: {}, activeNiks: [], totalEntries: 0, year: null, month: null })),
-            C.gsheetGet('ach', { action: 'getAchievements', line: ACTIVE_LINE }, SCRIPT_URL)
-              .then(r => C.parseAchievementResponse(r))
-              .catch(() => ({ parsed: { OUTPUT: {}, WOS: {}, DOWNTIME: {} }, activeNiks: [], totalEntries: 0, year: null, month: null }))
-          ]).then(([absFb, achFb]) => {
-            const targetY = absFb.year || achFb.year;
-            const targetM = absFb.month || achFb.month;
-
-            if (absFb.totalEntries > 0 && absFb.year && absFb.month) {
-              replaceParsedGatekeeperAttendance(absFb.year, absFb.month, absFb.parsed);
+          const applyDiscovered = (discoveredY, discoveredM, achData, hasAttEntries) => {
+            const prevLabel = `${C.MONTH_LABELS[m - 1]} ${y}`;
+            if (achData.totalEntries > 0) {
+              replaceParsedAchievements(discoveredY, discoveredM, achData.parsed);
             }
-
-            const applyDiscovered = (discoveredY, discoveredM, achData) => {
-              const prevLabel = `${C.MONTH_LABELS[m - 1]} ${y}`;
+            if (discoveredY && discoveredM) {
+              C.setActiveGsheetMonth(ACTIVE_LINE, discoveredY, discoveredM);
+            }
+            if (achData.activeNiks && achData.activeNiks.length > 0 && masterManpowerPool.length > 0) {
+              initDefaultLineManpower(achData.activeNiks);
+              populateSectionDropdowns();
+            }
+            if (discoveredY && discoveredM && (discoveredY !== currentYear || discoveredM !== currentMonth)) {
+              currentYear = discoveredY;
+              currentMonth = discoveredM;
+              pickerYear = currentYear;
+              updateMonthPickerLabel();
+              const daysInFb = new Date(currentYear, currentMonth, 0).getDate();
+              const ds = document.getElementById('dossierStartDate');
+              const de = document.getElementById('dossierEndDate');
+              if (ds) ds.value = `${currentYear}-${C.pad2(currentMonth)}-01`;
+              if (de) de.value = `${currentYear}-${C.pad2(currentMonth)}-${C.pad2(daysInFb)}`;
+              notifyParent({ type: 'monthChanged', module: 'ach', year: currentYear, month: currentMonth });
+            }
+            if (discoveredY && discoveredM && achData.totalEntries > 0) {
+              notifyParent({
+                type: 'achievementUpdated',
+                sourceModule: 'ach',
+                line: ACTIVE_LINE,
+                year: discoveredY,
+                month: discoveredM,
+                achievementStore: getMonthData(discoveredY, discoveredM),
+                silentSync: true
+              });
+            }
+            if (!silent) {
+              pendingGridEntrance = true;
+              renderTable();
+              renderTargetViews();
+              if (activeView === 'charts') renderDashboardCharts();
+              if (activeView === 'dossier') renderDossierTable();
               if (achData.totalEntries > 0) {
-                replaceParsedAchievements(discoveredY, discoveredM, achData.parsed);
+                C.showToast(`Data ${prevLabel} kosong — menampilkan bulan aktif Supabase (${C.MONTH_LABELS[currentMonth - 1]} ${currentYear}, ${achData.totalEntries} nilai).`);
+              } else if (hasAttEntries && discoveredY && discoveredM) {
+                C.showToast(`Menampilkan bulan aktif Supabase (${C.MONTH_LABELS[currentMonth - 1]} ${currentYear}) · Data Achievement Line ${ACTIVE_LINE} belum diisi.`);
               }
-              if (discoveredY && discoveredM) {
-                C.setActiveGsheetMonth(ACTIVE_LINE, discoveredY, discoveredM);
-              }
-              if (achData.activeNiks && achData.activeNiks.length > 0 && masterManpowerPool.length > 0) {
-                initDefaultLineManpower(achData.activeNiks);
-                populateSectionDropdowns();
-              }
-              if (discoveredY && discoveredM && (discoveredY !== currentYear || discoveredM !== currentMonth)) {
-                currentYear = discoveredY;
-                currentMonth = discoveredM;
-                pickerYear = currentYear;
-                updateMonthPickerLabel();
-                const daysInFb = new Date(currentYear, currentMonth, 0).getDate();
-                const ds = document.getElementById('dossierStartDate');
-                const de = document.getElementById('dossierEndDate');
-                if (ds) ds.value = `${currentYear}-${C.pad2(currentMonth)}-01`;
-                if (de) de.value = `${currentYear}-${C.pad2(currentMonth)}-${C.pad2(daysInFb)}`;
-                notifyParent({ type: 'monthChanged', module: 'ach', year: currentYear, month: currentMonth });
-              }
-              if (discoveredY && discoveredM && achData.totalEntries > 0) {
-                notifyParent({
-                  type: 'achievementUpdated',
-                  sourceModule: 'ach',
-                  line: ACTIVE_LINE,
-                  year: discoveredY,
-                  month: discoveredM,
-                  achievementStore: getMonthData(discoveredY, discoveredM),
-                  silentSync: true
-                });
-              }
-              if (!silent) {
-                pendingGridEntrance = true;
-                renderTable();
-                renderTargetViews();
-                if (activeView === 'charts') renderDashboardCharts();
-                if (activeView === 'dossier') renderDossierTable();
-                if (achData.totalEntries > 0) {
-                  C.showToast(`Data ${prevLabel} kosong — menampilkan bulan aktif Supabase (${C.MONTH_LABELS[currentMonth - 1]} ${currentYear}, ${achData.totalEntries} nilai).`);
-                } else if (absFb.totalEntries > 0 && discoveredY && discoveredM) {
-                  C.showToast(`Menampilkan bulan aktif Supabase (${C.MONTH_LABELS[currentMonth - 1]} ${currentYear}) · Data Achievement Line ${ACTIVE_LINE} belum diisi.`);
-                }
-              }
-              return achData;
-            };
+            }
+            return achData;
+          };
 
-            if (achFb.totalEntries > 0 && targetY && targetM) {
-              return applyDiscovered(targetY, targetM, achFb);
-            }
-            if (targetY && targetM && (targetY !== y || targetM !== m)) {
-              return C.gsheetGet('ach', { action: 'getAchievements', year: targetY, month: targetM, line: ACTIVE_LINE }, SCRIPT_URL)
-                .then(r => applyDiscovered(targetY, targetM, C.parseAchievementResponse(r, targetY, targetM)))
-                .catch(() => applyDiscovered(targetY, targetM, achFb));
-            }
-            if (validPayload) {
-              replaceParsedAchievements(y, m, { OUTPUT: {}, WOS: {}, DOWNTIME: {} });
-              if (!silent && y === currentYear && m === currentMonth) renderTable();
-            }
-            return result;
-          });
+          return C.gsheetGet('ach', { action: 'getAchievements', line: ACTIVE_LINE }, SCRIPT_URL)
+            .then(r => C.parseAchievementResponse(r))
+            .catch(() => ({ parsed: { OUTPUT: {}, WOS: {}, DOWNTIME: {} }, activeNiks: [], totalEntries: 0, year: null, month: null }))
+            .then(achFb => {
+              if (achFb.totalEntries > 0 && achFb.year && achFb.month) {
+                return applyDiscovered(achFb.year, achFb.month, achFb, false);
+              }
+              // Only if achievements table has no active month for this line, check latest attendance month once
+              return C.gsheetGet('abs', { action: 'getAttendance', line: ACTIVE_LINE }, C.DEFAULT_GSHEET_ABS_URL)
+                .then(r => C.parseAttendanceResponse(r))
+                .catch(() => ({ parsed: {}, activeNiks: [], totalEntries: 0, year: null, month: null }))
+                .then(absFb => {
+                  if (absFb.year && absFb.month) {
+                    syncedAttMonths.add(getMonthKey(absFb.year, absFb.month));
+                    if (absFb.totalEntries > 0) {
+                      replaceParsedGatekeeperAttendance(absFb.year, absFb.month, absFb.parsed);
+                      return applyDiscovered(absFb.year, absFb.month, achFb, true);
+                    }
+                  }
+                  if (validPayload) {
+                    replaceParsedAchievements(y, m, { OUTPUT: {}, WOS: {}, DOWNTIME: {} });
+                    if (!silent && y === currentYear && m === currentMonth) renderTable();
+                  }
+                  return result;
+                });
+            });
         } else if (validPayload) {
           replaceParsedAchievements(y, m, { OUTPUT: {}, WOS: {}, DOWNTIME: {} });
           notifyParent({
@@ -1306,12 +1338,16 @@
     }, SCRIPT_URL)
       .then(res => {
         if (res && res.ok === false) {
-          C.showToast(res.error || 'Gagal menyimpan achievement ke database Supabase.');
+          if (res.queued) {
+            C.showToast('Achievement tersimpan lokal & masuk antrean sinkronisasi — akan dikirim otomatis saat koneksi kembali.');
+          } else {
+            C.showToast(res.error || 'Gagal menyimpan achievement ke database Supabase.');
+          }
         }
       })
       .catch(err => {
         if (err && err.message) {
-          C.showToast(`Gagal menyimpan ke Supabase: ${err.message}`);
+          C.showToast(`Achievement tersimpan lokal & masuk antrean sinkronisasi (${err.message}).`);
         }
       });
   }
@@ -1842,8 +1878,10 @@
     try {
       const res = await syncTargetConfigToCloud(`Target Utama (${ACTIVE_LINE})`);
       document.getElementById('editTargetModal').classList.add('hidden');
-      if (res && res.localOnly) {
-        C.showToast('Target utama per section berhasil disimpan di sesi lokal.');
+      if (res && res.queued) {
+        C.showToast('Target utama tersimpan lokal & masuk antrean sinkronisasi — akan dikirim otomatis saat online.');
+      } else if (res && res.localOnly) {
+        C.showToast('Target utama per section berhasil disimpan di cache lokal.');
       } else {
         C.showToast(`Target utama Line ${ACTIVE_LINE} disimpan ke server & aktif di semua perangkat.`);
       }
@@ -1921,8 +1959,10 @@
     try {
       const res = await syncTargetConfigToCloud(`Matrix Target (${ACTIVE_LINE})`);
       document.getElementById('editMatrixModal').classList.add('hidden');
-      if (res && res.localOnly) {
-        C.showToast('Matrix % masa kerja berhasil disimpan di sesi lokal.');
+      if (res && res.queued) {
+        C.showToast('Matrix % masa kerja tersimpan lokal & masuk antrean sinkronisasi — akan dikirim otomatis saat online.');
+      } else if (res && res.localOnly) {
+        C.showToast('Matrix % masa kerja berhasil disimpan di cache lokal.');
       } else {
         C.showToast(`Matrix % masa kerja Line ${ACTIVE_LINE} disimpan ke server & aktif di semua perangkat.`);
       }
@@ -3326,7 +3366,9 @@
       const targetNorm = C.normalizeNikKey(targetNik);
       const mpObj = findMpByNik(lineManpowerList, targetNik) || findMpByNik(masterManpowerPool, targetNik);
       const isTarget = (m) => m && (m.nik === targetNik || (targetNorm && C.normalizeNikKey(m.nik) === targetNorm));
+      const mpName = (mpObj && mpObj.name) || targetNik;
 
+      // 1. Immediately exclude locally + persist to Supabase & update both Absensi + Achievements rosters
       C.excludeMpFromModule(ACTIVE_LINE, 'both', mpObj || targetNik);
       const curAbs = C.loadLineRoster(ACTIVE_LINE);
       const updatedAbs = curAbs.filter(m => !isTarget(m));
@@ -3346,7 +3388,14 @@
         masterPool: masterManpowerPool
       });
 
-      const mpName = (mpObj && mpObj.name) || targetNik;
+      // 2. Refresh UI immediately before awaiting background cloud notifications
+      cancelDeleteMp();
+      populateSectionDropdowns();
+      renderMpManagementList();
+      renderGdocsPoolList();
+      renderTable();
+      renderTargetViews();
+
       const otherLines = typeof C.findOtherActiveLinesForMp === 'function'
         ? C.findOtherActiveLinesForMp(mpObj || targetNik, ACTIVE_LINE)
         : [];
@@ -3364,12 +3413,6 @@
       } else {
         C.showToast(`${mpName} dikeluarkan dari Line ${ACTIVE_LINE} (Absensi & Achievements).`);
       }
-
-      cancelDeleteMp();
-      populateSectionDropdowns();
-      renderMpManagementList();
-      renderTable();
-      renderTargetViews();
     }
 
     async function executeMakeIndirect() {
@@ -3464,6 +3507,48 @@
 
     bindTableHoverPopovers();
 
+    let messageRenderTimer = null;
+    let pendingMsgFlags = { sections: false, targets: false, today: false, mpModal: false, reloadRoster: false, toastSilent: true };
+
+    function scheduleMessageRender(opts) {
+      if (opts) {
+        if (opts.sections) pendingMsgFlags.sections = true;
+        if (opts.targets) pendingMsgFlags.targets = true;
+        if (opts.today) pendingMsgFlags.today = true;
+        if (opts.mpModal) pendingMsgFlags.mpModal = true;
+        if (opts.reloadRoster) pendingMsgFlags.reloadRoster = true;
+        if (opts.toastSilent === false) pendingMsgFlags.toastSilent = false;
+      }
+      if (messageRenderTimer) clearTimeout(messageRenderTimer);
+      messageRenderTimer = setTimeout(() => {
+        messageRenderTimer = null;
+        const flags = pendingMsgFlags;
+        pendingMsgFlags = { sections: false, targets: false, today: false, mpModal: false, reloadRoster: false, toastSilent: true };
+        if (flags.reloadRoster) {
+          reloadFromUnifiedStorage(flags.toastSilent);
+          return;
+        }
+        if (flags.sections) populateSectionDropdowns();
+        renderTable();
+        if (flags.targets) renderTargetViews();
+        if (flags.today) refreshTodayBtn();
+        if (activeView === 'charts') renderDashboardCharts();
+        if (activeView === 'dossier') renderDossierTable();
+        const bulkModal = document.getElementById('bulkEditModal');
+        if (bulkModal && !bulkModal.classList.contains('hidden')) renderBulkEditTable();
+        const inputModal = document.getElementById('inputModal');
+        if (inputModal && !inputModal.classList.contains('hidden')) renderModalMpList();
+        if (flags.mpModal) {
+          const mpModal = document.getElementById('mpManagementModal');
+          if (mpModal && !mpModal.classList.contains('hidden')) {
+            renderMpManagementList();
+            renderGdocsPoolList();
+            renderNikHistoryTab();
+          }
+        }
+      }, 150);
+    }
+
     window.addEventListener('message', (e) => {
       if (e.origin && window.location.origin && window.location.origin !== 'null' && e.origin !== window.location.origin) {
         return;
@@ -3495,14 +3580,7 @@
           }
         }
         if (msg.playEntrance) pendingGridEntrance = true;
-        renderTable();
-        refreshTodayBtn();
-        if (activeView === 'charts') renderDashboardCharts();
-        if (activeView === 'dossier') renderDossierTable();
-        const bulkModal = document.getElementById('bulkEditModal');
-        if (bulkModal && !bulkModal.classList.contains('hidden')) renderBulkEditTable();
-        const inputModal = document.getElementById('inputModal');
-        if (inputModal && !inputModal.classList.contains('hidden')) renderModalMpList();
+        scheduleMessageRender({ today: true });
       } else if (msg.type === 'cloudDataUpdated') {
         if (Array.isArray(msg.masterPool) && msg.masterPool.length > 0) {
           C.saveMasterPool(msg.masterPool);
@@ -3522,24 +3600,14 @@
           C.saveMonthStore(STORE_PREFIX, ACTIVE_LINE, msg.year, msg.month, msg.achievementStore);
           delete monthDataCache[getMonthKey(msg.year, msg.month)];
         }
-        populateSectionDropdowns();
-        renderTable();
-        renderTargetViews();
-        if (activeView === 'charts') renderDashboardCharts();
-        if (activeView === 'dossier') renderDossierTable();
-        const bulkModal = document.getElementById('bulkEditModal');
-        if (bulkModal && !bulkModal.classList.contains('hidden')) renderBulkEditTable();
-        const inputModal = document.getElementById('inputModal');
-        if (inputModal && !inputModal.classList.contains('hidden')) renderModalMpList();
-        const mpModal = document.getElementById('mpManagementModal');
-        if (mpModal && !mpModal.classList.contains('hidden')) {
-          renderActiveMpList();
-          renderGdocsPoolList();
-          renderNikHistoryTab();
+        if (msg.targetConfig) {
+          applyCloudTargetConfig(msg.targetConfig, true);
         }
+        scheduleMessageRender({ sections: true, targets: true, mpModal: true });
       } else if (msg.type === 'targetConfigUpdated' && msg.targetConfig) {
         applyCloudTargetConfig(msg.targetConfig, true);
       } else if (msg.type === 'forceRefreshedFromCloud') {
+        if (messageRenderTimer) { clearTimeout(messageRenderTimer); messageRenderTimer = null; }
         monthDataCache = {};
         syncedAttMonths.clear();
         if (msg.targetConfig) {
@@ -3590,10 +3658,10 @@
       } else if (msg.type === 'refreshRoster') {
         const appliesToAch = !msg.scope || msg.scope === 'ach' || msg.scope === 'both';
         if (msg.excludedNik && appliesToAch) {
-          C.excludeMpFromModule(ACTIVE_LINE, 'ach', msg.excludedNik);
+          C.excludeMpFromModule(ACTIVE_LINE, 'ach', msg.excludedNik, { localOnly: true });
         }
         if (msg.addedNik && appliesToAch) {
-          C.unexcludeMpFromModule(ACTIVE_LINE, 'ach', msg.addedNik);
+          C.unexcludeMpFromModule(ACTIVE_LINE, 'ach', msg.addedNik, { localOnly: true });
         }
         if (Array.isArray(msg.masterPool) && msg.masterPool.length > 0) {
           C.saveMasterPool(msg.masterPool);
@@ -3604,7 +3672,7 @@
           } else if (Array.isArray(msg.lineRoster)) {
             C.saveLineRoster(ACTIVE_LINE, msg.lineRoster);
           }
-          reloadFromUnifiedStorage(Boolean(msg.silentSync));
+          scheduleMessageRender({ reloadRoster: true, toastSilent: Boolean(msg.silentSync) });
         }
       }
     });

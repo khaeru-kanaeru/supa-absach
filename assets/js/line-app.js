@@ -233,11 +233,20 @@
         return;
       }
 
+      // Ignore pure orphan-alert notification broadcasts that don't carry a master update
+      const changes = ev && ev.changes ? ev.changes : {};
+      const isOrphanOnlyEvent = Boolean(
+        (ev && (ev.orphanAlertsChanged || ev.orphanAlert || ev.resolvedOrphanNik)) ||
+        changes.orphanAlertsChanged || changes.orphanAlert || changes.resolvedOrphanNik
+      ) && !(Array.isArray(ev?.masterPool) && ev.masterPool.length > 0) && !changes.fullResync;
+      if (isOrphanOnlyEvent) return;
+
       if (Array.isArray(ev?.masterPool) && ev.masterPool.length > 0) {
         try { C.validateAndMigrateAllLines(ev.masterPool); } catch (_e) { /* ignore */ }
       }
       const rosterPayload = {
         type: 'refreshRoster',
+        silentSync: true,
         masterPool: Array.isArray(ev?.masterPool) && ev.masterPool.length > 0 ? ev.masterPool : C.getMasterPool(),
         lineRoster: C.loadLineRoster(canonLine),
         achRoster: C.loadAchievementLineRoster(canonLine)
@@ -310,13 +319,13 @@
         }
         if (msg.excludedNik) {
           if (msg.madeIndirectNik) {
-            C.excludeMpFromModule(canonLine, 'ach', msg.excludedNik);
+            C.excludeMpFromModule(canonLine, 'ach', msg.excludedNik, { localOnly: true });
           } else {
-            C.excludeMpFromModule(canonLine, scope, msg.excludedNik);
+            C.excludeMpFromModule(canonLine, scope, msg.excludedNik, { localOnly: true });
           }
         }
         if (msg.addedNik) {
-          C.unexcludeMpFromModule(canonLine, scope, msg.addedNik);
+          C.unexcludeMpFromModule(canonLine, scope, msg.addedNik, { localOnly: true });
         }
         if (Array.isArray(msg.lineRoster)) {
           C.saveLineRoster(canonLine, msg.lineRoster);
@@ -324,7 +333,7 @@
         if (Array.isArray(msg.achRoster)) {
           C.saveAchievementLineRoster(canonLine, msg.achRoster);
         }
-        const rosterPayload = { ...msg, type: 'refreshRoster' };
+        const rosterPayload = { ...msg, type: 'refreshRoster', silentSync: true };
         if (msg.sourceModule !== 'abs' && (scope === 'abs' || scope === 'both')) {
           postToFrame('abs', rosterPayload);
         }
@@ -332,11 +341,17 @@
           postToFrame('ach', rosterPayload);
         }
       } else if (msg.type === 'mpSyncSignal') {
+        const evChanges = (msg.event && msg.event.changes) || {};
+        const isOrphanOnly = Boolean(evChanges.orphanAlertsChanged || evChanges.orphanAlert || evChanges.resolvedOrphanNik) &&
+          !(Array.isArray(msg.masterPool) && msg.masterPool.length > 0) && !evChanges.fullResync;
+        if (isOrphanOnly) return;
+
         if (Array.isArray(msg.masterPool) && msg.masterPool.length > 0) {
           try { C.validateAndMigrateAllLines(msg.masterPool); } catch (_err) { /* ignore */ }
         }
         const rosterPayload = {
           type: 'refreshRoster',
+          silentSync: true,
           masterPool: Array.isArray(msg.masterPool) ? msg.masterPool : C.getMasterPool(),
           lineRoster: C.loadLineRoster(canonLine),
           achRoster: C.loadAchievementLineRoster(canonLine)
