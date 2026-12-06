@@ -17,8 +17,8 @@
 (function (global) {
   'use strict';
 
-  const SUPABASE_URL = "https://atgabmuutsuwxvvopvfe.supabase.co";
-  const SUPABASE_ANON_KEY = "sb_publishable_rOwS3mLTMXSRXDJxy-M2Rg_0WUmXUnl";
+  const SUPABASE_URL = "https://llegeantcdgqlibdqdgo.supabase.co";
+  const SUPABASE_ANON_KEY = "sb_publishable_MXd-AzEjNHEd0FUyxTIJ0Q_8Gm2zRbX";
 
   // Endpoint Google Apps Script Master MP & Absensi + Achievements (Backup GSheet)
   const GSHEET_MASTER_MP_URL = "https://script.google.com/macros/s/AKfycbxdIgLtZN8YZyozcQrZ481IbnfiwvW1XRXKzirxBdTYbbQpCnrukdRADEU8y0K3B3or9A/exec";

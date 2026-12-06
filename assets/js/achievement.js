@@ -361,6 +361,10 @@
         </div>
 
         <div class="toolbar-group toolbar-actions">
+          <button type="button" class="btn btn-secondary" id="btnOpenExportImg" title="Export Output Harian ke Gambar Vertikal">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>
+            <span>Export Gambar</span>
+          </button>
           <button type="button" class="btn btn-icon-only" id="btnExportCsv" title="Ekspor CSV" aria-label="Ekspor CSV">${C.ICONS.excel}</button>
           ${!IS_LEADER ? `
             <span class="toolbar-divider"></span>
@@ -1016,6 +1020,59 @@
               <button type="button" class="btn btn-primary" id="btnSaveManualNik">Tautkan</button>
             </div>
             <div id="nikHistoryListContainer"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- MODAL: EXPORT OUTPUT HARIAN KE GAMBAR -->
+      <div class="modal-backdrop hidden" id="exportImgModal">
+        <div class="modal-card" style="max-width:880px;">
+          <div class="modal-header">
+            <div>
+              <h2 class="modal-title">Export Output Harian ke Gambar</h2>
+              <p class="modal-subtitle">Otomatis 1 halaman penuh: Vertikal jika MP ringkas, atau Horizontal 2 kolom (dengan batas tengah) jika MP banyak agar tetap jelas terbaca</p>
+            </div>
+            <button type="button" class="modal-close" id="btnCloseExportImg" aria-label="Tutup">${C.ICONS.close}</button>
+          </div>
+
+          <div class="modal-controls" style="flex-wrap:wrap;gap:10px;align-items:end;justify-content:space-between;">
+            <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:end;">
+              <div class="field-col">
+                <label class="field-label" for="exportImgDate">Tanggal Output</label>
+                <input type="date" id="exportImgDate" class="ctrl-date">
+              </div>
+              <div class="field-col">
+                <label class="field-label" for="exportImgShift">Shift</label>
+                <select id="exportImgShift" class="ctrl-select">
+                  <option value="ALL">All Shift</option>
+                  <option value="Shift A">Shift A</option>
+                  <option value="Shift B">Shift B</option>
+                  ${IS_WIRE_COLLECT ? '' : '<option value="Non-shift">Non-shift</option>'}
+                </select>
+              </div>
+              <div class="field-col">
+                <label class="field-label" for="exportImgLayout">Orientasi</label>
+                <select id="exportImgLayout" class="ctrl-select">
+                  <option value="auto">Otomatis (1 Foto)</option>
+                  <option value="vertical">Vertikal (1 Kolom)</option>
+                  <option value="horizontal">Horizontal (2 Kolom)</option>
+                </select>
+              </div>
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#334155;cursor:pointer;padding-bottom:7px;user-select:none;">
+                <input type="checkbox" id="exportImgOnlyWithOutput" style="width:14px;height:14px;accent-color:#2563eb;">
+                <span>Hanya MP Output &gt; 0</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="modal-body custom-scroll" style="display:flex;flex-direction:column;align-items:center;gap:10px;background:#f1f5f9;padding:16px;max-height:66vh;">
+            <div id="exportImgStatusHint" style="font-size:12px;color:#475569;text-align:center;"></div>
+            <canvas id="exportImgPreviewCanvas" width="1080" height="1400" style="width:min(100%, 460px);height:auto;border-radius:14px;box-shadow:0 12px 32px rgba(15,23,42,0.18);background:#fff;border:1px solid #cbd5e1;flex-shrink:0;"></canvas>
+          </div>
+
+          <div class="modal-footer" style="justify-content:space-between;flex-wrap:wrap;gap:8px;">
+            <button type="button" class="btn btn-secondary" id="btnCopyExportImg">Salin Gambar</button>
+            <button type="button" class="btn btn-primary" id="btnDownloadExportImg">Unduh PNG</button>
           </div>
         </div>
       </div>
@@ -3159,6 +3216,1045 @@
     C.downloadBlob(blob, `Achievement_${ACTIVE_LINE}_${effectiveMetric}_${currentYear}_${C.pad2(currentMonth)}.csv`);
   }
 
+  /* ================= EXPORT OUTPUT HARIAN KE GAMBAR (ADAPTIF 1 HALAMAN) ================= */
+  const EXPORT_IMG_PORTRAIT_W = 1080;
+  const EXPORT_IMG_LANDSCAPE_W = 1980;
+  const EXPORT_IMG_AUTO_SPLIT_THRESHOLD = 22;
+  let exportImgState = {
+    dateStr: '',
+    shift: 'ALL',
+    layoutMode: 'auto', // 'auto' | 'vertical' | 'horizontal'
+    resolvedOrientation: 'vertical',
+    onlyWithOutput: false,
+    rows: [],
+    summary: null,
+    canvasWidth: EXPORT_IMG_PORTRAIT_W,
+    canvasHeight: 1360
+  };
+  const exportImgLoadedMonths = new Set();
+
+  function findBestDefaultExportDate() {
+    const today = new Date();
+    const daysInCur = new Date(currentYear, currentMonth, 0).getDate();
+    const isSameMonth = today.getFullYear() === currentYear && (today.getMonth() + 1) === currentMonth;
+    const activeMps = IS_WIRE_COLLECT ? WC_SHIFT_ROWS : lineManpowerList;
+
+    const dayHasOutput = (d) => activeMps.some(mp => {
+      const v = getMetricVal('OUTPUT', mp, currentYear, currentMonth, d);
+      return v !== undefined && v !== '' && Number(v) > 0;
+    });
+
+    if (isSameMonth && dayHasOutput(today.getDate())) {
+      return `${currentYear}-${C.pad2(currentMonth)}-${C.pad2(today.getDate())}`;
+    }
+    const maxDay = isSameMonth ? today.getDate() : daysInCur;
+    for (let d = maxDay; d >= 1; d--) {
+      if (dayHasOutput(d)) {
+        return `${currentYear}-${C.pad2(currentMonth)}-${C.pad2(d)}`;
+      }
+    }
+    if (isSameMonth) {
+      return `${currentYear}-${C.pad2(currentMonth)}-${C.pad2(today.getDate())}`;
+    }
+    return `${currentYear}-${C.pad2(currentMonth)}-${C.pad2(daysInCur)}`;
+  }
+
+  function computeMonthlyAttendanceForMp(mp, y, m) {
+    if (IS_WIRE_COLLECT) {
+      return { hadir: 0, effWorkDays: 0, attPct: null };
+    }
+    const daysInMonth = new Date(y, m, 0).getDate();
+    let hadir = 0;
+    let effWorkDays = 0;
+    for (let day = 1; day <= daysInMonth; day++) {
+      const st = C.getAttendanceStatusForMp(ACTIVE_LINE, mp, y, m, day);
+      if (st === 'H') {
+        hadir += 1;
+        effWorkDays += 1;
+      } else if (st === 'I' || st === 'S' || st === 'C' || st === 'A') {
+        effWorkDays += 1;
+      }
+    }
+    const attPct = effWorkDays > 0 ? Math.round((hadir / effWorkDays) * 1000) / 10 : null;
+    return { hadir, effWorkDays, attPct };
+  }
+
+  function formatIndoLongDate(y, m, d) {
+    const dayNames = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
+    const dt = new Date(y, m - 1, d);
+    const dayLabel = dayNames[dt.getDay()] || '';
+    const monthLabel = C.MONTH_LABELS[m - 1] || '';
+    return `${dayLabel}, ${C.pad2(d)} ${monthLabel} ${y}`;
+  }
+
+  function mapAttStatusShortLabel(st, isLibur) {
+    if (isLibur) return 'LIBUR';
+    if (st === 'S') return 'SAKIT';
+    if (st === 'I') return 'IZIN';
+    if (st === 'C') return 'CUTI';
+    if (st === 'A') return 'ALPHA';
+    if (st === 'OFF') return 'OFF';
+    if (st === 'LIBUR') return 'LIBUR';
+    if (st === 'H') return 'HADIR (0)';
+    return '-';
+  }
+
+  function getStatusToneByPct(pct) {
+    if (pct === null || pct === undefined || !Number.isFinite(pct)) return null;
+    if (pct >= 91) {
+      return {
+        rowTint: 'rgba(34, 197, 94, 0.08)',
+        cellBg: 'rgba(34, 197, 94, 0.22)',
+        cellBorder: 'rgba(22, 163, 74, 0.35)',
+        text: '#15803d'
+      };
+    }
+    if (pct >= 71) {
+      return {
+        rowTint: 'rgba(249, 115, 22, 0.09)',
+        cellBg: 'rgba(249, 115, 22, 0.22)',
+        cellBorder: 'rgba(234, 88, 12, 0.35)',
+        text: '#c2410c'
+      };
+    }
+    return {
+      rowTint: 'rgba(239, 68, 68, 0.09)',
+      cellBg: 'rgba(239, 68, 68, 0.22)',
+      cellBorder: 'rgba(220, 38, 38, 0.35)',
+      text: '#b91c1c'
+    };
+  }
+
+  function buildDailyOutputExportRows(y, m, d, shiftVal, onlyWithOutput) {
+    const baseList = IS_WIRE_COLLECT ? WC_SHIFT_ROWS : lineManpowerList;
+    const filteredMps = baseList.filter(mp => {
+      if (!mp) return false;
+      if (shiftVal === 'ALL') return true;
+      if (IS_WIRE_COLLECT) return mp.shift === shiftVal;
+      return C.matchesShiftFilter(mp.shift, shiftVal);
+    });
+
+    const rows = filteredMps.map(mp => {
+      const rawOut = getMetricVal('OUTPUT', mp, y, m, d);
+      const rawWos = getMetricVal('WOS', mp, y, m, d);
+      const rawDt = getMetricVal('DOWNTIME', mp, y, m, d);
+
+      const isLibur = isDayLibur(mp, y, m, d);
+      const hasOutput = !isLibur && rawOut !== undefined && rawOut !== '' && Number.isFinite(Number(rawOut));
+      const hasWos = !isLibur && rawWos !== undefined && rawWos !== '' && Number.isFinite(Number(rawWos));
+      const hasDt = !isLibur && rawDt !== undefined && rawDt !== '' && Number.isFinite(Number(rawDt));
+
+      const outputVal = hasOutput ? Number(rawOut) : 0;
+      const wosVal = hasWos ? Number(rawWos) : 0;
+      const dtVal = hasDt ? Number(rawDt) : 0;
+
+      const dayAttStatus = IS_WIRE_COLLECT ? 'H' : C.getAttendanceStatusForMp(ACTIVE_LINE, mp, y, m, d);
+      const tgt = getEffectiveTargetForMp(mp);
+      const effOutput = tgt && tgt.effOutput > 0 ? tgt.effOutput : 0;
+      const effWos = tgt && tgt.effWos > 0 ? tgt.effWos : 0;
+
+      const outPct = (hasOutput && effOutput > 0) ? (outputVal / effOutput) * 100 : null;
+      const wosPct = (hasWos && effWos > 0) ? (wosVal / effWos) * 100 : null;
+      const monthlyAtt = computeMonthlyAttendanceForMp(mp, y, m);
+
+      return {
+        nik: mp.nik || '',
+        name: mp.name || '-',
+        section: mp.section || '-',
+        shift: mp.shift || '-',
+        hasOutput,
+        output: outputVal,
+        outPct,
+        hasWos,
+        wos: wosVal,
+        wosPct,
+        hasDt,
+        downtime: dtVal,
+        isLibur,
+        dayAttStatus,
+        attHadir: monthlyAtt.hadir,
+        attWorkDays: monthlyAtt.effWorkDays,
+        attPct: monthlyAtt.attPct
+      };
+    });
+
+    const finalRows = onlyWithOutput
+      ? rows.filter(r => r.hasOutput && r.output > 0)
+      : rows;
+
+    // Sort purely by Output descending (largest at top), then WOS desc, then name
+    finalRows.sort((a, b) => {
+      const aActive = a.hasOutput && a.output > 0 ? 1 : 0;
+      const bActive = b.hasOutput && b.output > 0 ? 1 : 0;
+      if (bActive !== aActive) return bActive - aActive;
+      if (b.output !== a.output) return b.output - a.output;
+      const aHasOut = a.hasOutput ? 1 : 0;
+      const bHasOut = b.hasOutput ? 1 : 0;
+      if (bHasOut !== aHasOut) return bHasOut - aHasOut;
+      if (b.wos !== a.wos) return b.wos - a.wos;
+      return a.name.localeCompare(b.name);
+    });
+
+    let totalOutput = 0;
+    let totalWos = 0;
+    let totalDowntime = 0;
+    let activeMpCount = 0;
+    let attSum = 0;
+    let attCount = 0;
+
+    finalRows.forEach(r => {
+      if (r.hasOutput && r.output > 0) {
+        totalOutput += r.output;
+        activeMpCount += 1;
+      }
+      if (r.hasWos && r.wos > 0) totalWos += r.wos;
+      if (r.hasDt && r.downtime > 0) totalDowntime += r.downtime;
+      if (r.attPct !== null) {
+        attSum += r.attPct;
+        attCount += 1;
+      }
+    });
+
+    return {
+      rows: finalRows,
+      summary: {
+        totalMp: finalRows.length,
+        activeMpCount,
+        totalOutput,
+        totalWos,
+        totalDowntime,
+        avgAttendancePct: attCount > 0 ? Math.round((attSum / attCount) * 10) / 10 : null
+      }
+    };
+  }
+
+  function drawRoundedRectPath(ctx, x, y, w, h, r) {
+    const radius = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + radius, y);
+    ctx.arcTo(x + w, y, x + w, y + h, radius);
+    ctx.arcTo(x + w, y + h, x, y + h, radius);
+    ctx.arcTo(x, y + h, x, y, radius);
+    ctx.arcTo(x, y, x + w, y, radius);
+    ctx.closePath();
+  }
+
+  function truncateCanvasText(ctx, text, maxWidth) {
+    const str = String(text || '');
+    if (ctx.measureText(str).width <= maxWidth) return str;
+    const ell = '…';
+    let lo = 0;
+    let hi = str.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (ctx.measureText(str.slice(0, mid) + ell).width <= maxWidth) lo = mid;
+      else hi = mid - 1;
+    }
+    return str.slice(0, Math.max(0, lo)) + ell;
+  }
+
+  function formatCompactNumber(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return '-';
+    return Number.isInteger(n)
+      ? n.toLocaleString('id-ID')
+      : n.toLocaleString('id-ID', { maximumFractionDigits: 1 });
+  }
+
+  function resolveExportOrientation(rowCount, layoutMode) {
+    if (layoutMode === 'horizontal') return 'horizontal';
+    if (layoutMode === 'vertical') return 'vertical';
+    return rowCount > EXPORT_IMG_AUTO_SPLIT_THRESHOLD ? 'horizontal' : 'vertical';
+  }
+
+  function drawExportTablePanel(ctx, opts) {
+    const {
+      x, y, w, theadH, rowH, rows, startRank, totalSlots,
+      shiftFilter, fontSans, fontMono, compactCols
+    } = opts;
+
+    const slotCount = Math.max(rows.length, totalSlots || 0);
+    const panelH = theadH + (slotCount > 0 ? slotCount * rowH : 300);
+
+    drawRoundedRectPath(ctx, x, y, w, panelH, 18);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.save();
+    drawRoundedRectPath(ctx, x, y, w, panelH, 18);
+    ctx.clip();
+
+    // Column geometry proportional to w (1000px portrait vs 930px landscape half)
+    const wRank = compactCols ? 58 : 66;
+    const wOut = compactCols ? 136 : 146;
+    const wWos = compactCols ? 124 : 132;
+    const wDt = compactCols ? 112 : 120;
+    const wAtt = compactCols ? 154 : 164;
+    const wName = w - (wRank + wOut + wWos + wDt + wAtt);
+
+    const cRank = { x, w: wRank };
+    const cName = { x: x + wRank, w: wName };
+    const cOut = { x: x + wRank + wName, w: wOut };
+    const cWos = { x: x + wRank + wName + wOut, w: wWos };
+    const cDt = { x: x + wRank + wName + wOut + wWos, w: wDt };
+    const cAtt = { x: x + wRank + wName + wOut + wWos + wDt, w: wAtt };
+
+    // Table Header
+    ctx.fillStyle = '#f1f5f9';
+    ctx.fillRect(x, y, w, theadH);
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(x, y + theadH - 2, w, 2);
+
+    ctx.font = `800 ${compactCols ? 15 : 16}px ${fontSans}`;
+    ctx.fillStyle = '#475569';
+    ctx.textBaseline = 'middle';
+    const thMidY = y + theadH / 2;
+
+    ctx.textAlign = 'center';
+    ctx.fillText('#', cRank.x + cRank.w / 2, thMidY);
+    ctx.textAlign = 'left';
+    ctx.fillText('MANPOWER / SECTION', cName.x + 10, thMidY);
+    ctx.textAlign = 'center';
+    ctx.fillText('OUTPUT', cOut.x + cOut.w / 2, thMidY);
+    ctx.fillText('WOS', cWos.x + cWos.w / 2, thMidY);
+    ctx.fillText('DOWNTIME', cDt.x + cDt.w / 2, thMidY);
+    ctx.textAlign = 'right';
+    ctx.fillText('HADIR BLN', cAtt.x + cAtt.w - 16, thMidY);
+
+    const bodyStartY = y + theadH;
+
+    if (slotCount === 0) {
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.font = `700 24px ${fontSans}`;
+      ctx.fillStyle = '#64748b';
+      ctx.fillText('Belum ada data Manpower untuk filter ini', x + w / 2, bodyStartY + 135);
+      ctx.font = `500 18px ${fontSans}`;
+      ctx.fillStyle = '#94a3b8';
+      ctx.fillText('Pilih tanggal atau shift lain pada panel di atas', x + w / 2, bodyStartY + 170);
+      ctx.restore();
+      return panelH;
+    }
+
+    const nameFontSize = rowH <= 54 ? 19 : 20;
+    const subFontSize = rowH <= 54 ? 13 : 14;
+    const outFontSize = rowH <= 54 ? 21 : 23;
+    const wosFontSize = rowH <= 54 ? 20 : 21;
+    const dtFontSize = rowH <= 54 ? 19 : 20;
+    const attFontSize = rowH <= 54 ? 19 : 20;
+    const rankRadius = rowH <= 54 ? 16 : 17;
+
+    for (let i = 0; i < slotCount; i++) {
+      const row = rows[i];
+      const ry = bodyStartY + i * rowH;
+      const midY = ry + rowH / 2;
+
+      if (!row) {
+        // Balanced trailing empty slot on right panel when total rows is odd
+        ctx.fillStyle = i % 2 === 1 ? '#f8fafc' : '#ffffff';
+        ctx.fillRect(x, ry, w, rowH);
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.font = `500 14px ${fontSans}`;
+        ctx.fillStyle = '#cbd5e1';
+        ctx.fillText('— Akhir Daftar —', x + w / 2, midY);
+        continue;
+      }
+
+      const rank = startRank + i;
+      const outTone = getStatusToneByPct(row.outPct);
+      const wosTone = getStatusToneByPct(row.wosPct);
+
+      // Base zebra row background
+      ctx.fillStyle = i % 2 === 1 ? '#f8fafc' : '#ffffff';
+      ctx.fillRect(x, ry, w, rowH);
+
+      // Subtle semi-transparent row tint matching output status (green / orange / red)
+      if (outTone) {
+        ctx.fillStyle = outTone.rowTint;
+        ctx.fillRect(x, ry, w, rowH);
+      }
+
+      // Semi-transparent colored cell background for OUTPUT
+      if (row.hasOutput && outTone) {
+        ctx.fillStyle = outTone.cellBg;
+        ctx.fillRect(cOut.x + 3, ry + 4, cOut.w - 6, rowH - 8);
+      }
+
+      // Semi-transparent colored cell background for WOS
+      if (row.hasWos && wosTone) {
+        ctx.fillStyle = wosTone.cellBg;
+        ctx.fillRect(cWos.x + 3, ry + 4, cWos.w - 6, rowH - 8);
+      }
+
+      // Light vertical separators between metric columns
+      ctx.fillStyle = 'rgba(203, 213, 225, 0.45)';
+      [cOut.x, cWos.x, cDt.x, cAtt.x].forEach(vx => {
+        ctx.fillRect(vx, ry, 1, rowH);
+      });
+
+      // Bottom row divider
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillRect(x, ry + rowH - 1, w, 1);
+
+      // Rank Badge (#1 Gold, #2 Silver, #3 Bronze, #4+ slate)
+      const rankCx = cRank.x + cRank.w / 2;
+      if (rank <= 3 && row.hasOutput && row.output > 0) {
+        ctx.beginPath();
+        ctx.arc(rankCx, midY, rankRadius, 0, Math.PI * 2);
+        ctx.fillStyle = rank === 1 ? '#f59e0b' : (rank === 2 ? '#64748b' : '#b45309');
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.font = `800 17px ${fontMono}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(String(rank), rankCx, midY + 1);
+      } else {
+        ctx.fillStyle = '#64748b';
+        ctx.font = `700 17px ${fontMono}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(String(rank), rankCx, midY);
+      }
+
+      // Manpower Name + Subline (NIK · Section · Shift)
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.font = `700 ${nameFontSize}px ${fontSans}`;
+      ctx.fillStyle = '#0f172a';
+      const nameMaxW = cName.w - 18;
+      ctx.fillText(truncateCanvasText(ctx, row.name, nameMaxW), cName.x + 10, midY - 2);
+
+      const subParts = [];
+      if (row.nik && !IS_WIRE_COLLECT) subParts.push(row.nik);
+      if (row.section && row.section !== '-') subParts.push(row.section);
+      if (shiftFilter === 'ALL' && row.shift && row.shift !== '-') subParts.push(row.shift);
+      ctx.font = `500 ${subFontSize}px ${fontSans}`;
+      ctx.fillStyle = '#64748b';
+      ctx.fillText(truncateCanvasText(ctx, subParts.join('  •  '), nameMaxW), cName.x + 10, midY + 16);
+
+      // OUTPUT Value
+      const outCx = cOut.x + cOut.w / 2;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      if (row.hasOutput) {
+        ctx.font = `800 ${outFontSize}px ${fontMono}`;
+        ctx.fillStyle = outTone ? outTone.text : (row.output > 0 ? '#0f172a' : '#64748b');
+        ctx.fillText(formatCompactNumber(row.output), outCx, midY + 1);
+      } else {
+        const stLbl = mapAttStatusShortLabel(row.dayAttStatus, row.isLibur);
+        ctx.font = `700 13px ${fontSans}`;
+        const pillW = Math.min(cOut.w - 14, Math.max(60, ctx.measureText(stLbl).width + 16));
+        drawRoundedRectPath(ctx, outCx - pillW / 2, midY - 12, pillW, 24, 6);
+        ctx.fillStyle = row.dayAttStatus === 'A' ? 'rgba(239, 68, 68, 0.18)' : 'rgba(148, 163, 184, 0.18)';
+        ctx.fill();
+        ctx.fillStyle = row.dayAttStatus === 'A' ? '#b91c1c' : '#64748b';
+        ctx.fillText(stLbl, outCx, midY + 1);
+      }
+
+      // WOS Value
+      const wosCx = cWos.x + cWos.w / 2;
+      if (row.hasWos) {
+        ctx.font = `800 ${wosFontSize}px ${fontMono}`;
+        ctx.fillStyle = wosTone ? wosTone.text : '#0f172a';
+        ctx.fillText(formatCompactNumber(row.wos), wosCx, midY + 1);
+      } else {
+        ctx.font = `600 17px ${fontMono}`;
+        ctx.fillStyle = '#cbd5e1';
+        ctx.fillText('-', wosCx, midY + 1);
+      }
+
+      // DOWNTIME Value
+      const dtCx = cDt.x + cDt.w / 2;
+      if (row.hasDt) {
+        ctx.font = `700 ${dtFontSize}px ${fontMono}`;
+        ctx.fillStyle = row.downtime > 0 ? '#b45309' : '#64748b';
+        ctx.fillText(formatCompactNumber(row.downtime), dtCx, midY + 1);
+      } else {
+        ctx.font = `600 17px ${fontMono}`;
+        ctx.fillStyle = '#cbd5e1';
+        ctx.fillText('-', dtCx, midY + 1);
+      }
+
+      // HADIR BULAN (%)
+      const attRx = cAtt.x + cAtt.w - 16;
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'alphabetic';
+      if (row.attPct !== null) {
+        const ap = row.attPct;
+        const attColor = ap >= 95 ? '#15803d' : (ap >= 85 ? '#2563eb' : (ap >= 75 ? '#c2410c' : '#b91c1c'));
+        ctx.font = `800 ${attFontSize}px ${fontMono}`;
+        ctx.fillStyle = attColor;
+        ctx.fillText(`${ap.toFixed(1)}%`, attRx, midY - 1);
+
+        ctx.font = `500 12px ${fontMono}`;
+        ctx.fillStyle = '#64748b';
+        ctx.fillText(`${row.attHadir}/${row.attWorkDays} hr`, attRx, midY + 16);
+      } else {
+        ctx.font = `600 17px ${fontMono}`;
+        ctx.fillStyle = '#cbd5e1';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('-', attRx, midY);
+      }
+    }
+
+    ctx.restore();
+    return panelH;
+  }
+
+  function renderDailyOutputCanvas(canvas, state) {
+    if (!canvas || !state) return;
+    const [y, m, d] = (state.dateStr || '').split('-').map(Number);
+    const rows = state.rows || [];
+    const summary = state.summary || { totalMp: 0, activeMpCount: 0, totalOutput: 0, totalWos: 0, totalDowntime: 0, avgAttendancePct: null };
+
+    const orientation = resolveExportOrientation(rows.length, state.layoutMode || 'auto');
+    state.resolvedOrientation = orientation;
+
+    const isHorizontal = orientation === 'horizontal';
+    const canvasW = isHorizontal ? EXPORT_IMG_LANDSCAPE_W : EXPORT_IMG_PORTRAIT_W;
+    const padX = 40;
+    const usableW = canvasW - padX * 2;
+
+    const fontSans = 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+    const fontMono = '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+    const dateLabel = (y && m && d) ? formatIndoLongDate(y, m, d) : '-';
+    const shiftLabel = state.shift === 'ALL' ? 'Semua Shift' : state.shift;
+
+    const avgAttColor = summary.avgAttendancePct === null
+      ? '#475569'
+      : (summary.avgAttendancePct >= 95 ? '#15803d' : (summary.avgAttendancePct >= 85 ? '#2563eb' : '#c2410c'));
+
+    const kpis = [
+      {
+        label: 'TOTAL OUTPUT',
+        value: formatCompactNumber(summary.totalOutput),
+        sub: 'pcs diproduksi',
+        color: '#1d4ed8',
+        bar: '#2563eb'
+      },
+      {
+        label: 'TOTAL WOS',
+        value: formatCompactNumber(summary.totalWos),
+        sub: 'akumulasi WOS',
+        color: '#0f766e',
+        bar: '#14b8a6'
+      },
+      {
+        label: 'TOTAL DOWNTIME',
+        value: formatCompactNumber(summary.totalDowntime),
+        sub: 'menit downtime',
+        color: '#b45309',
+        bar: '#f59e0b'
+      },
+      {
+        label: 'KEHADIRAN BLN',
+        value: summary.avgAttendancePct !== null ? `${summary.avgAttendancePct.toFixed(1)}%` : '-',
+        sub: `${C.MONTH_SHORT[(m || 1) - 1]} ${y || ''}`,
+        color: avgAttColor,
+        bar: avgAttColor
+      }
+    ];
+
+    let headerH;
+    let tblY;
+    let theadH;
+    let rowH;
+    let actualTableH;
+    const footerH = 102;
+
+    let leftRows = rows;
+    let rightRows = [];
+    let maxRowsPerCol = rows.length;
+
+    if (isHorizontal) {
+      headerH = 218;
+      tblY = 242;
+      theadH = 54;
+      const splitAt = Math.ceil(rows.length / 2);
+      leftRows = rows.slice(0, splitAt);
+      rightRows = rows.slice(splitAt);
+      maxRowsPerCol = leftRows.length;
+      rowH = maxRowsPerCol <= 15 ? 62 : (maxRowsPerCol <= 22 ? 56 : 52);
+      actualTableH = rows.length > 0 ? (theadH + maxRowsPerCol * rowH) : (theadH + 300);
+    } else {
+      headerH = 250;
+      const kpiH = 124;
+      tblY = headerH + 20 + kpiH + 20;
+      theadH = 56;
+      rowH = rows.length <= 16 ? 64 : (rows.length <= 22 ? 58 : 54);
+      actualTableH = rows.length > 0 ? (theadH + rows.length * rowH) : (theadH + 300);
+    }
+
+    const totalH = tblY + actualTableH + footerH;
+    canvas.width = canvasW;
+    canvas.height = totalH;
+    state.canvasWidth = canvasW;
+    state.canvasHeight = totalH;
+
+    // Adjust preview display width nicely in modal
+    canvas.style.width = isHorizontal ? 'min(100%, 820px)' : 'min(100%, 460px)';
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    // 1. Base background
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(0, 0, canvasW, totalH);
+
+    // 2. Top Header Banner
+    const hdrGrad = ctx.createLinearGradient(0, 0, canvasW, headerH);
+    hdrGrad.addColorStop(0, '#0f172a');
+    hdrGrad.addColorStop(1, '#1e293b');
+    ctx.fillStyle = hdrGrad;
+    ctx.fillRect(0, 0, canvasW, headerH);
+
+    const accGrad = ctx.createLinearGradient(0, 0, canvasW, 0);
+    accGrad.addColorStop(0, '#10b981');
+    accGrad.addColorStop(0.55, '#2563eb');
+    accGrad.addColorStop(1, '#38bdf8');
+    ctx.fillStyle = accGrad;
+    ctx.fillRect(0, 0, canvasW, 10);
+
+    // Decorative circles
+    ctx.save();
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.08)';
+    ctx.beginPath();
+    ctx.arc(canvasW - 110, 66, 160, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(16, 185, 129, 0.07)';
+    ctx.beginPath();
+    ctx.arc(canvasW - 240, 210, 110, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    if (isHorizontal) {
+      // Horizontal compact header: Left = Title + Date + Pills, Right = 4 KPI Cards
+      ctx.font = `700 17px ${fontSans}`;
+      const lineTag = `DAILY ACHIEVEMENT  •  LINE ${ACTIVE_LINE}`;
+      const lineTagW = ctx.measureText(lineTag).width + 32;
+      drawRoundedRectPath(ctx, padX, 30, lineTagW, 34, 17);
+      ctx.fillStyle = 'rgba(16, 185, 129, 0.18)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(52, 211, 153, 0.45)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.fillStyle = '#6ee7b7';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(lineTag, padX + 16, 47);
+
+      const mpTag = `${summary.activeMpCount}/${summary.totalMp} MP AKTIF`;
+      ctx.font = `700 16px ${fontMono}`;
+      const mpTagW = ctx.measureText(mpTag).width + 26;
+      drawRoundedRectPath(ctx, padX + lineTagW + 12, 30, mpTagW, 34, 17);
+      ctx.fillStyle = 'rgba(255,255,255,0.12)';
+      ctx.fill();
+      ctx.fillStyle = '#e2e8f0';
+      ctx.textAlign = 'center';
+      ctx.fillText(mpTag, padX + lineTagW + 12 + mpTagW / 2, 47);
+
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.font = `800 38px ${fontSans}`;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText('Laporan Output Produksi Harian', padX, 112);
+
+      ctx.font = `600 21px ${fontSans}`;
+      ctx.fillStyle = '#cbd5e1';
+      ctx.fillText(dateLabel, padX, 148);
+
+      ctx.font = `700 17px ${fontSans}`;
+      const shiftPillText = `SHIFT: ${shiftLabel.toUpperCase()}`;
+      const spw = ctx.measureText(shiftPillText).width + 26;
+      drawRoundedRectPath(ctx, padX, 164, spw, 34, 9);
+      ctx.fillStyle = '#2563eb';
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(shiftPillText, padX + 13, 181);
+
+      const sortText = 'URUTAN: OUTPUT TERBESAR  •  2 KOLOM';
+      const stw = ctx.measureText(sortText).width + 24;
+      drawRoundedRectPath(ctx, padX + spw + 10, 164, stw, 34, 9);
+      ctx.fillStyle = 'rgba(255,255,255,0.1)';
+      ctx.fill();
+      ctx.fillStyle = '#94a3b8';
+      ctx.fillText(sortText, padX + spw + 22, 181);
+
+      // Right-aligned 4 KPI cards inside header band
+      const kpiAreaX = 870;
+      const kpiAreaW = canvasW - padX - kpiAreaX; // 1070px
+      const kpiGap = 14;
+      const cardW = (kpiAreaW - kpiGap * 3) / 4;
+      const kpiY = 44;
+      const kpiH = 134;
+
+      kpis.forEach((k, idx) => {
+        const cx = kpiAreaX + idx * (cardW + kpiGap);
+        drawRoundedRectPath(ctx, cx, kpiY, cardW, kpiH, 15);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.96)';
+        ctx.fill();
+
+        drawRoundedRectPath(ctx, cx + 16, kpiY + 14, 32, 5, 3);
+        ctx.fillStyle = k.bar;
+        ctx.fill();
+
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
+        ctx.font = `700 14px ${fontSans}`;
+        ctx.fillStyle = '#64748b';
+        ctx.fillText(k.label, cx + 16, kpiY + 42);
+
+        ctx.font = `800 32px ${fontMono}`;
+        ctx.fillStyle = k.color;
+        ctx.fillText(truncateCanvasText(ctx, k.value, cardW - 28), cx + 16, kpiY + 86);
+
+        ctx.font = `500 14px ${fontSans}`;
+        ctx.fillStyle = '#94a3b8';
+        ctx.fillText(k.sub, cx + 16, kpiY + 114);
+      });
+
+      // 3. Dual Side-by-Side Tables with Center Page-Break Divider
+      const colGap = 40;
+      const halfW = (usableW - colGap) / 2; // 930px each
+      const leftX = padX;
+      const rightX = padX + halfW + colGap;
+
+      if (rows.length === 0) {
+        drawExportTablePanel(ctx, {
+          x: padX,
+          y: tblY,
+          w: usableW,
+          theadH,
+          rowH,
+          rows: [],
+          startRank: 1,
+          totalSlots: 0,
+          shiftFilter: state.shift,
+          fontSans,
+          fontMono,
+          compactCols: false
+        });
+      } else {
+        drawExportTablePanel(ctx, {
+          x: leftX,
+          y: tblY,
+          w: halfW,
+          theadH,
+          rowH,
+          rows: leftRows,
+          startRank: 1,
+          totalSlots: maxRowsPerCol,
+          shiftFilter: state.shift,
+          fontSans,
+          fontMono,
+          compactCols: true
+        });
+
+        // Subtle dashed center page-break divider between Left and Right columns
+        const midBreakX = canvasW / 2;
+        ctx.save();
+        ctx.strokeStyle = '#94a3b8';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([8, 8]);
+        ctx.beginPath();
+        ctx.moveTo(midBreakX, tblY + 10);
+        ctx.lineTo(midBreakX, tblY + actualTableH - 10);
+        ctx.stroke();
+        ctx.restore();
+
+        drawExportTablePanel(ctx, {
+          x: rightX,
+          y: tblY,
+          w: halfW,
+          theadH,
+          rowH,
+          rows: rightRows,
+          startRank: leftRows.length + 1,
+          totalSlots: maxRowsPerCol,
+          shiftFilter: state.shift,
+          fontSans,
+          fontMono,
+          compactCols: true
+        });
+      }
+    } else {
+      // Portrait 1-Column Header + KPI Strip + Single Table
+      ctx.font = `700 18px ${fontSans}`;
+      const lineTag = `DAILY ACHIEVEMENT  •  LINE ${ACTIVE_LINE}`;
+      const lineTagW = ctx.measureText(lineTag).width + 36;
+      drawRoundedRectPath(ctx, padX, 34, lineTagW, 36, 18);
+      ctx.fillStyle = 'rgba(16, 185, 129, 0.18)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(52, 211, 153, 0.45)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.fillStyle = '#6ee7b7';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(lineTag, padX + 18, 52);
+
+      const mpTag = `${summary.activeMpCount}/${summary.totalMp} MP AKTIF`;
+      ctx.font = `700 17px ${fontMono}`;
+      const mpTagW = ctx.measureText(mpTag).width + 30;
+      drawRoundedRectPath(ctx, canvasW - padX - mpTagW, 34, mpTagW, 36, 18);
+      ctx.fillStyle = 'rgba(255,255,255,0.12)';
+      ctx.fill();
+      ctx.fillStyle = '#e2e8f0';
+      ctx.textAlign = 'center';
+      ctx.fillText(mpTag, canvasW - padX - mpTagW / 2, 52);
+
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.font = `800 42px ${fontSans}`;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText('Laporan Output Produksi Harian', padX, 130);
+
+      ctx.font = `600 22px ${fontSans}`;
+      ctx.fillStyle = '#cbd5e1';
+      ctx.fillText(dateLabel, padX, 172);
+
+      ctx.font = `700 18px ${fontSans}`;
+      const shiftPillText = `SHIFT: ${shiftLabel.toUpperCase()}`;
+      const spw = ctx.measureText(shiftPillText).width + 28;
+      drawRoundedRectPath(ctx, padX, 192, spw, 34, 10);
+      ctx.fillStyle = '#2563eb';
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(shiftPillText, padX + 14, 209);
+
+      const sortText = 'URUTAN: OUTPUT TERBESAR';
+      const stw = ctx.measureText(sortText).width + 26;
+      drawRoundedRectPath(ctx, padX + spw + 12, 192, stw, 34, 10);
+      ctx.fillStyle = 'rgba(255,255,255,0.1)';
+      ctx.fill();
+      ctx.fillStyle = '#94a3b8';
+      ctx.fillText(sortText, padX + spw + 25, 209);
+
+      // KPI Strip
+      const kpiY = headerH + 20;
+      const kpiH = 124;
+      const gap = 16;
+      const cardW = (usableW - gap * 3) / 4;
+
+      kpis.forEach((k, idx) => {
+        const cx = padX + idx * (cardW + gap);
+        drawRoundedRectPath(ctx, cx, kpiY, cardW, kpiH, 16);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+        ctx.strokeStyle = '#e2e8f0';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        drawRoundedRectPath(ctx, cx + 18, kpiY + 14, 34, 5, 3);
+        ctx.fillStyle = k.bar;
+        ctx.fill();
+
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
+        ctx.font = `700 14px ${fontSans}`;
+        ctx.fillStyle = '#64748b';
+        ctx.fillText(k.label, cx + 18, kpiY + 42);
+
+        ctx.font = `800 31px ${fontMono}`;
+        ctx.fillStyle = k.color;
+        ctx.fillText(truncateCanvasText(ctx, k.value, cardW - 32), cx + 18, kpiY + 84);
+
+        ctx.font = `500 14px ${fontSans}`;
+        ctx.fillStyle = '#94a3b8';
+        ctx.fillText(k.sub, cx + 18, kpiY + 110);
+      });
+
+      // Single full-width vertical table
+      drawExportTablePanel(ctx, {
+        x: padX,
+        y: tblY,
+        w: usableW,
+        theadH,
+        rowH,
+        rows,
+        startRank: 1,
+        totalSlots: rows.length,
+        shiftFilter: state.shift,
+        fontSans,
+        fontMono,
+        compactCols: false
+      });
+    }
+
+    // Footer Strip
+    const footBaseY = tblY + actualTableH + 32;
+    const legends = [
+      { bg: 'rgba(34, 197, 94, 0.28)', border: '#16a34a', label: 'Hijau ≥91%' },
+      { bg: 'rgba(249, 115, 22, 0.28)', border: '#ea580c', label: 'Orange 71–90%' },
+      { bg: 'rgba(239, 68, 68, 0.28)', border: '#dc2626', label: 'Merah ≤70%' }
+    ];
+    let lx = padX;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.font = `600 16px ${fontSans}`;
+    legends.forEach(lg => {
+      drawRoundedRectPath(ctx, lx, footBaseY - 9, 18, 18, 5);
+      ctx.fillStyle = lg.bg;
+      ctx.fill();
+      ctx.strokeStyle = lg.border;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.fillStyle = '#475569';
+      ctx.fillText(lg.label, lx + 25, footBaseY);
+      lx += ctx.measureText(lg.label).width + 50;
+    });
+
+    ctx.textAlign = 'right';
+    ctx.font = `600 16px ${fontSans}`;
+    ctx.fillStyle = '#64748b';
+    const monthName = C.MONTH_LABELS[(m || 1) - 1] || '';
+    ctx.fillText(`Hadir Bln: ${monthName} ${y || ''}`, canvasW - padX, footBaseY);
+
+    const now = new Date();
+    const genStr = `Dicetak ${C.pad2(now.getDate())}/${C.pad2(now.getMonth() + 1)}/${now.getFullYear()} ${C.pad2(now.getHours())}:${C.pad2(now.getMinutes())}`;
+    ctx.textAlign = 'left';
+    ctx.font = `500 14px ${fontSans}`;
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillText(`Production Monitoring System  •  Line ${ACTIVE_LINE}`, padX, footBaseY + 34);
+    ctx.textAlign = 'right';
+    ctx.fillText(genStr, canvasW - padX, footBaseY + 34);
+  }
+
+  async function ensureMonthDataForExport(y, m) {
+    const mk = getMonthKey(y, m);
+    const tasks = [];
+    if (y !== currentYear || m !== currentMonth) {
+      if (!exportImgLoadedMonths.has(mk)) {
+        exportImgLoadedMonths.add(mk);
+        tasks.push(fetchAchievementsFromGoogleSheets(y, m, true, false).catch(() => null));
+      }
+    }
+    if (!IS_WIRE_COLLECT && !syncedAttMonths.has(mk)) {
+      tasks.push(syncGatekeeperAttendanceMonth(y, m).catch(() => null));
+    }
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
+  }
+
+  async function refreshExportImgPreview() {
+    const dateInput = document.getElementById('exportImgDate');
+    const shiftInput = document.getElementById('exportImgShift');
+    const layoutInput = document.getElementById('exportImgLayout');
+    const onlyChk = document.getElementById('exportImgOnlyWithOutput');
+    const canvas = document.getElementById('exportImgPreviewCanvas');
+    const hintEl = document.getElementById('exportImgStatusHint');
+    if (!dateInput || !shiftInput || !canvas) return;
+
+    const dateStr = dateInput.value || findBestDefaultExportDate();
+    if (!dateInput.value) dateInput.value = dateStr;
+    const [y, m, d] = dateStr.split('-').map(Number);
+    if (!y || !m || !d) return;
+
+    exportImgState.dateStr = dateStr;
+    exportImgState.shift = shiftInput.value || 'ALL';
+    exportImgState.layoutMode = (layoutInput && layoutInput.value) ? layoutInput.value : 'auto';
+    exportImgState.onlyWithOutput = Boolean(onlyChk && onlyChk.checked);
+
+    const applyRender = () => {
+      const built = buildDailyOutputExportRows(y, m, d, exportImgState.shift, exportImgState.onlyWithOutput);
+      exportImgState.rows = built.rows;
+      exportImgState.summary = built.summary;
+
+      renderDailyOutputCanvas(canvas, exportImgState);
+
+      if (hintEl) {
+        const s = built.summary;
+        const orientLabel = exportImgState.resolvedOrientation === 'horizontal'
+          ? 'Horizontal 2 Kolom'
+          : 'Vertikal 1 Kolom';
+        hintEl.textContent = `${s.totalMp} MP (${s.activeMpCount} ada output) · Output ${formatCompactNumber(s.totalOutput)} · WOS ${formatCompactNumber(s.totalWos)} · DT ${formatCompactNumber(s.totalDowntime)} · ${orientLabel} (${exportImgState.canvasWidth}×${exportImgState.canvasHeight} px)`;
+      }
+    };
+
+    applyRender();
+
+    const mk = getMonthKey(y, m);
+    const needsFetch = (!IS_WIRE_COLLECT && !syncedAttMonths.has(mk)) || ((y !== currentYear || m !== currentMonth) && !exportImgLoadedMonths.has(mk));
+    if (needsFetch) {
+      if (hintEl) hintEl.textContent = 'Memuat data absensi & output bulan terpilih...';
+      await ensureMonthDataForExport(y, m);
+      if (exportImgState.dateStr === dateStr) {
+        applyRender();
+      }
+    }
+  }
+
+  function openExportImgModal() {
+    const modal = document.getElementById('exportImgModal');
+    const dateInput = document.getElementById('exportImgDate');
+    const shiftInput = document.getElementById('exportImgShift');
+    if (!modal || !dateInput || !shiftInput) return;
+
+    dateInput.value = findBestDefaultExportDate();
+    shiftInput.value = currentShift || 'ALL';
+    modal.classList.remove('hidden');
+    refreshExportImgPreview();
+  }
+
+  function closeExportImgModal() {
+    const modal = document.getElementById('exportImgModal');
+    if (modal) modal.classList.add('hidden');
+  }
+
+  function buildExportImgFileName() {
+    const cleanLine = ACTIVE_LINE.replace(/\s+/g, '_');
+    const cleanShift = (exportImgState.shift || 'ALL').replace(/\s+/g, '_');
+    const dateTag = (exportImgState.dateStr || '').replace(/-/g, '');
+    return `Output_${cleanLine}_${cleanShift}_${dateTag}.png`;
+  }
+
+  function canvasToPngBlob(canvas) {
+    return new Promise((resolve, reject) => {
+      canvas.toBlob((blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error('Gagal membuat file gambar PNG.'));
+      }, 'image/png', 1.0);
+    });
+  }
+
+  async function downloadExportImgPng() {
+    const canvas = document.getElementById('exportImgPreviewCanvas');
+    if (!canvas) return;
+    try {
+      renderDailyOutputCanvas(canvas, exportImgState);
+      const blob = await canvasToPngBlob(canvas);
+      C.downloadBlob(blob, buildExportImgFileName());
+      C.showToast('Gambar output harian berhasil diunduh.');
+    } catch (err) {
+      C.showToast((err && err.message) || 'Gagal mengunduh gambar.');
+    }
+  }
+
+  async function copyExportImgToClipboard() {
+    const canvas = document.getElementById('exportImgPreviewCanvas');
+    if (!canvas) return;
+    try {
+      renderDailyOutputCanvas(canvas, exportImgState);
+      const blob = await canvasToPngBlob(canvas);
+      if (navigator.clipboard && typeof window.ClipboardItem === 'function') {
+        await navigator.clipboard.write([new window.ClipboardItem({ 'image/png': blob })]);
+        C.showToast('Gambar disalin ke clipboard — siap ditempel (Ctrl+V).');
+      } else {
+        C.downloadBlob(blob, buildExportImgFileName());
+        C.showToast('Clipboard gambar tidak didukung browser ini — file PNG otomatis diunduh.');
+      }
+    } catch (_err) {
+      C.showToast('Gagal menyalin gambar ke clipboard. Gunakan tombol Unduh PNG.');
+    }
+  }
+
   /* ================= EVENTS & BOOTSTRAP ================= */
   function bindEvents() {
     document.querySelectorAll('.nav-tab').forEach(btn => {
@@ -3212,7 +4308,33 @@
     if (btnForceRefreshLine) {
       btnForceRefreshLine.addEventListener('click', forceRefreshDirectFromGsheets);
     }
+    const btnOpenExportImg = document.getElementById('btnOpenExportImg');
+    if (btnOpenExportImg) btnOpenExportImg.addEventListener('click', openExportImgModal);
     document.getElementById('btnExportCsv').addEventListener('click', exportGridCsv);
+
+    // Export Vertical Image Modal events
+    const btnCloseExportImg = document.getElementById('btnCloseExportImg');
+    const exportImgModalEl = document.getElementById('exportImgModal');
+    const exportImgDateEl = document.getElementById('exportImgDate');
+    const exportImgShiftEl = document.getElementById('exportImgShift');
+    const exportImgLayoutEl = document.getElementById('exportImgLayout');
+    const exportImgOnlyEl = document.getElementById('exportImgOnlyWithOutput');
+    const btnDlImg = document.getElementById('btnDownloadExportImg');
+    const btnCopyImg = document.getElementById('btnCopyExportImg');
+
+    if (btnCloseExportImg) btnCloseExportImg.addEventListener('click', closeExportImgModal);
+    if (exportImgModalEl) {
+      exportImgModalEl.addEventListener('click', (e) => {
+        if (e.target === exportImgModalEl) closeExportImgModal();
+      });
+    }
+    if (exportImgDateEl) exportImgDateEl.addEventListener('change', refreshExportImgPreview);
+    if (exportImgShiftEl) exportImgShiftEl.addEventListener('change', refreshExportImgPreview);
+    if (exportImgLayoutEl) exportImgLayoutEl.addEventListener('change', refreshExportImgPreview);
+    if (exportImgOnlyEl) exportImgOnlyEl.addEventListener('change', refreshExportImgPreview);
+    if (btnDlImg) btnDlImg.addEventListener('click', downloadExportImgPng);
+    if (btnCopyImg) btnCopyImg.addEventListener('click', copyExportImgToClipboard);
+
     if (!IS_LEADER) {
       if (btnOpenMpMgmt) btnOpenMpMgmt.addEventListener('click', openMpManagementModal);
       if (btnOpenBulkEdit) btnOpenBulkEdit.addEventListener('click', openBulkEditModal);

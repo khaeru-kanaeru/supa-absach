@@ -64,10 +64,10 @@ function getRuntimeConfig() {
   const globalObj = typeof window !== 'undefined' ? window : globalThis;
   const cfg = (globalObj && globalObj.MONITORING_CONFIG) || {};
   const url = normalizeSupabaseBaseUrl(
-    cfg.supabaseUrl || globalObj.SUPABASE_URL || 'https://atgabmuutsuwxvvopvfe.supabase.co'
+    cfg.supabaseUrl || globalObj.SUPABASE_URL || 'https://llegeantcdgqlibdqdgo.supabase.co'
   );
   const anonKey = String(
-    cfg.supabaseAnonKey || globalObj.SUPABASE_ANON_KEY || 'sb_publishable_rOwS3mLTMXSRXDJxy-M2Rg_0WUmXUnl'
+    cfg.supabaseAnonKey || globalObj.SUPABASE_ANON_KEY || 'sb_publishable_MXd-AzEjNHEd0FUyxTIJ0Q_8Gm2zRbX'
   ).trim();
   const tables = cfg.tables || {
     manpower: 'manpower',
