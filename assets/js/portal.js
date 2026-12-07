@@ -73,8 +73,15 @@
   let activeSelection = null; // { type: 'adm'|'line'|'abs'|'ach', code: string }
 
   const sidebar = document.getElementById('portalSidebar');
+  const btnSidebarHomeMonitoring = document.getElementById('btnSidebarHomeMonitoring');
+  const sidebarHomeCode = document.getElementById('sidebarHomeCode');
   const sidebarAdmList = document.getElementById('sidebarAdmList');
   const sidebarLineList = document.getElementById('sidebarLineList');
+  const gridLineMonitoring = document.getElementById('gridLineMonitoring');
+  const lmSummaryMeta = document.getElementById('lmSummaryMeta');
+  const lmCheckDateInput = document.getElementById('lmCheckDate');
+  const btnLmToday = document.getElementById('btnLmToday');
+  const btnLmRefresh = document.getElementById('btnLmRefresh');
   const gridAdm = document.getElementById('gridAdm');
   const gridLine = document.getElementById('gridLine');
   const launcherView = document.getElementById('launcherView');
@@ -87,6 +94,443 @@
   const btnPortalSyncGsheets = document.getElementById('btnPortalSyncGsheets');
   const portalSyncLabel = document.getElementById('portalSyncLabel');
   let portalSyncBusy = false;
+
+  const LM_DAY_NAMES = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
+  const LM_MONTH_SHORT = (C && C.MONTH_SHORT) || ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+  const LM_MONTH_LABELS = (C && C.MONTH_LABELS) || ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
+
+  function lmPad2(n) {
+    return String(n).padStart(2, '0');
+  }
+
+  function lmTodayIso() {
+    const now = new Date();
+    return `${now.getFullYear()}-${lmPad2(now.getMonth() + 1)}-${lmPad2(now.getDate())}`;
+  }
+
+  function lmParseIso(str) {
+    const p = String(str || '').split('-').map(Number);
+    if (p.length !== 3 || !p[0] || !p[1] || !p[2]) return new Date();
+    return new Date(p[0], p[1] - 1, p[2]);
+  }
+
+  function lmFormatShort(dt) {
+    return `${lmPad2(dt.getDate())} ${LM_MONTH_SHORT[dt.getMonth()]}`;
+  }
+
+  function lmFormatLong(dt) {
+    return `${LM_DAY_NAMES[dt.getDay()]}, ${lmPad2(dt.getDate())} ${LM_MONTH_LABELS[dt.getMonth()]} ${dt.getFullYear()}`;
+  }
+
+  function lmCompactNum(val) {
+    const n = Math.round(Number(val || 0));
+    if (!Number.isFinite(n)) return '0';
+    if (n >= 1000000) return `${(n / 1000000).toFixed(1)}jt`;
+    if (n >= 10000) return `${(n / 1000).toFixed(1)}k`;
+    return n.toLocaleString('id-ID');
+  }
+
+  let lmSelectedDateIso = lmTodayIso();
+  if (lmCheckDateInput) lmCheckDateInput.value = lmSelectedDateIso;
+
+  function lmNormShift(raw) {
+    const u = String(raw || '').trim().toUpperCase();
+    if (u.includes('SHIFT A') || u === 'A' || u === 'WC_SHIFT_A') return 'Shift A';
+    if (u.includes('SHIFT B') || u === 'B' || u === 'WC_SHIFT_B') return 'Shift B';
+    return 'Non-shift';
+  }
+
+  function lmIsIndirect(mp) {
+    const raw = String((mp && (mp.proses || mp.kategori)) || '').trim().toUpperCase();
+    if (raw.includes('INDIRECT')) return true;
+    const sec = String((mp && mp.section) || '').trim().toUpperCase();
+    return sec.includes('INDIRECT');
+  }
+
+  function lmFormatShiftList(shifts) {
+    return shifts.map(s => (s === 'Non-shift' ? 'NS' : s)).join(', ');
+  }
+
+  function renderLineMonitoring(query) {
+    if (!gridLineMonitoring || !C || typeof C.loadMonthStore !== 'function') return;
+
+    const q = (query || '').trim().toLowerCase();
+    const targetDt = lmParseIso(lmSelectedDateIso);
+    const todayIso = lmTodayIso();
+    const isToday = lmSelectedDateIso === todayIso;
+    const dateTag = lmFormatShort(targetDt);
+
+    const storeCache = new Map();
+    const getStore = (prefix, lineName, y, m) => {
+      const k = `${prefix}|${lineName}|${y}|${m}`;
+      if (!storeCache.has(k)) {
+        const emptyFn = prefix === 'achievements'
+          ? () => ({ OUTPUT: {}, WOS: {}, DOWNTIME: {}, STATUS: {} })
+          : () => ({});
+        storeCache.set(k, C.loadMonthStore(prefix, lineName, y, m, emptyFn) || emptyFn());
+      }
+      return storeCache.get(k);
+    };
+
+    const rosterMetaCache = new Map();
+    const getLineShiftMeta = (lineName, modType) => {
+      const k = `${lineName}|${modType}`;
+      if (rosterMetaCache.has(k)) return rosterMetaCache.get(k);
+
+      const canon = (typeof C.canonicalLineName === 'function' ? C.canonicalLineName(lineName) : lineName) || lineName;
+      const isWC = canon === 'WIRE COLLECT';
+      const nikToShift = new Map();
+      const shiftOrder = ['Shift A', 'Shift B', 'Non-shift'];
+      const presentShifts = new Set();
+
+      if (isWC && modType === 'ach') {
+        nikToShift.set('WC_SHIFT_A', 'Shift A');
+        nikToShift.set('WC_SHIFT_B', 'Shift B');
+        presentShifts.add('Shift A');
+        presentShifts.add('Shift B');
+      } else {
+        let roster = [];
+        if (modType === 'ach' && typeof C.loadAchievementLineRoster === 'function') {
+          roster = C.loadAchievementLineRoster(canon) || [];
+        }
+        if ((!Array.isArray(roster) || roster.length === 0) && typeof C.loadLineRoster === 'function') {
+          roster = C.loadLineRoster(canon) || [];
+        }
+        if ((!Array.isArray(roster) || roster.length === 0) && typeof C.getMasterPool === 'function') {
+          roster = (C.getMasterPool() || []).filter(mp =>
+            typeof C.resolveMpCanonicalLine === 'function' ? C.resolveMpCanonicalLine(mp) === canon : false
+          );
+        }
+        if (modType === 'ach') {
+          roster = roster.filter(mp => mp && !lmIsIndirect(mp));
+        }
+
+        roster.forEach((mp) => {
+          if (!mp) return;
+          const sh = lmNormShift(mp.shift);
+          presentShifts.add(sh);
+          const allNiks = typeof C.getAllNiksForMp === 'function' ? C.getAllNiksForMp(mp) : [mp.nik];
+          allNiks.forEach((n) => {
+            if (!n) return;
+            nikToShift.set(String(n), sh);
+            if (typeof C.normalizeNikKey === 'function') {
+              const norm = C.normalizeNikKey(n);
+              if (norm) nikToShift.set(norm, sh);
+            }
+          });
+        });
+      }
+
+      const expectedShifts = shiftOrder.filter(s => presentShifts.has(s));
+      const meta = {
+        isWC,
+        nikToShift,
+        expectedShifts: expectedShifts.length > 0 ? expectedShifts : ['Shift A', 'Shift B']
+      };
+      rosterMetaCache.set(k, meta);
+      return meta;
+    };
+
+    const resolveShiftForKey = (meta, key) => {
+      if (!key) return null;
+      const sKey = String(key);
+      if (meta.nikToShift.has(sKey)) return meta.nikToShift.get(sKey);
+      if (typeof C.normalizeNikKey === 'function') {
+        const norm = C.normalizeNikKey(sKey);
+        if (norm && meta.nikToShift.has(norm)) return meta.nikToShift.get(norm);
+      }
+      if (sKey === 'WC_SHIFT_A') return 'Shift A';
+      if (sKey === 'WC_SHIFT_B') return 'Shift B';
+      return null;
+    };
+
+    const checkAbsDay = (lineName, y, m, d) => {
+      const map = getStore('attendance', lineName, y, m);
+      const meta = getLineShiftMeta(lineName, 'abs');
+      let count = 0;
+      let nonLibur = 0;
+      const filledShifts = new Set();
+      const shiftCounts = {};
+      const dStr = String(d);
+      Object.keys(map).forEach((nik) => {
+        const row = map[nik];
+        if (!row || typeof row !== 'object') return;
+        const val = row[d] !== undefined ? row[d] : row[dStr];
+        const code = String(val || '').trim().toUpperCase();
+        if (!code || code === '-') return;
+        count++;
+        if (code !== 'LIBUR' && code !== 'OFF' && code !== 'L') nonLibur++;
+        const sh = resolveShiftForKey(meta, nik);
+        if (sh) {
+          filledShifts.add(sh);
+          shiftCounts[sh] = (shiftCounts[sh] || 0) + 1;
+        }
+      });
+      const fallbackAllDone = count > 0 && filledShifts.size === 0;
+      const filledList = fallbackAllDone
+        ? meta.expectedShifts.slice()
+        : meta.expectedShifts.filter(s => filledShifts.has(s));
+      const missingShifts = meta.expectedShifts.filter(s => !filledList.includes(s));
+      return {
+        filled: count > 0,
+        complete: count > 0 && missingShifts.length === 0,
+        count,
+        allLibur: count > 0 && nonLibur === 0,
+        expectedShifts: meta.expectedShifts,
+        filledShifts: filledList,
+        missingShifts,
+        shiftCounts,
+        shiftOutputs: {}
+      };
+    };
+
+    const checkAchDay = (lineName, y, m, d) => {
+      const ach = getStore('achievements', lineName, y, m);
+      const meta = getLineShiftMeta(lineName, 'ach');
+      const mpSet = new Set();
+      const filledShifts = new Set();
+      const shiftMpSets = {};
+      const shiftOutputs = {};
+      let liburOnlyCount = 0;
+      let totalOutput = 0;
+      const dStr = String(d);
+
+      const markShift = (sh, nik, addOut) => {
+        if (!sh) return;
+        filledShifts.add(sh);
+        if (!shiftMpSets[sh]) shiftMpSets[sh] = new Set();
+        shiftMpSets[sh].add(nik);
+        if (addOut) shiftOutputs[sh] = (shiftOutputs[sh] || 0) + addOut;
+      };
+
+      const scanMetric = (metricMap, isOut) => {
+        if (!metricMap || typeof metricMap !== 'object') return;
+        Object.keys(metricMap).forEach((nik) => {
+          const row = metricMap[nik];
+          if (!row || typeof row !== 'object') return;
+          const raw = row[d] !== undefined ? row[d] : row[dStr];
+          if (raw === undefined || raw === null || raw === '') return;
+          const num = Number(raw);
+          if (!Number.isFinite(num)) return;
+          mpSet.add(nik);
+          if (isOut) totalOutput += num;
+          const sh = resolveShiftForKey(meta, nik);
+          markShift(sh, nik, isOut ? num : 0);
+        });
+      };
+
+      scanMetric(ach.OUTPUT, true);
+      scanMetric(ach.WOS, false);
+      scanMetric(ach.DOWNTIME, false);
+
+      if (ach.STATUS && typeof ach.STATUS === 'object') {
+        Object.keys(ach.STATUS).forEach((nik) => {
+          const row = ach.STATUS[nik];
+          if (!row || typeof row !== 'object') return;
+          const st = String(row[d] !== undefined ? row[d] : (row[dStr] || '')).trim().toUpperCase();
+          if (st === 'LIBUR') {
+            if (!mpSet.has(nik)) liburOnlyCount++;
+            mpSet.add(nik);
+            const sh = resolveShiftForKey(meta, nik);
+            markShift(sh, nik, 0);
+          }
+        });
+      }
+
+      const shiftCounts = {};
+      Object.keys(shiftMpSets).forEach((sh) => {
+        shiftCounts[sh] = shiftMpSets[sh].size;
+      });
+
+      const count = mpSet.size;
+      const fallbackAllDone = count > 0 && filledShifts.size === 0;
+      const filledList = fallbackAllDone
+        ? meta.expectedShifts.slice()
+        : meta.expectedShifts.filter(s => filledShifts.has(s));
+      const missingShifts = meta.expectedShifts.filter(s => !filledList.includes(s));
+      return {
+        filled: count > 0,
+        complete: count > 0 && missingShifts.length === 0,
+        count,
+        totalOutput,
+        allLibur: count > 0 && liburOnlyCount === count && totalOutput === 0,
+        expectedShifts: meta.expectedShifts,
+        filledShifts: filledList,
+        missingShifts,
+        shiftCounts,
+        shiftOutputs
+      };
+    };
+
+    const lmShortShiftCode = (sh) => {
+      if (sh === 'Shift A') return 'A';
+      if (sh === 'Shift B') return 'B';
+      return 'NS';
+    };
+
+    const inspectModule = (lineName, checkFn) => {
+      const cur = checkFn(lineName, targetDt.getFullYear(), targetDt.getMonth() + 1, targetDt.getDate());
+      const MAX_LOOKBACK = 31;
+
+      const shifts = cur.expectedShifts.map((sh) => {
+        const isDone = cur.filledShifts.includes(sh);
+        if (isDone) {
+          return {
+            shift: sh,
+            short: lmShortShiftCode(sh),
+            status: 'done',
+            missingDays: 0,
+            lastFilledDate: targetDt,
+            neverFilled: false,
+            count: cur.shiftCounts[sh] || 0,
+            output: cur.shiftOutputs[sh] || 0
+          };
+        }
+
+        let lastFilledDate = null;
+        let missingDays = 1;
+        for (let back = 1; back <= MAX_LOOKBACK; back++) {
+          const dt = new Date(targetDt.getFullYear(), targetDt.getMonth(), targetDt.getDate() - back);
+          const st = checkFn(lineName, dt.getFullYear(), dt.getMonth() + 1, dt.getDate());
+          if (st.filledShifts && st.filledShifts.includes(sh)) {
+            lastFilledDate = dt;
+            missingDays = back;
+            break;
+          }
+          missingDays = back + 1;
+        }
+
+        const isOverdue = missingDays > 1;
+        return {
+          shift: sh,
+          short: lmShortShiftCode(sh),
+          status: isOverdue ? 'overdue' : 'pending',
+          missingDays,
+          lastFilledDate,
+          neverFilled: !lastFilledDate,
+          count: 0,
+          output: 0
+        };
+      });
+
+      const hasOverdue = shifts.some(s => s.status === 'overdue');
+      const hasPending = shifts.some(s => s.status === 'pending');
+
+      return {
+        ...cur,
+        shifts,
+        hasOverdue,
+        hasPending
+      };
+    };
+
+    const filteredLines = LINES.filter(l =>
+      !q || l.name.toLowerCase().includes(q) || l.code.includes(q) || l.short.toLowerCase().includes(q)
+    );
+
+    let absCompleteLines = 0;
+    let achCompleteLines = 0;
+    let overdueLines = 0;
+    let pendingOnlyLines = 0;
+
+    gridLineMonitoring.innerHTML = '';
+
+    filteredLines.forEach((line) => {
+      const absSt = inspectModule(line.name, checkAbsDay);
+      const achSt = inspectModule(line.name, checkAchDay);
+
+      if (absSt.complete) absCompleteLines++;
+      if (achSt.complete) achCompleteLines++;
+
+      const bothComplete = absSt.complete && achSt.complete;
+      const anyOverdue = absSt.hasOverdue || achSt.hasOverdue;
+      if (!bothComplete) {
+        if (anyOverdue) overdueLines++;
+        else pendingOnlyLines++;
+      }
+
+      const overallCls = bothComplete ? 'is-ok' : (anyOverdue ? 'is-overdue' : 'is-pending');
+      const overallText = bothComplete ? 'Lengkap' : (anyOverdue ? 'Terlambat' : 'Menunggu');
+
+      const buildRowHtml = (kind, modType, st) => {
+        const isAch = modType === 'ach';
+        const badgesHtml = st.shifts.map((s) => {
+          let tip = '';
+          let badgeBody = s.short;
+          if (s.status === 'done') {
+            const extra = isAch
+              ? (s.output > 0 ? ` · Output ${lmCompactNum(s.output)}` : (s.count > 0 ? ` · ${s.count} entri` : ''))
+              : (s.count > 0 ? ` · ${s.count} MP` : '');
+            tip = `${kind} ${s.shift} (${dateTag}): Sudah diisi${extra}`;
+          } else if (s.status === 'pending') {
+            tip = `${kind} ${s.shift} (${dateTag}): Belum diisi hari ini (terakhir ${lmFormatShort(s.lastFilledDate)})`;
+          } else {
+            const daysTxt = s.neverFilled ? '>30h' : `${s.missingDays}h`;
+            badgeBody = `${s.short}<span class="lm-shift-days">${daysTxt}</span>`;
+            tip = s.neverFilled
+              ? `${kind} ${s.shift} (${dateTag}): Belum diisi lebih dari 30 hari`
+              : `${kind} ${s.shift} (${dateTag}): Belum diisi ${s.missingDays} hari (terakhir ${lmFormatShort(s.lastFilledDate)})`;
+          }
+          return `<span class="lm-shift-badge is-${s.status}" title="${tip}">${badgeBody}</span>`;
+        }).join('');
+
+        return `
+          <button type="button" class="lm-row-btn" data-open-type="${modType}" data-open-code="${line.code}" title="Buka ${kind} Line ${line.name}">
+            <span class="lm-row-kind">${kind}</span>
+            <span class="lm-shift-badges">${badgesHtml}</span>
+          </button>
+        `;
+      };
+
+      const card = document.createElement('article');
+      card.className = `lm-card ${bothComplete ? 'is-complete' : (anyOverdue ? 'is-overdue' : '')}`;
+      card.innerHTML = `
+        <div class="lm-card-head">
+          <button type="button" class="lm-line-btn" data-open-type="line" data-open-code="${line.code}" title="Buka Workspace Line ${line.name}">
+            <span>${line.name}</span>
+            <span class="lm-line-code">${line.short}</span>
+          </button>
+          <span class="lm-overall-label ${overallCls}">${overallText}</span>
+        </div>
+        <div class="lm-status-list">
+          ${buildRowHtml('Absensi', 'abs', absSt)}
+          ${buildRowHtml('Achievements', 'ach', achSt)}
+        </div>
+      `;
+
+      card.querySelectorAll('[data-open-type]').forEach((el) => {
+        el.addEventListener('click', () => {
+          openModule(el.dataset.openType, el.dataset.openCode);
+        });
+      });
+
+      gridLineMonitoring.appendChild(card);
+    });
+
+    if (lmSummaryMeta) {
+      const total = filteredLines.length;
+      const dayPrefix = isToday ? `Hari ini · ${lmFormatLong(targetDt)}` : lmFormatLong(targetDt);
+      const statusParts = [];
+      if (overdueLines > 0) statusParts.push(`${overdueLines} line terlambat >1 hari`);
+      if (pendingOnlyLines > 0) statusParts.push(`${pendingOnlyLines} line menunggu shift`);
+      if (statusParts.length === 0) statusParts.push('Semua line lengkap');
+      lmSummaryMeta.textContent = `${dayPrefix} · Absensi ${absCompleteLines}/${total} · Achievements ${achCompleteLines}/${total} · ${statusParts.join(' · ')}`;
+    }
+
+    if (sidebarHomeCode) {
+      sidebarHomeCode.classList.remove('is-overdue', 'is-pending', 'is-ok');
+      if (overdueLines > 0) {
+        sidebarHomeCode.textContent = `${overdueLines} TELAT`;
+        sidebarHomeCode.classList.add('is-overdue');
+      } else if (pendingOnlyLines > 0) {
+        sidebarHomeCode.textContent = `${pendingOnlyLines} BELUM`;
+        sidebarHomeCode.classList.add('is-pending');
+      } else {
+        sidebarHomeCode.textContent = 'OK';
+        sidebarHomeCode.classList.add('is-ok');
+      }
+    }
+  }
 
   function getTargetUrl(type, code) {
     if (type === 'adm') {
@@ -112,6 +556,9 @@
   }
 
   function renderSidebar() {
+    if (btnSidebarHomeMonitoring) {
+      btnSidebarHomeMonitoring.classList.toggle('active-home', !activeSelection);
+    }
     sidebarAdmList.innerHTML = '';
     sidebarLineList.innerHTML = '';
 
@@ -280,6 +727,7 @@
     btnOpenDirect.classList.add('hidden');
     updatePortalSyncVisibility();
     renderSidebar();
+    renderLineMonitoring(launcherSearch ? launcherSearch.value : '');
 
     if (pushHash && window.location.hash) {
       window.history.pushState(null, '', window.location.pathname);
@@ -317,6 +765,8 @@
       if (portalSyncLabel) {
         portalSyncLabel.textContent = `Tersinkron (${res.masterCount} MP)`;
       }
+      renderLineMonitoring(launcherSearch ? launcherSearch.value : '');
+      renderLauncherCards(launcherSearch ? launcherSearch.value : '');
       if (reloadFrame && activeSelection && appFrame && appFrame.src && appFrame.src !== 'about:blank') {
         const url = getTargetUrl(activeSelection.type, activeSelection.code);
         const sep = url.includes('?') ? '&' : '?';
@@ -344,13 +794,50 @@
     btnPortalSyncGsheets.addEventListener('click', () => runPortalFullGsheetsSync(true));
   }
 
+  if (lmCheckDateInput) {
+    lmCheckDateInput.addEventListener('change', () => {
+      if (lmCheckDateInput.value) {
+        lmSelectedDateIso = lmCheckDateInput.value;
+        renderLineMonitoring(launcherSearch ? launcherSearch.value : '');
+      }
+    });
+  }
+
+  if (btnLmToday) {
+    btnLmToday.addEventListener('click', () => {
+      lmSelectedDateIso = lmTodayIso();
+      if (lmCheckDateInput) lmCheckDateInput.value = lmSelectedDateIso;
+      renderLineMonitoring(launcherSearch ? launcherSearch.value : '');
+    });
+  }
+
+  if (btnLmRefresh) {
+    btnLmRefresh.addEventListener('click', () => runPortalFullGsheetsSync(false));
+  }
+
+  if (btnSidebarHomeMonitoring) {
+    btnSidebarHomeMonitoring.addEventListener('click', () => {
+      showLauncher(true);
+      if (launcherView) launcherView.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+  }
+
   document.getElementById('btnHomeLogo').addEventListener('click', () => showLauncher(true));
   btnBackLauncher.addEventListener('click', () => showLauncher(true));
-  launcherSearch.addEventListener('input', (e) => renderLauncherCards(e.target.value));
+  launcherSearch.addEventListener('input', (e) => {
+    renderLineMonitoring(e.target.value);
+    renderLauncherCards(e.target.value);
+  });
   window.addEventListener('hashchange', syncFromHash);
+  window.addEventListener('storage', () => {
+    if (!activeSelection) {
+      renderLineMonitoring(launcherSearch ? launcherSearch.value : '');
+    }
+  });
 
   document.body.classList.add('portal-anim-enter');
   renderSidebar();
+  renderLineMonitoring('');
   renderLauncherCards('');
   syncFromHash();
   setTimeout(() => document.body.classList.remove('portal-anim-enter'), 720);
@@ -369,8 +856,9 @@
     window.MonitoringCommon.subscribeSyncSignal((ev) => {
       if (!ev) return;
       const changes = ev.changes || {};
-      if (ev.masterChanged || Array.isArray(ev.masterPool) || ev.orphanAlertsChanged || changes.orphanAlertsChanged || ev.orphanAlert || changes.orphanAlert) {
+      if (ev.masterChanged || Array.isArray(ev.masterPool) || ev.orphanAlertsChanged || changes.orphanAlertsChanged || ev.orphanAlert || changes.orphanAlert || ev.absChanged || ev.achChanged) {
         renderSidebar();
+        renderLineMonitoring(launcherSearch ? launcherSearch.value : '');
         renderLauncherCards(launcherSearch ? launcherSearch.value : '');
       }
     }, {

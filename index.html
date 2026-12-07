@@ -25,6 +25,24 @@
       <div class="sidebar-scroll">
         <div class="nav-group">
           <div class="nav-group-label">
+            <span>Beranda</span>
+            <span>Overview</span>
+          </div>
+          <ul class="nav-list">
+            <li>
+              <button type="button" class="nav-btn active-home" id="btnSidebarHomeMonitoring" title="Kembali ke Home Monitoring semua line">
+                <span class="nav-btn-label">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg>
+                  <span>Home Monitoring</span>
+                </span>
+                <span class="nav-btn-code" id="sidebarHomeCode">HOME</span>
+              </button>
+            </li>
+          </ul>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-label">
             <span>Manajemen &amp; Laporan</span>
             <span>Terpadu</span>
           </div>
@@ -84,6 +102,29 @@
               </div>
             </div>
 
+            <section class="module-section lm-section" id="sectionLineMonitoring" aria-label="Line Monitoring">
+              <div class="lm-header">
+                <div class="lm-header-left">
+                  <h2 class="module-heading">Line Monitoring</h2>
+                  <p class="lm-subtitle" id="lmSummaryMeta">Memeriksa status pengisian Absensi &amp; Achievements hari ini...</p>
+                  <div class="lm-legend" aria-label="Keterangan warna shift">
+                    <span class="lm-legend-item"><span class="lm-swatch is-done" aria-hidden="true"></span>Sudah diisi</span>
+                    <span class="lm-legend-item"><span class="lm-swatch is-pending" aria-hidden="true"></span>Belum (hari ini)</span>
+                    <span class="lm-legend-item"><span class="lm-swatch is-overdue" aria-hidden="true"></span>Belum &gt;1 hari</span>
+                  </div>
+                </div>
+                <div class="lm-controls">
+                  <input type="date" id="lmCheckDate" class="lm-date-input" aria-label="Tanggal pemeriksaan Line Monitoring">
+                  <button type="button" class="portal-btn lm-today-btn" id="btnLmToday">Hari Ini</button>
+                  <button type="button" class="portal-btn lm-refresh-btn" id="btnLmRefresh" title="Tarik ulang data terbaru dari Cloud untuk memeriksa status seluruh line">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+                    <span>Cek Ulang</span>
+                  </button>
+                </div>
+              </div>
+              <div class="lm-grid" id="gridLineMonitoring"></div>
+            </section>
+
             <section class="module-section" id="sectionAdm">
               <div class="module-header">
                 <h2 class="module-heading">Manajemen Master, Dossier &amp; Resume Laporan</h2>
@@ -95,7 +136,7 @@
             <section class="module-section" id="sectionLine">
               <div class="module-header">
                 <h2 class="module-heading">Monitoring Line (Absensi &amp; Achievement)</h2>
-                <span class="module-meta">Input, Edit &amp; Manajemen MP per Line · Tab Pindah Absensi &amp; Achievements Tersedia di Dalam Aplikasi</span>
+                <span class="module-meta">Input, Edit &amp; Manajemen MP per Line · Tab Pindah Absensi, Achievements &amp; Dashboard Tersedia di Dalam Aplikasi</span>
               </div>
               <div class="line-grid" id="gridLine"></div>
             </section>

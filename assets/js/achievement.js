@@ -1059,8 +1059,12 @@
                 </select>
               </div>
               <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#334155;cursor:pointer;padding-bottom:7px;user-select:none;">
-                <input type="checkbox" id="exportImgOnlyWithOutput" style="width:14px;height:14px;accent-color:#2563eb;">
+                <input type="checkbox" id="exportImgOnlyWithOutput" checked style="width:14px;height:14px;accent-color:#2563eb;">
                 <span>Hanya MP Output &gt; 0</span>
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#334155;cursor:pointer;padding-bottom:7px;user-select:none;">
+                <input type="checkbox" id="exportImgSortByOutput" style="width:14px;height:14px;accent-color:#2563eb;">
+                <span>Urutkan by Output</span>
               </label>
             </div>
           </div>
@@ -3231,7 +3235,8 @@
     shift: 'ALL',
     layoutMode: 'auto', // 'auto' | 'vertical' | 'horizontal'
     resolvedOrientation: 'vertical',
-    onlyWithOutput: false,
+    onlyWithOutput: true,
+    sortByOutput: false,
     rows: [],
     summary: null,
     canvasWidth: EXPORT_IMG_PORTRAIT_W,
@@ -3331,7 +3336,7 @@
     };
   }
 
-  function buildDailyOutputExportRows(y, m, d, shiftVal, onlyWithOutput) {
+  function buildDailyOutputExportRows(y, m, d, shiftVal, onlyWithOutput, sortByOutput) {
     const baseList = IS_WIRE_COLLECT ? WC_SHIFT_ROWS : lineManpowerList;
     const filteredMps = baseList.filter(mp => {
       if (!mp) return false;
@@ -3340,7 +3345,18 @@
       return C.matchesShiftFilter(mp.shift, shiftVal);
     });
 
-    const rows = filteredMps.map(mp => {
+    const absOrderMap = new Map();
+    if (!IS_WIRE_COLLECT) {
+      const absRoster = C.loadLineRoster(ACTIVE_LINE) || [];
+      absRoster.forEach((mp, idx) => {
+        if (!mp) return;
+        if (mp.nik) absOrderMap.set(String(mp.nik), idx);
+        const norm = C.normalizeNikKey(mp.nik);
+        if (norm && !absOrderMap.has(norm)) absOrderMap.set(norm, idx);
+      });
+    }
+
+    const rows = filteredMps.map((mp, idx) => {
       const rawOut = getMetricVal('OUTPUT', mp, y, m, d);
       const rawWos = getMetricVal('WOS', mp, y, m, d);
       const rawDt = getMetricVal('DOWNTIME', mp, y, m, d);
@@ -3363,11 +3379,17 @@
       const wosPct = (hasWos && effWos > 0) ? (wosVal / effWos) * 100 : null;
       const monthlyAtt = computeMonthlyAttendanceForMp(mp, y, m);
 
+      const normNik = C.normalizeNikKey(mp.nik);
+      const absIdx = absOrderMap.has(String(mp.nik || ''))
+        ? absOrderMap.get(String(mp.nik || ''))
+        : (normNik && absOrderMap.has(normNik) ? absOrderMap.get(normNik) : 100000 + idx);
+
       return {
         nik: mp.nik || '',
         name: mp.name || '-',
         section: mp.section || '-',
         shift: mp.shift || '-',
+        absIdx,
         hasOutput,
         output: outputVal,
         outPct,
@@ -3388,18 +3410,23 @@
       ? rows.filter(r => r.hasOutput && r.output > 0)
       : rows;
 
-    // Sort purely by Output descending (largest at top), then WOS desc, then name
-    finalRows.sort((a, b) => {
-      const aActive = a.hasOutput && a.output > 0 ? 1 : 0;
-      const bActive = b.hasOutput && b.output > 0 ? 1 : 0;
-      if (bActive !== aActive) return bActive - aActive;
-      if (b.output !== a.output) return b.output - a.output;
-      const aHasOut = a.hasOutput ? 1 : 0;
-      const bHasOut = b.hasOutput ? 1 : 0;
-      if (bHasOut !== aHasOut) return bHasOut - aHasOut;
-      if (b.wos !== a.wos) return b.wos - a.wos;
-      return a.name.localeCompare(b.name);
-    });
+    if (sortByOutput) {
+      // Sort by Output descending (largest at top), then WOS desc, then name
+      finalRows.sort((a, b) => {
+        const aActive = a.hasOutput && a.output > 0 ? 1 : 0;
+        const bActive = b.hasOutput && b.output > 0 ? 1 : 0;
+        if (bActive !== aActive) return bActive - aActive;
+        if (b.output !== a.output) return b.output - a.output;
+        const aHasOut = a.hasOutput ? 1 : 0;
+        const bHasOut = b.hasOutput ? 1 : 0;
+        if (bHasOut !== aHasOut) return bHasOut - aHasOut;
+        if (b.wos !== a.wos) return b.wos - a.wos;
+        return a.name.localeCompare(b.name);
+      });
+    } else {
+      // Follow Attendance roster order
+      finalRows.sort((a, b) => a.absIdx - b.absIdx);
+    }
 
     let totalOutput = 0;
     let totalWos = 0;
@@ -3606,9 +3633,9 @@
       ctx.fillStyle = '#e2e8f0';
       ctx.fillRect(x, ry + rowH - 1, w, 1);
 
-      // Rank Badge (#1 Gold, #2 Silver, #3 Bronze, #4+ slate)
+      // Rank Badge (#1 Gold, #2 Silver, #3 Bronze when sorted by output; plain row number when attendance order)
       const rankCx = cRank.x + cRank.w / 2;
-      if (rank <= 3 && row.hasOutput && row.output > 0) {
+      if (opts.sortByOutput && rank <= 3 && row.hasOutput && row.output > 0) {
         ctx.beginPath();
         ctx.arc(rankCx, midY, rankRadius, 0, Math.PI * 2);
         ctx.fillStyle = rank === 1 ? '#f59e0b' : (rank === 2 ? '#64748b' : '#b45309');
@@ -3883,7 +3910,9 @@
       ctx.textBaseline = 'middle';
       ctx.fillText(shiftPillText, padX + 13, 181);
 
-      const sortText = 'URUTAN: OUTPUT TERBESAR  •  2 KOLOM';
+      const sortText = state.sortByOutput
+        ? 'URUTAN: OUTPUT TERBESAR  •  2 KOLOM'
+        : 'URUTAN: SESUAI ABSENSI  •  2 KOLOM';
       const stw = ctx.measureText(sortText).width + 24;
       drawRoundedRectPath(ctx, padX + spw + 10, 164, stw, 34, 9);
       ctx.fillStyle = 'rgba(255,255,255,0.1)';
@@ -3943,7 +3972,8 @@
           shiftFilter: state.shift,
           fontSans,
           fontMono,
-          compactCols: false
+          compactCols: false,
+          sortByOutput: Boolean(state.sortByOutput)
         });
       } else {
         drawExportTablePanel(ctx, {
@@ -3958,7 +3988,8 @@
           shiftFilter: state.shift,
           fontSans,
           fontMono,
-          compactCols: true
+          compactCols: true,
+          sortByOutput: Boolean(state.sortByOutput)
         });
 
         // Subtle dashed center page-break divider between Left and Right columns
@@ -3985,7 +4016,8 @@
           shiftFilter: state.shift,
           fontSans,
           fontMono,
-          compactCols: true
+          compactCols: true,
+          sortByOutput: Boolean(state.sortByOutput)
         });
       }
     } else {
@@ -4034,7 +4066,7 @@
       ctx.textBaseline = 'middle';
       ctx.fillText(shiftPillText, padX + 14, 209);
 
-      const sortText = 'URUTAN: OUTPUT TERBESAR';
+      const sortText = state.sortByOutput ? 'URUTAN: OUTPUT TERBESAR' : 'URUTAN: SESUAI ABSENSI';
       const stw = ctx.measureText(sortText).width + 26;
       drawRoundedRectPath(ctx, padX + spw + 12, 192, stw, 34, 10);
       ctx.fillStyle = 'rgba(255,255,255,0.1)';
@@ -4089,7 +4121,8 @@
         shiftFilter: state.shift,
         fontSans,
         fontMono,
-        compactCols: false
+        compactCols: false,
+        sortByOutput: Boolean(state.sortByOutput)
       });
     }
 
@@ -4154,6 +4187,7 @@
     const shiftInput = document.getElementById('exportImgShift');
     const layoutInput = document.getElementById('exportImgLayout');
     const onlyChk = document.getElementById('exportImgOnlyWithOutput');
+    const sortChk = document.getElementById('exportImgSortByOutput');
     const canvas = document.getElementById('exportImgPreviewCanvas');
     const hintEl = document.getElementById('exportImgStatusHint');
     if (!dateInput || !shiftInput || !canvas) return;
@@ -4166,10 +4200,18 @@
     exportImgState.dateStr = dateStr;
     exportImgState.shift = shiftInput.value || 'ALL';
     exportImgState.layoutMode = (layoutInput && layoutInput.value) ? layoutInput.value : 'auto';
-    exportImgState.onlyWithOutput = Boolean(onlyChk && onlyChk.checked);
+    exportImgState.onlyWithOutput = onlyChk ? Boolean(onlyChk.checked) : true;
+    exportImgState.sortByOutput = sortChk ? Boolean(sortChk.checked) : false;
 
     const applyRender = () => {
-      const built = buildDailyOutputExportRows(y, m, d, exportImgState.shift, exportImgState.onlyWithOutput);
+      const built = buildDailyOutputExportRows(
+        y,
+        m,
+        d,
+        exportImgState.shift,
+        exportImgState.onlyWithOutput,
+        exportImgState.sortByOutput
+      );
       exportImgState.rows = built.rows;
       exportImgState.summary = built.summary;
 
@@ -4180,7 +4222,8 @@
         const orientLabel = exportImgState.resolvedOrientation === 'horizontal'
           ? 'Horizontal 2 Kolom'
           : 'Vertikal 1 Kolom';
-        hintEl.textContent = `${s.totalMp} MP (${s.activeMpCount} ada output) · Output ${formatCompactNumber(s.totalOutput)} · WOS ${formatCompactNumber(s.totalWos)} · DT ${formatCompactNumber(s.totalDowntime)} · ${orientLabel} (${exportImgState.canvasWidth}×${exportImgState.canvasHeight} px)`;
+        const orderLabel = exportImgState.sortByOutput ? 'Urut Output' : 'Sesuai Absen';
+        hintEl.textContent = `${s.totalMp} MP (${s.activeMpCount} ada output) · Output ${formatCompactNumber(s.totalOutput)} · WOS ${formatCompactNumber(s.totalWos)} · DT ${formatCompactNumber(s.totalDowntime)} · ${orderLabel} · ${orientLabel} (${exportImgState.canvasWidth}×${exportImgState.canvasHeight} px)`;
       }
     };
 
@@ -4201,6 +4244,8 @@
     const modal = document.getElementById('exportImgModal');
     const dateInput = document.getElementById('exportImgDate');
     const shiftInput = document.getElementById('exportImgShift');
+    const onlyChk = document.getElementById('exportImgOnlyWithOutput');
+    const sortChk = document.getElementById('exportImgSortByOutput');
     if (!modal || !dateInput || !shiftInput) return;
 
     const cfg = (opts && typeof opts === 'object' && !(opts instanceof Event)) ? opts : {};
@@ -4209,6 +4254,9 @@
     const desiredShift = cfg.shift || currentShift || 'ALL';
     const hasShiftOpt = Array.from(shiftInput.options).some(o => o.value === desiredShift);
     shiftInput.value = hasShiftOpt ? desiredShift : 'ALL';
+
+    if (onlyChk) onlyChk.checked = true;
+    if (sortChk) sortChk.checked = false;
 
     modal.classList.remove('hidden');
     refreshExportImgPreview();
@@ -4330,6 +4378,7 @@
     const exportImgShiftEl = document.getElementById('exportImgShift');
     const exportImgLayoutEl = document.getElementById('exportImgLayout');
     const exportImgOnlyEl = document.getElementById('exportImgOnlyWithOutput');
+    const exportImgSortEl = document.getElementById('exportImgSortByOutput');
     const btnDlImg = document.getElementById('btnDownloadExportImg');
     const btnCopyImg = document.getElementById('btnCopyExportImg');
 
@@ -4343,6 +4392,7 @@
     if (exportImgShiftEl) exportImgShiftEl.addEventListener('change', refreshExportImgPreview);
     if (exportImgLayoutEl) exportImgLayoutEl.addEventListener('change', refreshExportImgPreview);
     if (exportImgOnlyEl) exportImgOnlyEl.addEventListener('change', refreshExportImgPreview);
+    if (exportImgSortEl) exportImgSortEl.addEventListener('change', refreshExportImgPreview);
     if (btnDlImg) btnDlImg.addEventListener('click', downloadExportImgPng);
     if (btnCopyImg) btnCopyImg.addEventListener('click', copyExportImgToClipboard);
 
