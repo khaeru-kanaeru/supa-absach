@@ -46,6 +46,14 @@
   let lastRenderedMpCount = 0;
   let gridAnimTimer = null;
 
+  let activeInputAnchor = { rowIdx: 0, colIdx: 0 }; // colIdx: 0=out, 1=wos, 2=dt
+  let activeBulkAnchor = { rowIdx: 0, slotIdx: 0 };
+  let bypassInputGatekeeper = false;
+  let bypassBulkGatekeeper = false;
+  let currentBulkDates = [];
+  let currentBulkMps = [];
+  let currentBulkMetrics = [];
+
   /* ================= STORAGE & HELPERS ================= */
   function emptyMonthObj() {
     return { OUTPUT: {}, WOS: {}, DOWNTIME: {}, STATUS: {} };
@@ -765,7 +773,7 @@
           <div class="modal-header">
             <div>
               <h2 class="modal-title" id="achievementModalTitle">Input Achievement Produksi</h2>
-              <p class="modal-subtitle" id="achievementModalSubtitle">Tekan Enter untuk pindah cepat: Output &rarr; WOS &rarr; DT &rarr; baris MP selanjutnya.</p>
+              <p class="modal-subtitle" id="achievementModalSubtitle">Tekan Enter untuk pindah cepat, atau klik sel &amp; langsung Ctrl+V cell dari Excel.</p>
             </div>
             <button type="button" class="modal-close" id="btnCloseInputModal" aria-label="Tutup">${C.ICONS.close}</button>
           </div>
@@ -792,6 +800,29 @@
               <label class="field-label">&nbsp;</label>
               <button type="button" class="btn btn-secondary" id="btnBackToEditCc">${C.ICONS.users}<span>Edit Peserta CC</span></button>
             </div>
+            ${IS_WIRE_COLLECT ? '' : `<label class="check-label" style="padding-bottom:6px;" title="Buka semua MP untuk input/paste Achievement meski absensi belum diisi">
+              <input type="checkbox" id="inputBypassGatekeeper">
+              <span>Bypass Absensi</span>
+            </label>`}
+            <div class="field-col">
+              <label class="field-label">&nbsp;</label>
+              <button type="button" class="btn btn-secondary" id="btnToggleInputPaste" title="Tempel raw cell dari Excel (atau klik sel &amp; Ctrl+V)">${C.ICONS.excel}<span>Tempel Excel</span></button>
+            </div>
+          </div>
+
+          <div class="excel-paste-drawer hidden" id="inputPasteDrawer">
+            <div class="excel-paste-head">
+              <span class="excel-paste-title">Tempel Raw Cell Excel (Auto-Parse Kolom)</span>
+              <span class="excel-paste-hint">Bisa angka Output/WOS/DT saja maupun tabel lengkap (No / NIK / Nama / Target / % / Output / WOS / DT)</span>
+            </div>
+            <textarea id="inputPasteTextarea" class="excel-paste-textarea" rows="3" placeholder="Klik di sini lalu tekan Ctrl+V dari Excel..."></textarea>
+            <div class="excel-paste-foot">
+              <span class="excel-paste-meta" id="inputPastePreview">Atau klik salah satu sel di tabel lalu langsung tekan Ctrl+V.</span>
+              <div class="excel-paste-actions">
+                <button type="button" class="btn btn-sm" id="btnCloseInputPaste">Tutup</button>
+                <button type="button" class="btn btn-sm btn-primary" id="btnApplyInputPaste">Terapkan</button>
+              </div>
+            </div>
           </div>
 
           <div class="gatekeeper-summary-bar hidden" id="achGatekeeperBar"></div>
@@ -799,7 +830,7 @@
           <div class="modal-body flush custom-scroll" id="modalMpContainer" style="max-height:54vh;"></div>
 
           <div class="modal-footer">
-            <span style="font-size:11.5px;color:#64748b;">Gatekeeper Absensi aktif: hanya MP Hadir (H) yang dapat diisi Achievement.</span>
+            <span style="font-size:11.5px;color:#64748b;">Gatekeeper Absensi aktif · Tips: Klik sel &amp; tekan Ctrl+V untuk paste langsung dari Excel.</span>
             <button type="button" class="btn btn-primary" id="btnSaveAchievements">${C.ICONS.save}<span>Simpan Nilai</span></button>
           </div>
         </div>
@@ -836,7 +867,7 @@
           <div class="modal-header">
             <div>
               <h2 class="modal-title">Edit Achievement Multi-Hari (Tampilan Spreadsheet)</h2>
-              <p class="modal-subtitle">Edit nilai Output, WOS, dan Downtime untuk banyak tanggal sekaligus. Tekan Enter untuk sel berikutnya.</p>
+              <p class="modal-subtitle">Klik sel lalu Ctrl+V langsung dari Excel (auto-parse kolom NIK, Nama, Tanggal &amp; Out/WOS/DT), atau Enter untuk sel berikutnya.</p>
             </div>
             <button type="button" class="modal-close" id="btnCloseBulkEdit" aria-label="Tutup">${C.ICONS.close}</button>
           </div>
@@ -877,12 +908,35 @@
               <label class="field-label" for="bulkSearch">Cari</label>
               <input type="text" id="bulkSearch" class="ctrl-input" style="min-width:0;width:100%;" placeholder="Nama / NIK...">
             </div>
+            ${IS_WIRE_COLLECT ? '' : `<label class="check-label" style="padding-bottom:6px;" title="Buka semua sel untuk input/paste Achievement meski absensi belum diisi">
+              <input type="checkbox" id="bulkBypassGatekeeper">
+              <span>Bypass Absensi</span>
+            </label>`}
+            <div class="field-col">
+              <label class="field-label">&nbsp;</label>
+              <button type="button" class="btn btn-secondary" id="btnToggleBulkPaste" title="Tempel raw cell dari Excel (atau klik sel &amp; Ctrl+V)">${C.ICONS.excel}<span>Tempel Excel</span></button>
+            </div>
+          </div>
+
+          <div class="excel-paste-drawer hidden" id="bulkPasteDrawer">
+            <div class="excel-paste-head">
+              <span class="excel-paste-title">Tempel Raw Cell Excel ke Spreadsheet (Auto-Parse Kolom)</span>
+              <span class="excel-paste-hint">Mendukung blok angka saja maupun tabel lengkap (No / NIK / Nama / Tanggal / Out / WOS / DT)</span>
+            </div>
+            <textarea id="bulkPasteTextarea" class="excel-paste-textarea" rows="3" placeholder="Klik di sini lalu tekan Ctrl+V dari Excel..."></textarea>
+            <div class="excel-paste-foot">
+              <span class="excel-paste-meta" id="bulkPastePreview">Atau klik salah satu sel di tabel lalu tekan Ctrl+V langsung.</span>
+              <div class="excel-paste-actions">
+                <button type="button" class="btn btn-sm" id="btnCloseBulkPaste">Tutup</button>
+                <button type="button" class="btn btn-sm btn-primary" id="btnApplyBulkPaste">Terapkan</button>
+              </div>
+            </div>
           </div>
 
           <div class="modal-body flush custom-scroll" id="bulkEditTableWrap" style="max-height:58vh;"></div>
 
           <div class="modal-footer">
-            <span style="font-size:11.5px;color:#64748b;">Navigasi cepat: Enter &rarr; kanan &rarr; baris bawah.</span>
+            <span style="font-size:11.5px;color:#64748b;">Navigasi cepat: Enter &rarr; kanan &rarr; baris bawah · Klik sel &amp; Ctrl+V untuk tempel dari Excel.</span>
             <button type="button" class="btn btn-primary" id="btnSaveBulkEdit">${C.ICONS.save}<span>Simpan Perubahan</span></button>
           </div>
         </div>
@@ -2146,12 +2200,18 @@
     }
 
     document.getElementById('modalSearch').value = '';
+    bypassInputGatekeeper = false;
+    const bypassChk = document.getElementById('inputBypassGatekeeper');
+    if (bypassChk) bypassChk.checked = false;
+    activeInputAnchor = { rowIdx: 0, colIdx: 0 };
     renderModalMpList();
     document.getElementById('inputModal').classList.remove('hidden');
   }
 
   function closeInputModal() {
     document.getElementById('inputModal').classList.add('hidden');
+    const drawer = document.getElementById('inputPasteDrawer');
+    if (drawer) drawer.classList.add('hidden');
   }
 
   function getModalTargetMps() {
@@ -2324,12 +2384,13 @@
     const [y, m, d] = dateVal.split('-').map(Number);
 
     if (IS_WIRE_COLLECT) {
-      const wcRows = WC_SHIFT_ROWS.map(row => {
+      activeInputAnchor = { rowIdx: 0, colIdx: 0 };
+      const wcRows = WC_SHIFT_ROWS.map((row, ri) => {
         const o = getMetricVal('OUTPUT', row, y, m, d);
         return `
-          <tr class="mp-modal-row" data-name="${C.escapeHtml(row.name.toLowerCase())}" data-nik="${C.escapeHtml(row.nik)}">
+          <tr class="mp-modal-row" data-name="${C.escapeHtml(row.name.toLowerCase())}" data-display-name="${C.escapeHtml(row.name)}" data-section="WIRE COLLECT" data-shift="${C.escapeHtml(row.shift)}" data-nik="${C.escapeHtml(row.nik)}" data-row-idx="${ri}">
             <td class="excel-meta sticky-col-name" title="${C.escapeHtml(row.name)}">${C.escapeHtml(row.name)}</td>
-            <td style="width:180px;"><input type="number" step="any" class="excel-input excel-nav inp-out" data-col="out" data-nik="${C.escapeHtml(row.nik)}" data-name="${C.escapeHtml(row.name)}" value="${o !== undefined ? o : ''}" placeholder="0"></td>
+            <td style="width:180px;"><input type="number" step="any" class="excel-input excel-nav inp-out" data-col="out" data-col-idx="0" data-row="${ri}" data-nik="${C.escapeHtml(row.nik)}" data-name="${C.escapeHtml(row.name)}" value="${o !== undefined ? o : ''}" placeholder="0"></td>
           </tr>
         `;
       }).join('');
@@ -2359,15 +2420,17 @@
       return;
     }
 
-    // GATEKEEPER ABSENSI: Hanya MP berstatus Hadir (H) yang boleh diisi Achievement
+    // GATEKEEPER ABSENSI: Hanya MP berstatus Hadir (H), kecuali jika mode Bypass aktif
     const gate = C.evaluateAttendanceGate(ACTIVE_LINE, rawList, dateVal);
     const presentMps = gate.present.map(x => x.mp);
     const absentSummary = gate.absent.map(x => `${x.mp.name} (${x.status})`);
+    const bypassChkEl = document.getElementById('inputBypassGatekeeper');
+    if (bypassChkEl) bypassChkEl.checked = bypassInputGatekeeper;
 
-    if (presentMps.length === 0) {
+    if (!bypassInputGatekeeper && presentMps.length === 0) {
       saveBtn.disabled = true;
       const reasonMsg = gate.unmarked.length > 0
-        ? `Absensi untuk tanggal <strong>${C.formatDisplayDate(dateVal)}</strong> belum diisi (${gate.unmarked.length} MP belum memiliki status kehadiran). Data kehadiran yang valid (Hadir / H) adalah prasyarat untuk mengisi Achievement.`
+        ? `Absensi untuk tanggal <strong>${C.formatDisplayDate(dateVal)}</strong> belum diisi (${gate.unmarked.length} MP belum memiliki status kehadiran). Anda dapat mengisi absensi dulu atau klik <strong>Bypass Absensi</strong> untuk langsung mengisi Achievement.`
         : `Tidak ada MP berstatus <strong>Hadir (H)</strong> pada tanggal <strong>${C.formatDisplayDate(dateVal)}</strong> (${gate.absent.length} MP berstatus tidak hadir / OFF / Libur).`;
 
       container.innerHTML = `
@@ -2375,14 +2438,23 @@
           <h3 class="gatekeeper-block-title">Gatekeeper Absensi: Input Achievement Terkunci</h3>
           <p class="gatekeeper-block-desc">${reasonMsg}</p>
           <div class="gatekeeper-block-actions">
-            <button type="button" class="btn btn-success" id="btnTriggerQuickAtt">${C.ICONS.plus} Isi / Validasi Absensi Tanggal Ini</button>
+            <button type="button" class="btn btn-primary" id="btnBypassInputGatekeeper">Bypass Absensi (Input Langsung)</button>
+            <button type="button" class="btn btn-success" id="btnTriggerQuickAtt">${C.ICONS.plus} Isi / Validasi Absensi</button>
             ${IS_EMBEDDED
-              ? `<button type="button" class="btn" id="btnSwitchAbsParent">Buka Tab Absensi Line</button>`
-              : `<a href="${C.appUrl(`line.html?line=${C.getLineCode(ACTIVE_LINE)}&module=abs`)}" class="btn">Buka Halaman Absensi Line</a>`
+              ? `<button type="button" class="btn" id="btnSwitchAbsParent">Buka Tab Absensi</button>`
+              : `<a href="${C.appUrl(`line.html?line=${C.getLineCode(ACTIVE_LINE)}&module=abs`)}" class="btn">Buka Halaman Absensi</a>`
             }
           </div>
         </div>
       `;
+      const btnBypass = document.getElementById('btnBypassInputGatekeeper');
+      if (btnBypass) {
+        btnBypass.addEventListener('click', () => {
+          bypassInputGatekeeper = true;
+          if (bypassChkEl) bypassChkEl.checked = true;
+          renderModalMpList();
+        });
+      }
       const btnQuick = document.getElementById('btnTriggerQuickAtt');
       if (btnQuick) btnQuick.addEventListener('click', openQuickAttendanceGateModal);
       const btnSwAbs = document.getElementById('btnSwitchAbsParent');
@@ -2395,30 +2467,71 @@
       return;
     }
 
-    // Gatekeeper summary bar showing present vs excluded absent MPs
+    const inputMps = bypassInputGatekeeper ? rawList : presentMps;
+
+    // Gatekeeper summary bar showing present/bypass status
     gateBar.classList.remove('hidden');
-    gateBar.innerHTML = `
-      <div class="gatekeeper-meta-line">
-        <span>Gatekeeper Absensi Aktif</span>
-        <span class="gatekeeper-sep">·</span>
-        <strong style="color:#15803d;">${presentMps.length} MP Hadir (Siap Input)</strong>
-        ${gate.absent.length > 0 ? `<span class="gatekeeper-sep">·</span><span title="${C.escapeHtml(absentSummary.join(', '))}">${gate.absent.length} Tidak Hadir (Dikecualikan)</span>` : ''}
-        ${gate.unmarked.length > 0 ? `<span class="gatekeeper-sep">·</span><span style="color:#b45309;">${gate.unmarked.length} Belum Diabsen</span>` : ''}
-      </div>
-      <button type="button" class="btn btn-xs" id="btnEditAttInline">Ubah Absensi Tgl Ini</button>
-    `;
+    if (bypassInputGatekeeper) {
+      gateBar.innerHTML = `
+        <div class="gatekeeper-meta-line">
+          <strong style="color:#b45309;">Mode Bypass Absensi Aktif</strong>
+          <span class="gatekeeper-sep">·</span>
+          <span>Semua <strong>${inputMps.length} MP</strong> terbuka untuk input/paste</span>
+          ${gate.unmarked.length > 0 ? `<span class="gatekeeper-sep">·</span><span>${gate.unmarked.length} belum diabsen</span>` : ''}
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <button type="button" class="btn btn-xs" id="btnEditAttInline">Isi Absensi Tgl Ini</button>
+          <button type="button" class="btn btn-xs" id="btnDisableBypassInline">Aktifkan Gatekeeper</button>
+        </div>
+      `;
+      const btnOff = document.getElementById('btnDisableBypassInline');
+      if (btnOff) {
+        btnOff.addEventListener('click', () => {
+          bypassInputGatekeeper = false;
+          if (bypassChkEl) bypassChkEl.checked = false;
+          renderModalMpList();
+        });
+      }
+    } else {
+      gateBar.innerHTML = `
+        <div class="gatekeeper-meta-line">
+          <span>Gatekeeper Absensi Aktif</span>
+          <span class="gatekeeper-sep">·</span>
+          <strong style="color:#15803d;">${presentMps.length} MP Hadir (Siap Input)</strong>
+          ${gate.absent.length > 0 ? `<span class="gatekeeper-sep">·</span><span title="${C.escapeHtml(absentSummary.join(', '))}">${gate.absent.length} Tidak Hadir</span>` : ''}
+          ${gate.unmarked.length > 0 ? `<span class="gatekeeper-sep">·</span><span style="color:#b45309;">${gate.unmarked.length} Belum Diabsen</span>` : ''}
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;">
+          ${presentMps.length < rawList.length ? `<button type="button" class="btn btn-xs" id="btnBypassPartialInline">Bypass (${rawList.length} MP)</button>` : ''}
+          <button type="button" class="btn btn-xs" id="btnEditAttInline">Ubah Absensi Tgl Ini</button>
+        </div>
+      `;
+      const btnPartBypass = document.getElementById('btnBypassPartialInline');
+      if (btnPartBypass) {
+        btnPartBypass.addEventListener('click', () => {
+          bypassInputGatekeeper = true;
+          if (bypassChkEl) bypassChkEl.checked = true;
+          renderModalMpList();
+        });
+      }
+    }
     document.getElementById('btnEditAttInline').addEventListener('click', openQuickAttendanceGateModal);
 
-    const rows = presentMps.map(mp => {
+    activeInputAnchor = { rowIdx: 0, colIdx: 0 };
+    const rows = inputMps.map((mp, ri) => {
       const o = getMetricVal('OUTPUT', mp, y, m, d);
       const w = getMetricVal('WOS', mp, y, m, d);
       const dt = getMetricVal('DOWNTIME', mp, y, m, d);
+      const attSt = bypassInputGatekeeper ? C.getAttendanceStatusForMp(ACTIVE_LINE, mp, y, m, d) : 'H';
+      const attBadge = (bypassInputGatekeeper && attSt !== 'H')
+        ? ` <span style="font-size:10px;color:${attSt ? '#dc2626' : '#b45309'};font-weight:600;">(${C.escapeHtml(attSt || 'Belum Absen')})</span>`
+        : '';
       return `
-        <tr class="mp-modal-row" data-name="${C.escapeHtml(mp.name.toLowerCase())}" data-nik="${C.escapeHtml(mp.nik)}">
-          <td class="excel-meta sticky-col-name" title="${C.escapeHtml(mp.name)}">${C.escapeHtml(mp.name)}</td>
-          <td style="width:128px;"><input type="number" step="any" class="excel-input excel-nav inp-out" data-col="out" data-nik="${C.escapeHtml(mp.nik)}" data-name="${C.escapeHtml(mp.name)}" value="${o !== undefined ? o : ''}" placeholder="-"></td>
-          <td style="width:128px;"><input type="number" step="any" class="excel-input excel-nav inp-wos" data-col="wos" data-nik="${C.escapeHtml(mp.nik)}" value="${w !== undefined ? w : ''}" placeholder="-" style="color:#4338ca;"></td>
-          <td style="width:128px;"><input type="number" step="any" class="excel-input excel-nav inp-dt" data-col="dt" data-nik="${C.escapeHtml(mp.nik)}" value="${dt !== undefined ? dt : ''}" placeholder="-" style="color:#dc2626;"></td>
+        <tr class="mp-modal-row" data-name="${C.escapeHtml(mp.name.toLowerCase())}" data-display-name="${C.escapeHtml(mp.name)}" data-section="${C.escapeHtml(mp.section || '-')}" data-shift="${C.escapeHtml(mp.shift || '')}" data-nik="${C.escapeHtml(mp.nik)}" data-row-idx="${ri}">
+          <td class="excel-meta sticky-col-name" title="${C.escapeHtml(mp.name)} (${C.escapeHtml(mp.nik)})">${C.escapeHtml(mp.name)}${attBadge}</td>
+          <td style="width:128px;"><input type="number" step="any" class="excel-input excel-nav inp-out" data-col="out" data-col-idx="0" data-row="${ri}" data-nik="${C.escapeHtml(mp.nik)}" data-name="${C.escapeHtml(mp.name)}" value="${o !== undefined ? o : ''}" placeholder="-"></td>
+          <td style="width:128px;"><input type="number" step="any" class="excel-input excel-nav inp-wos" data-col="wos" data-col-idx="1" data-row="${ri}" data-nik="${C.escapeHtml(mp.nik)}" value="${w !== undefined ? w : ''}" placeholder="-" style="color:#4338ca;"></td>
+          <td style="width:128px;"><input type="number" step="any" class="excel-input excel-nav inp-dt" data-col="dt" data-col-idx="2" data-row="${ri}" data-nik="${C.escapeHtml(mp.nik)}" value="${dt !== undefined ? dt : ''}" placeholder="-" style="color:#dc2626;"></td>
         </tr>
       `;
     }).join('');
@@ -2427,7 +2540,7 @@
       <table class="excel-table">
         <thead>
           <tr>
-            <th class="text-left sticky-col-name">Nama Manpower (Hadir)</th>
+            <th class="text-left sticky-col-name">${bypassInputGatekeeper ? 'Nama Manpower (Bypass Absensi)' : 'Nama Manpower (Hadir)'}</th>
             <th style="width:128px;">Output (Pcs)</th>
             <th style="width:128px;">WOS (Qty)</th>
             <th style="width:128px;">Downtime (Mnt)</th>
@@ -2522,6 +2635,885 @@
     openExportImgModal({ dateStr: dateVal, shift: exportShift });
   }
 
+  /* ================= EXCEL RAW CLIPBOARD & AUTO-PARSE ENGINE ================= */
+  function parseExcelRawGrid(rawText) {
+    const text = String(rawText == null ? '' : rawText).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    if (!text.trim()) return [];
+
+    let delimiter = '\t';
+    if (!text.includes('\t')) {
+      const nonEmptyLines = text.split('\n').filter(l => l.trim() !== '');
+      if (nonEmptyLines.some(l => l.includes(';'))) delimiter = ';';
+      else if (nonEmptyLines.some(l => l.includes(','))) {
+        // Only split by comma when it looks multi-column (avoid breaking "1,250" or "1,250,000" numbers)
+        const looksMultiCol = nonEmptyLines.every(l => {
+          const t = l.trim();
+          const parts = t.split(',');
+          return parts.length >= 2 &&
+            !/^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(t) &&
+            !/^\d+,\d{1,2}$/.test(t);
+        });
+        if (looksMultiCol) delimiter = ',';
+      }
+    }
+
+    const rows = [];
+    let row = [];
+    let cell = '';
+    let inQuotes = false;
+
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (inQuotes) {
+        if (ch === '"') {
+          if (text[i + 1] === '"') {
+            cell += '"';
+            i++;
+          } else {
+            inQuotes = false;
+          }
+        } else {
+          cell += ch;
+        }
+      } else if (ch === '"' && cell === '') {
+        inQuotes = true;
+      } else if (ch === delimiter) {
+        row.push(cell);
+        cell = '';
+      } else if (ch === '\n') {
+        row.push(cell);
+        rows.push(row);
+        row = [];
+        cell = '';
+      } else {
+        cell += ch;
+      }
+    }
+    if (cell.length > 0 || row.length > 0) {
+      row.push(cell);
+      rows.push(row);
+    }
+
+    while (rows.length > 0 && rows[rows.length - 1].every(c => String(c || '').trim() === '')) {
+      rows.pop();
+    }
+    if (rows.length === 0) return [];
+
+    const maxCols = rows.reduce((mx, r) => Math.max(mx, r.length), 0);
+    return rows.map(r => {
+      const copy = r.map(c => String(c == null ? '' : c).replace(/\u00a0/g, ' ').trim());
+      while (copy.length < maxCols) copy.push('');
+      return copy;
+    });
+  }
+
+  function extractPasteTextFromEvent(e) {
+    const cd = e && e.clipboardData;
+    if (!cd) return '';
+    const plain = cd.getData('text/plain');
+    if (plain && plain.trim()) return plain;
+
+    const html = cd.getData('text/html');
+    if (html && /<tr[\s>]/i.test(html)) {
+      try {
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(html, 'text/html');
+        const trs = Array.from(doc.querySelectorAll('tr'));
+        const lines = trs.map(tr =>
+          Array.from(tr.querySelectorAll('th,td'))
+            .map(td => String(td.textContent || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim())
+            .join('\t')
+        ).filter(line => line.replace(/\t/g, '').trim() !== '');
+        if (lines.length > 0) return lines.join('\n');
+      } catch (_e) { /* ignore html fallback failure */ }
+    }
+    return plain || '';
+  }
+
+  function parseAchNumericCell(raw) {
+    const clean = String(raw == null ? '' : raw).replace(/\u00a0/g, ' ').trim();
+    if (!clean) return { valid: true, value: '', isBlank: true, isExplicitClear: false };
+    if (clean === '-' || clean === '—' || clean === '–') {
+      return { valid: true, value: '', isBlank: true, isExplicitClear: true };
+    }
+    if (/%$/.test(clean)) return { valid: false, isPercent: true };
+
+    let numStr = clean.replace(/\s*(?:pcs|mnt|menit|min)$/i, '').trim();
+    if (/^\d{1,3}(?:\s\d{3})+$/.test(numStr)) {
+      numStr = numStr.replace(/\s+/g, '');
+    } else if (/^\d{1,3}(\.\d{3})+$/.test(numStr)) {
+      numStr = numStr.replace(/\./g, '');
+    } else if (/^\d{1,3}(,\d{3})+$/.test(numStr)) {
+      numStr = numStr.replace(/,/g, '');
+    } else if (/^\d{1,3}(\.\d{3})+,\d+$/.test(numStr)) {
+      numStr = numStr.replace(/\./g, '').replace(',', '.');
+    } else if (/^\d{1,3}(,\d{3})+\.\d+$/.test(numStr)) {
+      numStr = numStr.replace(/,/g, '');
+    } else if (/^\d+,\d+$/.test(numStr)) {
+      numStr = numStr.replace(',', '.');
+    }
+
+    if (!/^\d+(?:\.\d+)?$/.test(numStr)) return { valid: false };
+    const n = Number(numStr);
+    if (!Number.isFinite(n) || n < 0) return { valid: false };
+    return { valid: true, value: String(n), num: n, isBlank: false };
+  }
+
+  function cleanPastedNikToken(raw) {
+    return String(raw || '')
+      .replace(/\u00a0/g, ' ')
+      .trim()
+      .replace(/^'+/, '')
+      .replace(/\s+/g, '')
+      .toUpperCase();
+  }
+
+  function normAchPasteName(str) {
+    return String(str || '').replace(/\u00a0/g, ' ').trim().replace(/\s+/g, ' ').toLowerCase();
+  }
+
+  function buildAchMpLookup(mps) {
+    const byNik = new Map();
+    const byNormNik = new Map();
+    const byName = new Map();
+
+    (mps || []).forEach((mp, idx) => {
+      if (!mp) return;
+      const rawNik = cleanPastedNikToken(mp.nik);
+      if (rawNik && !byNik.has(rawNik)) byNik.set(rawNik, idx);
+      const normNik = C.normalizeNikKey(rawNik);
+      if (normNik && !byNormNik.has(normNik)) byNormNik.set(normNik, idx);
+
+      const nName = normAchPasteName(mp.name);
+      if (nName) {
+        if (!byName.has(nName)) byName.set(nName, []);
+        byName.get(nName).push(idx);
+      }
+      if (IS_WIRE_COLLECT && mp.shift) {
+        const shName = normAchPasteName(mp.shift);
+        if (shName) {
+          if (!byName.has(shName)) byName.set(shName, []);
+          byName.get(shName).push(idx);
+        }
+      }
+    });
+
+    return { mps: mps || [], byNik, byNormNik, byName };
+  }
+
+  function resolveAchMpIndex(lookup, rawNik, rawName, allowPartial = true) {
+    if (rawNik) {
+      const upNik = cleanPastedNikToken(rawNik);
+      if (upNik && lookup.byNik.has(upNik)) return lookup.byNik.get(upNik);
+      const nNik = C.normalizeNikKey(upNik);
+      if (nNik && lookup.byNormNik.has(nNik)) return lookup.byNormNik.get(nNik);
+    }
+    if (rawName) {
+      const nName = normAchPasteName(rawName);
+      if (nName && lookup.byName.has(nName)) return lookup.byName.get(nName)[0];
+      if (allowPartial && nName.length >= 3) {
+        const partialHits = [];
+        lookup.mps.forEach((mp, idx) => {
+          const cand = normAchPasteName(mp && mp.name);
+          const shCand = IS_WIRE_COLLECT ? normAchPasteName(mp && mp.shift) : '';
+          if ((cand && (cand.includes(nName) || nName.includes(cand))) ||
+              (shCand && (shCand.includes(nName) || nName.includes(shCand)))) {
+            partialHits.push(idx);
+          }
+        });
+        if (partialHits.length === 1) return partialHits[0];
+      }
+    }
+    return -1;
+  }
+
+  const ACH_PASTE_MONTH_MAP = {
+    jan: 1, januari: 1, january: 1,
+    feb: 2, februari: 2, february: 2, peb: 2,
+    mar: 3, maret: 3, march: 3,
+    apr: 4, april: 4,
+    mei: 5, may: 5,
+    jun: 6, juni: 6, june: 6,
+    jul: 7, juli: 7, july: 7,
+    agu: 8, agt: 8, aug: 8, agustus: 8, august: 8,
+    sep: 9, sept: 9, september: 9,
+    okt: 10, oct: 10, oktober: 10, october: 10,
+    nov: 11, nop: 11, november: 11,
+    des: 12, dec: 12, desember: 12, december: 12
+  };
+
+  function matchAchDateHeaderToCol(headerStr, dates) {
+    if (!Array.isArray(dates) || dates.length === 0) return -1;
+    let raw = String(headerStr || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!raw) return -1;
+    // Strip optional leading Indonesian/English day name like "Sen, 5 Des" or "Mon 05/12"
+    raw = raw.replace(/^(?:sen(?:in)?|sel(?:asa)?|rab(?:u)?|kam(?:is)?|jum(?:at)?|sab(?:tu)?|min(?:ggu)?|mon|tue|wed|thu|fri|sat|sun)[,.\s]+/i, '').trim();
+    const low = raw.toLowerCase();
+
+    let m = low.match(/^(\d{4})[\/\-.](\d{1,2})[\/\-.](\d{1,2})$/);
+    if (m) {
+      const iso = `${m[1]}-${C.pad2(Number(m[2]))}-${C.pad2(Number(m[3]))}`;
+      return dates.findIndex(dt => dt.iso === iso);
+    }
+
+    m = low.match(/^(\d{1,2})[\/\-.](\d{1,2})(?:[\/\-.](\d{2,4}))?$/);
+    if (m) {
+      const a = Number(m[1]);
+      const b = Number(m[2]);
+      const yrRaw = m[3] ? Number(m[3]) : null;
+      const yr = yrRaw ? (yrRaw < 100 ? 2000 + yrRaw : yrRaw) : null;
+      const idx = dates.findIndex(dt =>
+        ((dt.d === a && dt.m === b) || (b > 12 && dt.d === b && dt.m === a)) &&
+        (!yr || dt.y === yr)
+      );
+      if (idx !== -1) return idx;
+    }
+
+    m = low.match(/^(\d{1,2})[\s\-]+([a-z]+)(?:[\s\-]+(\d{2,4}))?$/);
+    if (m && ACH_PASTE_MONTH_MAP[m[2]]) {
+      const d = Number(m[1]);
+      const mo = ACH_PASTE_MONTH_MAP[m[2]];
+      const yrRaw = m[3] ? Number(m[3]) : null;
+      const yr = yrRaw ? (yrRaw < 100 ? 2000 + yrRaw : yrRaw) : null;
+      const idx = dates.findIndex(dt => dt.d === d && dt.m === mo && (!yr || dt.y === yr));
+      if (idx !== -1) return idx;
+    }
+
+    m = low.match(/^(?:tgl\.?\s*)?(\d{1,2})$/);
+    if (m) {
+      const dayNum = Number(m[1]);
+      if (dayNum >= 1 && dayNum <= 31) {
+        return dates.findIndex(dt => dt.d === dayNum);
+      }
+    }
+
+    return -1;
+  }
+
+  function parseAchMetricToken(headerStr) {
+    const up = String(headerStr || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim().toUpperCase();
+    if (!up) return null;
+    if (/^(OUT|OUTPUT|ACTUAL|AKTUAL|ACT|AKTUAL OUTPUT|ACTUAL OUTPUT|OUTPUT AKTUAL|OUTPUT ACTUAL|OUT \(PCS\)|OUTPUT \(PCS\)|HASIL|HASIL OUTPUT|QTY OUT|QTY OUTPUT|PCS)$/.test(up)) return 'OUTPUT';
+    if (/^(WOS|AKTUAL WOS|ACTUAL WOS|WOS AKTUAL|WOS ACTUAL|WOS \(QTY\)|WOS \(PCS\)|QTY WOS)$/.test(up)) return 'WOS';
+    if (/^(DT|DOWNTIME|DOWN TIME|DT \(MNT\)|DT \(MENIT\)|DOWNTIME \(MNT\)|DOWNTIME \(MENIT\)|LOSS TIME|LOSS TIME \(MNT\))$/.test(up)) return 'DOWNTIME';
+    return null;
+  }
+
+  function parseAchDateAndMetricHeader(headerStr, dates) {
+    const raw = String(headerStr || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!raw) return null;
+    const directMetric = parseAchMetricToken(raw);
+    if (directMetric) return { metric: directMetric, dateIdx: -1 };
+
+    const directDate = matchAchDateHeaderToCol(raw, dates);
+    if (directDate !== -1) return { metric: null, dateIdx: directDate };
+
+    // Combined label: "5 Des OUT", "05/12 WOS", "5 Des - DT", "5 Des (OUT)", "OUT 5 Des"
+    let m = raw.match(/^(.+?)[\s\-]+[\(\[]?(OUT|OUTPUT|WOS|DT|DOWNTIME)[\)\]]?$/i);
+    if (m) {
+      const dIdx = matchAchDateHeaderToCol(m[1].trim(), dates);
+      const met = parseAchMetricToken(m[2]);
+      if (dIdx !== -1 && met) return { metric: met, dateIdx: dIdx };
+    }
+    m = raw.match(/^[\(\[]?(OUT|OUTPUT|WOS|DT|DOWNTIME)[\)\]]?[\s\-]+(.+?)$/i);
+    if (m) {
+      const met = parseAchMetricToken(m[1]);
+      const dIdx = matchAchDateHeaderToCol(m[2].trim(), dates);
+      if (dIdx !== -1 && met) return { metric: met, dateIdx: dIdx };
+    }
+    return null;
+  }
+
+  function analyzeExcelAchPaste(rawText, options) {
+    const mode = (options && options.mode) || 'bulk';
+    const dates = (options && options.dates) || [];
+    const mps = (options && options.mps) || [];
+    const lookup = buildAchMpLookup(mps);
+    const grid = parseExcelRawGrid(rawText);
+
+    if (grid.length === 0) {
+      return { grid: [], hasHeader: false, dataRows: [], colSpecs: [], lookup, hasIdentifierCol: false };
+    }
+
+    const numCols = grid[0].length;
+    const sectionSet = new Set(getLineSections().map(s => s.toLowerCase()));
+    const shiftTokens = new Set(['shift a', 'shift b', 'non-shift', 'non shift', 'ns']);
+
+    const classifyHeaderCell = (cell) => {
+      const up = String(cell || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim().toUpperCase();
+      if (!up) return null;
+      if (/^(NO|NO\.|#|URUT|NO URUT)$/.test(up)) return { role: 'ignore', label: 'No' };
+      if (/^(NIK|ID|NPK|BADGE|NO KARYAWAN|ID KARYAWAN|KODE NIK)$/.test(up)) return { role: 'nik', label: 'NIK' };
+      if (/^(NAMA|NAME|NAMA LENGKAP|NAMA MP|NAMA OP|NAMA MANPOWER|NAMA KARYAWAN|NAMA OPERATOR|OPERATOR|MANPOWER|KARYAWAN|MP|UNIT SHIFT WIRE COLLECT|UNIT)$/.test(up)) {
+        return { role: 'name', label: 'Nama' };
+      }
+      if (/^(SECTION|PROSES|PROCESS|STASIUN|STATION|BAGIAN|DEPT|DEPARTMENT|LINE|LINI|MASA KERJA|TENURE|JOIN DATE|TGL MASUK|SHIFT|GRUP|GROUP|KATEGORI|CAT|DIRECT\/INDIRECT|TARGET.*|STD.*|PLAN.*|CAPAIAN.*|RASIO.*|ACH.*|PENCAPAIAN.*|PERSEN.*|PERF.*|EFF.*|GAP|SELISIH|DIFF|VARIANCE|%|%.*|STATUS.*|ABSEN.*|KEHADIRAN|KET\.?|KETERANGAN|TOTAL.*)$/.test(up)) {
+        return { role: 'ignore', label: up };
+      }
+      if (mode === 'bulk') {
+        const dm = parseAchDateAndMetricHeader(cell, dates);
+        if (dm) {
+          if (dm.dateIdx !== -1 && dm.metric) {
+            return { role: 'dateMetric', dateIdx: dm.dateIdx, metric: dm.metric, label: `${dates[dm.dateIdx].label} ${dm.metric === 'DOWNTIME' ? 'DT' : (dm.metric === 'OUTPUT' ? 'OUT' : 'WOS')}` };
+          }
+          if (dm.dateIdx !== -1) {
+            return { role: 'dateOnly', dateIdx: dm.dateIdx, label: dates[dm.dateIdx].label };
+          }
+          if (dm.metric) {
+            return { role: 'metric', metric: dm.metric, label: dm.metric === 'DOWNTIME' ? 'DT' : (dm.metric === 'OUTPUT' ? 'OUT' : 'WOS') };
+          }
+        }
+      } else {
+        const met = parseAchMetricToken(cell);
+        if (met) return { role: 'metric', metric: met, label: met === 'DOWNTIME' ? 'DT' : (met === 'OUTPUT' ? 'OUT' : 'WOS') };
+      }
+      return null;
+    };
+
+    const row0Headers = grid[0].map(classifyHeaderCell);
+    const row0ExactMp = grid[0].some(cell => resolveAchMpIndex(lookup, cell, cell, false) !== -1);
+    const row0Hits = row0Headers.filter(Boolean).length;
+    const hasRow0Header = grid.length >= 2 && row0Hits >= 1 && !row0ExactMp;
+
+    // Detect optional Row 1 sub-header (e.g. merged date headers on row 0 + OUT/WOS/DT on row 1)
+    let hasRow1SubHeader = false;
+    let row1Metrics = null;
+    if (hasRow0Header && mode === 'bulk' && grid.length >= 3) {
+      const row1ExactMp = grid[1].some(cell => resolveAchMpIndex(lookup, cell, cell, false) !== -1);
+      const candRow1 = grid[1].map(cell => parseAchMetricToken(cell));
+      const metricHits = candRow1.filter(Boolean).length;
+      const row0HasDateOnly = row0Headers.some(h => h && h.role === 'dateOnly');
+      if ((metricHits >= 2 || (row0HasDateOnly && metricHits >= 1)) && !row1ExactMp) {
+        hasRow1SubHeader = true;
+        row1Metrics = candRow1;
+      }
+    }
+
+    const dataStartRow = hasRow0Header ? (hasRow1SubHeader ? 2 : 1) : 0;
+    const dataRows = grid.slice(dataStartRow);
+
+    // Carry forward date index across blank columns when row0 + row1 sub-headers exist
+    let carriedDateIdx = -1;
+    const colSpecs = [];
+
+    for (let c = 0; c < numCols; c++) {
+      if (hasRow0Header) {
+        const h0 = row0Headers[c];
+        const m1 = hasRow1SubHeader ? row1Metrics[c] : null;
+        if (h0 && h0.role === 'dateOnly') carriedDateIdx = h0.dateIdx;
+        else if (h0 && (h0.role === 'ignore' || h0.role === 'nik' || h0.role === 'name' || h0.role === 'dateMetric')) {
+          carriedDateIdx = -1;
+        }
+
+        if (hasRow1SubHeader && m1 && carriedDateIdx !== -1) {
+          colSpecs.push({
+            col: c,
+            role: 'dateMetric',
+            dateIdx: carriedDateIdx,
+            metric: m1,
+            label: `${dates[carriedDateIdx].label} ${m1 === 'DOWNTIME' ? 'DT' : (m1 === 'OUTPUT' ? 'OUT' : 'WOS')}`
+          });
+          continue;
+        }
+        if (h0) {
+          colSpecs.push({ col: c, ...h0 });
+          continue;
+        }
+        if (m1) {
+          colSpecs.push({ col: c, role: 'metric', metric: m1, label: m1 === 'DOWNTIME' ? 'DT' : (m1 === 'OUTPUT' ? 'OUT' : 'WOS') });
+          continue;
+        }
+      }
+
+      // Auto-classify by column values
+      const vals = dataRows.map(r => r[c] || '');
+      const nonEmptyVals = vals.filter(v => v.trim() !== '');
+      if (nonEmptyVals.length === 0) {
+        colSpecs.push({ col: c, role: 'ignore', label: 'Kosong' });
+        continue;
+      }
+
+      let nikHits = 0;
+      let exactNameHits = 0;
+      let nameHits = 0;
+      let numHits = 0;
+      let explicitClearHits = 0;
+      let pctHits = 0;
+      let metaHits = 0;
+      const pureInts = [];
+
+      nonEmptyVals.forEach(v => {
+        const upNik = cleanPastedNikToken(v);
+        if (upNik && (lookup.byNik.has(upNik) || lookup.byNormNik.has(C.normalizeNikKey(upNik)))) {
+          nikHits++;
+        } else {
+          const lowName = normAchPasteName(v);
+          if (lowName && lookup.byName.has(lowName)) {
+            exactNameHits++;
+            nameHits++;
+          } else if (lowName.length >= 3 && !sectionSet.has(lowName) && !shiftTokens.has(lowName) &&
+                     resolveAchMpIndex(lookup, '', v, true) !== -1) {
+            nameHits++;
+          }
+        }
+
+        const numRes = parseAchNumericCell(v);
+        if (numRes.isPercent) pctHits++;
+        else if (numRes.valid && !numRes.isBlank) numHits++;
+        else if (numRes.isExplicitClear) explicitClearHits++;
+
+        const low = normAchPasteName(v);
+        if (sectionSet.has(low) || shiftTokens.has(low)) metaHits++;
+        if (/^\d+$/.test(v.trim())) pureInts.push(Number(v.trim()));
+      });
+
+      const isSeqNo = nonEmptyVals.length >= 2 &&
+        pureInts.length === nonEmptyVals.length &&
+        pureInts[0] >= 1 &&
+        pureInts[0] <= 5 &&
+        pureInts.every((n, i) => i === 0 || n === pureInts[i - 1] + 1);
+
+      if (nikHits > 0 && nikHits >= numHits && nikHits >= nameHits) {
+        colSpecs.push({ col: c, role: 'nik', label: 'NIK' });
+      } else if ((exactNameHits > 0 || nameHits > 0) && nameHits >= numHits && metaHits < nameHits) {
+        colSpecs.push({ col: c, role: 'name', label: 'Nama' });
+      } else if (isSeqNo && c === 0 && numCols > 1) {
+        colSpecs.push({ col: c, role: 'seqCandidate', label: 'No' });
+      } else if (pctHits > numHits) {
+        colSpecs.push({ col: c, role: 'ignore', label: '%' });
+      } else if (metaHits > numHits && metaHits >= Math.ceil(nonEmptyVals.length * 0.5)) {
+        colSpecs.push({ col: c, role: 'ignore', label: 'Info' });
+      } else if (numHits > 0 || explicitClearHits > 0) {
+        colSpecs.push({ col: c, role: 'numeric', label: 'Nilai', pureInts });
+      } else {
+        colSpecs.push({ col: c, role: 'unknown', label: 'Lainnya' });
+      }
+    }
+
+    // Resolve seqCandidate & single-row leading "No" before nik/name
+    const firstIdColIdx = colSpecs.findIndex(s => s.role === 'nik' || s.role === 'name');
+    const hasValueColBeforeOrOther = colSpecs.some(s =>
+      s.role === 'numeric' || s.role === 'metric' || s.role === 'dateMetric' || s.role === 'dateOnly'
+    );
+    colSpecs.forEach((s, idx) => {
+      if (s.role === 'seqCandidate') {
+        const beforeId = firstIdColIdx !== -1 && idx < firstIdColIdx;
+        const looksLikeRowNumber = beforeId || (colSpecs.length >= 3 && hasValueColBeforeOrOther);
+        if (looksLikeRowNumber) {
+          s.role = 'ignore';
+          s.label = 'No';
+        } else {
+          s.role = 'numeric';
+          s.label = 'Nilai';
+        }
+      } else if (
+        idx === 0 &&
+        firstIdColIdx > 0 &&
+        s.role === 'numeric' &&
+        dataRows.length === 1 &&
+        Array.isArray(s.pureInts) &&
+        s.pureInts.length === 1 &&
+        s.pureInts[0] >= 1 &&
+        s.pureInts[0] <= 200
+      ) {
+        s.role = 'ignore';
+        s.label = 'No';
+      }
+    });
+
+    const hasIdentifierCol = colSpecs.some(s => s.role === 'nik' || s.role === 'name');
+    const hasValueCol = colSpecs.some(s => s.role === 'numeric' || s.role === 'metric' || s.role === 'dateMetric' || s.role === 'dateOnly');
+
+    if (!hasIdentifierCol && !hasValueCol) {
+      colSpecs.forEach(s => {
+        if (s.role === 'ignore' && s.label === 'No') {
+          s.role = 'numeric';
+          s.label = 'Nilai';
+        }
+      });
+    }
+
+    return {
+      grid,
+      hasHeader: hasRow0Header,
+      hasSubHeader: hasRow1SubHeader,
+      dataRows,
+      colSpecs,
+      lookup,
+      hasIdentifierCol
+    };
+  }
+
+  function applyPasteToDailyModal(rawText, triggerSource) {
+    const previewEl = document.getElementById('inputPastePreview');
+    const dateVal = document.getElementById('modalDate').value;
+    if (!dateVal) {
+      const msg = 'Pilih Tanggal Kerja terlebih dahulu sebelum paste.';
+      if (previewEl) previewEl.textContent = msg;
+      return C.showToast(msg);
+    }
+
+    // If shift isn't chosen yet in HKW, auto-detect shift if pasted rows identify MPs
+    if (!IS_WIRE_COLLECT && inputModeType === 'HKW' && !document.getElementById('modalShift').value) {
+      const probe = analyzeExcelAchPaste(rawText, { mode: 'daily', mps: lineManpowerList });
+      if (probe.hasIdentifierCol && probe.dataRows.length > 0) {
+        const nikCol = probe.colSpecs.find(s => s.role === 'nik');
+        const nameCol = probe.colSpecs.find(s => s.role === 'name');
+        const shiftCounts = new Map();
+        probe.dataRows.forEach(r => {
+          const idx = resolveAchMpIndex(
+            probe.lookup,
+            nikCol ? r[nikCol.col] : '',
+            nameCol ? r[nameCol.col] : ''
+          );
+          if (idx !== -1 && lineManpowerList[idx] && lineManpowerList[idx].shift) {
+            const sh = lineManpowerList[idx].shift;
+            shiftCounts.set(sh, (shiftCounts.get(sh) || 0) + 1);
+          }
+        });
+        if (shiftCounts.size >= 1) {
+          const bestShift = Array.from(shiftCounts.entries()).sort((a, b) => b[1] - a[1])[0][0];
+          const sel = document.getElementById('modalShift');
+          if (Array.from(sel.options).some(o => o.value === bestShift)) {
+            sel.value = bestShift;
+            renderModalMpList();
+          }
+        }
+      }
+      if (!document.getElementById('modalShift').value) {
+        const msg = 'Pilih Shift Penempatan terlebih dahulu sebelum paste.';
+        if (previewEl) previewEl.textContent = msg;
+        return C.showToast(msg);
+      }
+    }
+
+    let allRows = Array.from(document.querySelectorAll('#modalMpContainer .mp-modal-row'));
+    let autoBypassed = false;
+    if (!IS_WIRE_COLLECT && !bypassInputGatekeeper) {
+      const targetMps = getModalTargetMps();
+      if (targetMps.length > 0 && allRows.length === 0) {
+        bypassInputGatekeeper = true;
+        const chk = document.getElementById('inputBypassGatekeeper');
+        if (chk) chk.checked = true;
+        renderModalMpList();
+        allRows = Array.from(document.querySelectorAll('#modalMpContainer .mp-modal-row'));
+        autoBypassed = allRows.length > 0;
+      }
+    }
+    if (allRows.length === 0) {
+      const msg = 'Belum ada daftar manpower yang terbuka (pilih Shift atau peserta terlebih dahulu).';
+      if (previewEl) previewEl.textContent = msg;
+      return C.showToast(msg);
+    }
+
+    const rowMps = allRows.map(r => ({
+      nik: r.dataset.nik || '',
+      name: r.dataset.displayName || '',
+      section: r.dataset.section || '-',
+      shift: r.dataset.shift || ''
+    }));
+
+    const parsed = analyzeExcelAchPaste(rawText, { mode: 'daily', mps: rowMps });
+    if (parsed.dataRows.length === 0) {
+      const msg = 'Data clipboard kosong.';
+      if (previewEl) previewEl.textContent = msg;
+      if (triggerSource === 'manual') C.showToast(msg);
+      return;
+    }
+
+    const availableMetrics = IS_WIRE_COLLECT ? ['OUTPUT'] : ['OUTPUT', 'WOS', 'DOWNTIME'];
+    const metricInputClass = { OUTPUT: '.inp-out', WOS: '.inp-wos', DOWNTIME: '.inp-dt' };
+    const startColIdx = parsed.hasIdentifierCol ? 0 : Math.min(availableMetrics.length - 1, Math.max(0, activeInputAnchor.colIdx || 0));
+
+    // Build source -> target metric mappings
+    const colMappings = [];
+    const usedMetrics = new Set();
+    parsed.colSpecs.forEach(s => {
+      if (s.role === 'metric' && availableMetrics.includes(s.metric) && !usedMetrics.has(s.metric)) {
+        colMappings.push({ srcCol: s.col, metric: s.metric });
+        usedMetrics.add(s.metric);
+      }
+    });
+    let nextMetIdx = startColIdx;
+    parsed.colSpecs.forEach(s => {
+      if (s.role === 'numeric') {
+        while (nextMetIdx < availableMetrics.length && usedMetrics.has(availableMetrics[nextMetIdx])) {
+          nextMetIdx++;
+        }
+        if (nextMetIdx < availableMetrics.length) {
+          const met = availableMetrics[nextMetIdx];
+          colMappings.push({ srcCol: s.col, metric: met });
+          usedMetrics.add(met);
+          nextMetIdx++;
+        }
+      }
+    });
+
+    if (colMappings.length === 0) {
+      const msg = 'Kolom nilai Output / WOS / Downtime tidak terdeteksi dari data Excel.';
+      if (previewEl) previewEl.textContent = msg;
+      return C.showToast(msg);
+    }
+
+    const nikCol = parsed.colSpecs.find(s => s.role === 'nik');
+    const nameCol = parsed.colSpecs.find(s => s.role === 'name');
+    const visibleRows = allRows.filter(r => r.style.display !== 'none');
+    const startRow = parsed.hasIdentifierCol ? 0 : Math.max(0, activeInputAnchor.rowIdx || 0);
+
+    let updatedCells = 0;
+    const touchedRows = new Set();
+    let unmatchedRows = 0;
+    let invalidCells = 0;
+
+    parsed.dataRows.forEach((dataRow, rIdx) => {
+      let targetRow = null;
+      if (parsed.hasIdentifierCol) {
+        const mpIdx = resolveAchMpIndex(
+          parsed.lookup,
+          nikCol ? dataRow[nikCol.col] : '',
+          nameCol ? dataRow[nameCol.col] : ''
+        );
+        if (mpIdx === -1) {
+          unmatchedRows++;
+          return;
+        }
+        targetRow = allRows[mpIdx];
+      } else {
+        targetRow = visibleRows[startRow + rIdx] || null;
+        if (!targetRow) return;
+      }
+
+      colMappings.forEach(({ srcCol, metric }) => {
+        const inp = targetRow.querySelector(metricInputClass[metric]);
+        if (!inp) return;
+        const parsedNum = parseAchNumericCell(dataRow[srcCol]);
+        if (!parsedNum.valid) {
+          invalidCells++;
+          return;
+        }
+        if (parsedNum.isBlank && !parsedNum.isExplicitClear) return;
+
+        inp.value = parsedNum.value;
+        const td = inp.parentElement;
+        if (td) {
+          td.classList.remove('excel-pasted-flash');
+          void td.offsetWidth;
+          td.classList.add('excel-pasted-flash');
+        }
+        updatedCells++;
+        touchedRows.add(targetRow);
+      });
+    });
+
+    if (!IS_WIRE_COLLECT && !bypassInputGatekeeper && unmatchedRows > 0) {
+      const fullMps = getModalTargetMps();
+      if (fullMps.length > allRows.length) {
+        const savedAnchor = { ...activeInputAnchor };
+        bypassInputGatekeeper = true;
+        const chk = document.getElementById('inputBypassGatekeeper');
+        if (chk) chk.checked = true;
+        renderModalMpList();
+        activeInputAnchor = savedAnchor;
+        applyPasteToDailyModal(rawText, triggerSource);
+        return;
+      }
+    }
+
+    const mLabel = { OUTPUT: 'Output', WOS: 'WOS', DOWNTIME: 'Downtime' };
+    const colInfo = colMappings.map(m => mLabel[m.metric]).join(', ');
+    const warns = [];
+    if (unmatchedRows > 0) warns.push(`${unmatchedRows} MP tidak cocok`);
+    if (invalidCells > 0) warns.push(`${invalidCells} nilai dilewati`);
+    const bypassNote = (autoBypassed || bypassInputGatekeeper) ? ' · Bypass Absensi' : '';
+    const summary = `${updatedCells} sel diisi (${touchedRows.size} MP · ${colInfo})${bypassNote}${warns.length ? ` · ${warns.join(', ')}` : ''}`;
+
+    if (previewEl) previewEl.textContent = summary;
+    C.showToast(summary);
+  }
+
+  function applyPasteToBulkModal(rawText, triggerSource) {
+    const previewEl = document.getElementById('bulkPastePreview');
+    const wrap = document.getElementById('bulkEditTableWrap');
+    const tbodyRows = Array.from(wrap.querySelectorAll('tbody tr'));
+    if (tbodyRows.length === 0 || currentBulkDates.length === 0 || currentBulkMps.length === 0 || currentBulkMetrics.length === 0) {
+      const msg = 'Tabel Edit Multi-Hari belum memiliki data.';
+      if (previewEl) previewEl.textContent = msg;
+      return C.showToast(msg);
+    }
+
+    const parsed = analyzeExcelAchPaste(rawText, {
+      mode: 'bulk',
+      mps: currentBulkMps,
+      dates: currentBulkDates
+    });
+
+    if (parsed.dataRows.length === 0) {
+      const msg = 'Data clipboard kosong.';
+      if (previewEl) previewEl.textContent = msg;
+      if (triggerSource === 'manual') C.showToast(msg);
+      return;
+    }
+
+    // Build column mappings: col -> { dateIdx, metric }
+    const totalSlots = currentBulkDates.length * currentBulkMetrics.length;
+    const slotToPair = (slotIdx) => {
+      const di = Math.floor(slotIdx / currentBulkMetrics.length);
+      const mi = slotIdx % currentBulkMetrics.length;
+      return { di, mi, metric: currentBulkMetrics[mi] };
+    };
+    const pairToSlot = (di, met) => {
+      const mi = currentBulkMetrics.indexOf(met);
+      return mi === -1 ? -1 : (di * currentBulkMetrics.length + mi);
+    };
+
+    const colMappings = [];
+    const usedSlots = new Set();
+
+    // 1. Explicit Date+Metric columns from header
+    parsed.colSpecs.forEach(s => {
+      if (s.role === 'dateMetric') {
+        const slot = pairToSlot(s.dateIdx, s.metric);
+        if (slot !== -1 && !usedSlots.has(slot)) {
+          colMappings.push({ srcCol: s.col, di: s.dateIdx, metric: s.metric });
+          usedSlots.add(slot);
+        }
+      } else if (s.role === 'dateOnly') {
+        // Pick first unused metric for that date
+        const mi = currentBulkMetrics.findIndex((_, idx) => !usedSlots.has(s.dateIdx * currentBulkMetrics.length + idx));
+        if (mi !== -1) {
+          const slot = s.dateIdx * currentBulkMetrics.length + mi;
+          colMappings.push({ srcCol: s.col, di: s.dateIdx, metric: currentBulkMetrics[mi] });
+          usedSlots.add(slot);
+        }
+      }
+    });
+
+    // 2. Remaining numeric / metric-only columns fill sequentially from anchor slot
+    const hasExplicitDateHeader = colMappings.length > 0;
+    const rawAnchorSlot = Math.max(0, activeBulkAnchor.slotIdx || 0);
+    const hasMetricOnlyHeaders = !hasExplicitDateHeader && parsed.colSpecs.some(s => s.role === 'metric');
+    const anchorDayStartSlot = Math.floor(rawAnchorSlot / currentBulkMetrics.length) * currentBulkMetrics.length;
+    const startSlot = hasExplicitDateHeader
+      ? 0
+      : (hasMetricOnlyHeaders ? anchorDayStartSlot : rawAnchorSlot);
+
+    let seqSlot = startSlot;
+    parsed.colSpecs.forEach(s => {
+      if (s.role === 'metric') {
+        if (currentBulkMetrics.includes(s.metric)) {
+          let found = -1;
+          for (let sl = seqSlot; sl < totalSlots; sl++) {
+            const p = slotToPair(sl);
+            if (p.metric === s.metric && !usedSlots.has(sl)) {
+              found = sl;
+              break;
+            }
+          }
+          if (found !== -1) {
+            const p = slotToPair(found);
+            colMappings.push({ srcCol: s.col, di: p.di, metric: p.metric });
+            usedSlots.add(found);
+            seqSlot = found + 1;
+          }
+        }
+      } else if (s.role === 'numeric') {
+        while (seqSlot < totalSlots && usedSlots.has(seqSlot)) seqSlot++;
+        if (seqSlot < totalSlots) {
+          const p = slotToPair(seqSlot);
+          colMappings.push({ srcCol: s.col, di: p.di, metric: p.metric });
+          usedSlots.add(seqSlot);
+          seqSlot++;
+        }
+      }
+    });
+
+    if (colMappings.length === 0) {
+      const msg = 'Kolom nilai/tanggal yang cocok tidak ditemukan pada rentang tabel ini.';
+      if (previewEl) previewEl.textContent = msg;
+      return C.showToast(msg);
+    }
+
+    const nikCol = parsed.colSpecs.find(s => s.role === 'nik');
+    const nameCol = parsed.colSpecs.find(s => s.role === 'name');
+    const startRow = parsed.hasIdentifierCol ? 0 : Math.max(0, activeBulkAnchor.rowIdx || 0);
+
+    let updatedCells = 0;
+    const touchedRows = new Set();
+    let unmatchedRows = 0;
+    let lockedSkipped = 0;
+    let invalidCells = 0;
+
+    parsed.dataRows.forEach((dataRow, rIdx) => {
+      let targetRowIdx = -1;
+      if (parsed.hasIdentifierCol) {
+        targetRowIdx = resolveAchMpIndex(
+          parsed.lookup,
+          nikCol ? dataRow[nikCol.col] : '',
+          nameCol ? dataRow[nameCol.col] : ''
+        );
+        if (targetRowIdx === -1) {
+          unmatchedRows++;
+          return;
+        }
+      } else {
+        targetRowIdx = startRow + rIdx;
+        if (targetRowIdx >= tbodyRows.length) return;
+      }
+
+      const tr = tbodyRows[targetRowIdx];
+      if (!tr) return;
+
+      colMappings.forEach(({ srcCol, di, metric }) => {
+        const dt = currentBulkDates[di];
+        if (!dt) return;
+        const mi = currentBulkMetrics.indexOf(metric);
+        const inp = tr.querySelector(`.bulk-ach-inp[data-col="${di}_${mi}"]`);
+        if (!inp) {
+          // MP is blocked by Gatekeeper Attendance on this date
+          const checkNum = parseAchNumericCell(dataRow[srcCol]);
+          if (checkNum.valid && !checkNum.isBlank) lockedSkipped++;
+          return;
+        }
+        const parsedNum = parseAchNumericCell(dataRow[srcCol]);
+        if (!parsedNum.valid) {
+          invalidCells++;
+          return;
+        }
+        if (parsedNum.isBlank && !parsedNum.isExplicitClear) return;
+
+        inp.value = parsedNum.value;
+        const td = inp.parentElement;
+        if (td) {
+          td.classList.remove('excel-pasted-flash');
+          void td.offsetWidth;
+          td.classList.add('excel-pasted-flash');
+        }
+        updatedCells++;
+        touchedRows.add(targetRowIdx);
+      });
+    });
+
+    if (updatedCells === 0 && lockedSkipped > 0 && !IS_WIRE_COLLECT && !bypassBulkGatekeeper) {
+      const savedAnchor = { ...activeBulkAnchor };
+      bypassBulkGatekeeper = true;
+      const bulkBypassChk = document.getElementById('bulkBypassGatekeeper');
+      if (bulkBypassChk) bulkBypassChk.checked = true;
+      renderBulkEditTable();
+      activeBulkAnchor = savedAnchor;
+      applyPasteToBulkModal(rawText, triggerSource);
+      return;
+    }
+
+    const warns = [];
+    if (unmatchedRows > 0) warns.push(`${unmatchedRows} MP tidak cocok`);
+    if (lockedSkipped > 0) warns.push(`${lockedSkipped} sel terkunci absensi`);
+    if (invalidCells > 0) warns.push(`${invalidCells} nilai dilewati`);
+    const summary = `${updatedCells} sel diisi (${touchedRows.size} MP)${bypassBulkGatekeeper ? ' · Bypass Absensi' : ''}${warns.length ? ` · ${warns.join(', ')}` : ''}`;
+
+    if (previewEl) previewEl.textContent = summary;
+    C.showToast(summary);
+  }
+
   /* ================= MULTI-DAY BULK EDIT (EXCEL TABLE) ================= */
   function openBulkEditModal() {
     const today = new Date();
@@ -2534,6 +3526,10 @@
     document.getElementById('bulkShiftFilter').value = currentShift;
     document.getElementById('bulkSectionFilter').value = 'ALL';
     document.getElementById('bulkSearch').value = '';
+    bypassBulkGatekeeper = false;
+    const bulkBypassChk = document.getElementById('bulkBypassGatekeeper');
+    if (bulkBypassChk) bulkBypassChk.checked = false;
+    activeBulkAnchor = { rowIdx: 0, slotIdx: 0 };
     populateSectionDropdowns();
     renderBulkEditTable();
     document.getElementById('bulkEditModal').classList.remove('hidden');
@@ -2541,6 +3537,8 @@
 
   function closeBulkEditModal() {
     document.getElementById('bulkEditModal').classList.add('hidden');
+    const drawer = document.getElementById('bulkPasteDrawer');
+    if (drawer) drawer.classList.add('hidden');
   }
 
   function getDateListInRange(startStr, endStr) {
@@ -2575,6 +3573,9 @@
 
     const dates = getDateListInRange(startVal, endVal);
     if (dates.length === 0) {
+      currentBulkDates = [];
+      currentBulkMps = [];
+      currentBulkMetrics = [];
       wrap.innerHTML = `<div class="empty-state"><div class="empty-state-desc">Pilih rentang tanggal yang valid (maks. 31 hari).</div></div>`;
       return;
     }
@@ -2592,12 +3593,19 @@
           return true;
         });
 
+    const metrics = IS_WIRE_COLLECT ? ['OUTPUT'] : (metricVal === 'ALL' ? ['OUTPUT', 'WOS', 'DOWNTIME'] : [metricVal]);
+    currentBulkDates = dates;
+    currentBulkMps = mps;
+    currentBulkMetrics = metrics;
+
     if (mps.length === 0) {
       wrap.innerHTML = `<div class="empty-state"><div class="empty-state-desc">Tidak ada data untuk filter ini.</div></div>`;
       return;
     }
 
-    const metrics = IS_WIRE_COLLECT ? ['OUTPUT'] : (metricVal === 'ALL' ? ['OUTPUT', 'WOS', 'DOWNTIME'] : [metricVal]);
+    if (activeBulkAnchor.rowIdx >= mps.length) activeBulkAnchor.rowIdx = 0;
+    if (activeBulkAnchor.slotIdx >= dates.length * metrics.length) activeBulkAnchor.slotIdx = 0;
+
     const mShort = { OUTPUT: 'OUT', WOS: 'WOS', DOWNTIME: 'DT' };
 
     let head = `<tr>
@@ -2615,24 +3623,27 @@
 
     let body = '';
     const stShortLabel = { S: 'Sakit', I: 'Izin', C: 'Cuti', A: 'Alpha', OFF: 'OFF', LIBUR: 'Libur', '': 'Belum Absen' };
-    mps.forEach(mp => {
-      body += `<tr>
-        <td class="excel-meta sticky-col-name" title="${C.escapeHtml(mp.name)}">${C.escapeHtml(mp.name)}</td>`;
+    mps.forEach((mp, ri) => {
+      body += `<tr data-row-idx="${ri}">
+        <td class="excel-meta sticky-col-name" title="${C.escapeHtml(mp.name)} (${C.escapeHtml(mp.nik)})">${C.escapeHtml(mp.name)}</td>`;
       dates.forEach((dt, di) => {
         const attSt = IS_WIRE_COLLECT ? 'H' : C.getAttendanceStatusForMp(ACTIVE_LINE, mp, dt.y, dt.m, dt.d);
-        if (!IS_WIRE_COLLECT && attSt !== 'H') {
+        if (!IS_WIRE_COLLECT && !bypassBulkGatekeeper && attSt !== 'H') {
           const blk = getAttendanceBlockMeta(attSt, attSt === 'LIBUR');
           const blkCls = blk ? blk.cls : '';
           const lbl = stShortLabel[attSt] || attSt || 'Belum Absen';
-          body += `<td colspan="${metrics.length}" class="bulk-locked-cell ${blkCls}" title="Gatekeeper Absensi: MP berstatus ${C.escapeHtml(lbl)} pada ${dt.label}">${C.escapeHtml(lbl)}</td>`;
+          body += `<td colspan="${metrics.length}" class="bulk-locked-cell ${blkCls}" title="Gatekeeper Absensi: MP berstatus ${C.escapeHtml(lbl)} pada ${dt.label} (centang Bypass Absensi untuk membuka)">${C.escapeHtml(lbl)}</td>`;
           return;
         }
+        const bypassedLbl = (!IS_WIRE_COLLECT && bypassBulkGatekeeper && attSt !== 'H') ? (stShortLabel[attSt] || attSt || 'Belum Absen') : '';
         metrics.forEach((metric, mi) => {
           const val = getMetricVal(metric, mp, dt.y, dt.m, dt.d);
           const colId = `${di}_${mi}`;
+          const slotIdx = di * metrics.length + mi;
+          const isAnchor = ri === activeBulkAnchor.rowIdx && slotIdx === activeBulkAnchor.slotIdx;
           body += `
-            <td>
-              <input type="number" step="any" class="excel-input excel-nav bulk-ach-inp" data-nik="${C.escapeHtml(mp.nik)}" data-name="${C.escapeHtml(mp.name)}" data-iso="${dt.iso}" data-metric="${metric}" data-col="${colId}" value="${val !== undefined ? val : ''}" placeholder="-">
+            <td class="${isAnchor ? 'is-paste-anchor' : ''}" ${bypassedLbl ? `title="Bypass Absensi (${C.escapeHtml(bypassedLbl)})"` : ''}>
+              <input type="number" step="any" class="excel-input excel-nav bulk-ach-inp" data-nik="${C.escapeHtml(mp.nik)}" data-name="${C.escapeHtml(mp.name)}" data-iso="${dt.iso}" data-metric="${metric}" data-col="${colId}" data-row="${ri}" data-slot="${slotIdx}" value="${val !== undefined ? val : ''}" placeholder="-">
             </td>`;
         });
       });
@@ -4486,12 +5497,206 @@
     });
     document.getElementById('btnSaveAchievements').addEventListener('click', saveModalAchievements);
 
-    // Bulk edit
+    const inputWrapEl = document.getElementById('modalMpContainer');
+    const setDailyAnchor = (inp) => {
+      if (!inp || !inp.classList.contains('excel-input')) return;
+      const row = inp.closest('.mp-modal-row');
+      const visibleRows = Array.from(inputWrapEl.querySelectorAll('.mp-modal-row'))
+        .filter(r => r.style.display !== 'none');
+      const vIdx = row ? visibleRows.indexOf(row) : -1;
+      activeInputAnchor = {
+        rowIdx: vIdx !== -1 ? vIdx : (Number(inp.dataset.row) || 0),
+        colIdx: Number(inp.dataset.colIdx) || 0
+      };
+      inputWrapEl.querySelectorAll('td.is-paste-anchor').forEach(td => td.classList.remove('is-paste-anchor'));
+      if (inp.parentElement) inp.parentElement.classList.add('is-paste-anchor');
+    };
+    inputWrapEl.addEventListener('focusin', (e) => setDailyAnchor(e.target.closest('.excel-input')));
+    inputWrapEl.addEventListener('mousedown', (e) => {
+      const td = e.target.closest('td');
+      const row = e.target.closest('.mp-modal-row');
+      const inp = e.target.closest('.excel-input') ||
+        (td && td.querySelector('.excel-input')) ||
+        (row && row.querySelector('.excel-input'));
+      if (inp) setDailyAnchor(inp);
+    });
+
+    // Quick Paste Drawer (Input Achievement)
+    const inputPasteDrawer = document.getElementById('inputPasteDrawer');
+    const inputPasteTextarea = document.getElementById('inputPasteTextarea');
+    const btnToggleInputPaste = document.getElementById('btnToggleInputPaste');
+    const btnCloseInputPaste = document.getElementById('btnCloseInputPaste');
+    const btnApplyInputPaste = document.getElementById('btnApplyInputPaste');
+
+    if (btnToggleInputPaste && inputPasteDrawer) {
+      btnToggleInputPaste.addEventListener('click', async () => {
+        if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+          try {
+            const clip = await navigator.clipboard.readText();
+            if (clip && clip.trim()) {
+              applyPasteToDailyModal(clip, 'manual');
+              return;
+            }
+          } catch (_err) {
+            // Fall back to drawer when clipboard permission denied
+          }
+        }
+        inputPasteDrawer.classList.toggle('hidden');
+        if (!inputPasteDrawer.classList.contains('hidden') && inputPasteTextarea) {
+          inputPasteTextarea.focus();
+        }
+      });
+    }
+    if (btnCloseInputPaste && inputPasteDrawer) {
+      btnCloseInputPaste.addEventListener('click', () => inputPasteDrawer.classList.add('hidden'));
+    }
+    if (inputPasteTextarea) {
+      inputPasteTextarea.addEventListener('paste', (e) => {
+        const direct = extractPasteTextFromEvent(e);
+        if (direct && direct.trim()) {
+          setTimeout(() => {
+            if (!inputPasteTextarea.value.trim()) inputPasteTextarea.value = direct;
+            applyPasteToDailyModal(direct, 'manual');
+          }, 0);
+          return;
+        }
+        setTimeout(() => {
+          if (inputPasteTextarea.value.trim()) applyPasteToDailyModal(inputPasteTextarea.value, 'manual');
+        }, 20);
+      });
+    }
+    if (btnApplyInputPaste && inputPasteTextarea) {
+      btnApplyInputPaste.addEventListener('click', () => {
+        applyPasteToDailyModal(inputPasteTextarea.value, 'manual');
+      });
+    }
+
+    // Quick Paste Drawer (Bulk Edit Achievement)
+    const bulkPasteDrawer = document.getElementById('bulkPasteDrawer');
+    const bulkPasteTextarea = document.getElementById('bulkPasteTextarea');
+    const btnToggleBulkPaste = document.getElementById('btnToggleBulkPaste');
+    const btnCloseBulkPaste = document.getElementById('btnCloseBulkPaste');
+    const btnApplyBulkPaste = document.getElementById('btnApplyBulkPaste');
+
+    if (btnToggleBulkPaste && bulkPasteDrawer) {
+      btnToggleBulkPaste.addEventListener('click', async () => {
+        if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+          try {
+            const clip = await navigator.clipboard.readText();
+            if (clip && clip.trim()) {
+              applyPasteToBulkModal(clip, 'manual');
+              return;
+            }
+          } catch (_err) {
+            // Fall back to drawer
+          }
+        }
+        bulkPasteDrawer.classList.toggle('hidden');
+        if (!bulkPasteDrawer.classList.contains('hidden') && bulkPasteTextarea) {
+          bulkPasteTextarea.focus();
+        }
+      });
+    }
+    if (btnCloseBulkPaste && bulkPasteDrawer) {
+      btnCloseBulkPaste.addEventListener('click', () => bulkPasteDrawer.classList.add('hidden'));
+    }
+    if (bulkPasteTextarea) {
+      bulkPasteTextarea.addEventListener('paste', (e) => {
+        const direct = extractPasteTextFromEvent(e);
+        if (direct && direct.trim()) {
+          setTimeout(() => {
+            if (!bulkPasteTextarea.value.trim()) bulkPasteTextarea.value = direct;
+            applyPasteToBulkModal(direct, 'manual');
+          }, 0);
+          return;
+        }
+        setTimeout(() => {
+          if (bulkPasteTextarea.value.trim()) applyPasteToBulkModal(bulkPasteTextarea.value, 'manual');
+        }, 20);
+      });
+    }
+    if (btnApplyBulkPaste && bulkPasteTextarea) {
+      btnApplyBulkPaste.addEventListener('click', () => {
+        applyPasteToBulkModal(bulkPasteTextarea.value, 'manual');
+      });
+    }
+
+    // Direct Ctrl+V paste handler in capture phase so .excel-input <input type="number"> never swallows multi-cell Excel pastes
+    document.addEventListener('paste', (e) => {
+      const bulkModal = document.getElementById('bulkEditModal');
+      const inModal = document.getElementById('inputModal');
+      const targetEl = (e.target && e.target.nodeType === 1) ? e.target : document.activeElement;
+      const activeEl = document.activeElement;
+      const isTableCellInput =
+        (targetEl && targetEl.classList && targetEl.classList.contains('excel-input')) ||
+        (activeEl && activeEl.classList && activeEl.classList.contains('excel-input'));
+      const checkEl = targetEl || activeEl;
+      const isNonTableTextControl = !isTableCellInput && checkEl && (
+        checkEl.tagName === 'TEXTAREA' ||
+        (checkEl.tagName === 'INPUT' && !['checkbox', 'radio', 'button'].includes((checkEl.type || '').toLowerCase()))
+      );
+
+      if (bulkModal && !bulkModal.classList.contains('hidden')) {
+        if (isNonTableTextControl) return;
+        const text = extractPasteTextFromEvent(e);
+        if (!text || !text.trim()) return;
+        e.preventDefault();
+        e.stopPropagation();
+        applyPasteToBulkModal(text, 'shortcut');
+        return;
+      }
+
+      if (inModal && !inModal.classList.contains('hidden')) {
+        if (isNonTableTextControl) return;
+        const text = extractPasteTextFromEvent(e);
+        if (!text || !text.trim()) return;
+        e.preventDefault();
+        e.stopPropagation();
+        applyPasteToDailyModal(text, 'shortcut');
+      }
+    }, true);
+
+    // Input bypass toggle & Bulk edit
+    const inputBypassChk = document.getElementById('inputBypassGatekeeper');
+    if (inputBypassChk) {
+      inputBypassChk.addEventListener('change', (e) => {
+        bypassInputGatekeeper = Boolean(e.target.checked);
+        renderModalMpList();
+      });
+    }
+    const bulkBypassChk = document.getElementById('bulkBypassGatekeeper');
+    if (bulkBypassChk) {
+      bulkBypassChk.addEventListener('change', (e) => {
+        bypassBulkGatekeeper = Boolean(e.target.checked);
+        renderBulkEditTable();
+      });
+    }
     document.getElementById('btnCloseBulkEdit').addEventListener('click', closeBulkEditModal);
     ['bulkStartDate', 'bulkEndDate', 'bulkMetricFilter', 'bulkShiftFilter', 'bulkSectionFilter'].forEach(id => {
       document.getElementById(id).addEventListener('change', renderBulkEditTable);
     });
     document.getElementById('bulkSearch').addEventListener('input', renderBulkEditTable);
+
+    const bulkWrapEl = document.getElementById('bulkEditTableWrap');
+    const setBulkAnchor = (inp) => {
+      if (!inp || !inp.classList.contains('bulk-ach-inp')) return;
+      activeBulkAnchor = {
+        rowIdx: Number(inp.dataset.row) || 0,
+        slotIdx: Number(inp.dataset.slot) || 0
+      };
+      bulkWrapEl.querySelectorAll('td.is-paste-anchor').forEach(td => td.classList.remove('is-paste-anchor'));
+      if (inp.parentElement) inp.parentElement.classList.add('is-paste-anchor');
+    };
+    bulkWrapEl.addEventListener('focusin', (e) => setBulkAnchor(e.target.closest('.bulk-ach-inp')));
+    bulkWrapEl.addEventListener('mousedown', (e) => {
+      const td = e.target.closest('td');
+      const tr = e.target.closest('tr');
+      const inp = e.target.closest('.bulk-ach-inp') ||
+        (td && td.querySelector('.bulk-ach-inp')) ||
+        (tr && tr.querySelector('.bulk-ach-inp'));
+      if (inp) setBulkAnchor(inp);
+    });
+
     document.getElementById('btnSaveBulkEdit').addEventListener('click', saveBulkEdit);
 
     // Dossier tab
