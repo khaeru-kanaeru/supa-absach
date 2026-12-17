@@ -6031,10 +6031,42 @@ body.theme-dash {
 
 .excel-table td.is-paste-anchor {
   box-shadow: inset 0 0 0 2px #059669;
+  position: relative;
+}
+
+.excel-table td.is-paste-anchor:focus,
+.excel-table td.att-daily-paste-cell:focus,
+.excel-table td.bulk-locked-cell:focus {
+  outline: none;
+  box-shadow: inset 0 0 0 2px #059669, 0 0 0 2px rgba(5, 150, 105, 0.18);
+}
+
+.excel-table td.att-daily-paste-cell,
+.excel-table td.bulk-locked-cell {
+  cursor: cell;
+}
+
+.excel-table th[data-paste-col] {
+  cursor: pointer;
+}
+
+.excel-table th[data-paste-col]:hover {
+  background: #ecfdf5;
+  color: #047857;
 }
 
 .excel-table tr.is-paste-anchor-row td {
   background: #f0fdf4;
+}
+
+.paste-anchor-status {
+  font-size: 11.5px;
+  color: #475569;
+}
+
+.paste-anchor-status strong {
+  color: #047857;
+  font-weight: 600;
 }
 
 @keyframes excelPasteFlash {
@@ -6046,7 +6078,3 @@ body.theme-dash {
 .mp-modal-row.excel-pasted-flash td {
   animation: excelPasteFlash 900ms ease-out;
 }
-
-
-
-

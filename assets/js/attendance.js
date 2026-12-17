@@ -535,8 +535,8 @@
 
             <div class="excel-paste-drawer hidden" id="inputPasteDrawer">
               <div class="excel-paste-head">
-                <span class="excel-paste-title">Tempel Raw Cell Excel (Auto-Parse Kolom)</span>
-                <span class="excel-paste-hint">Bisa 1 kolom status (H/S/I/A/C/GH) atau multi-kolom (No / NIK / Nama / Section / Status)</span>
+                <span class="excel-paste-title">Tempel Raw Cell Excel (Auto-Deteksi Arah &amp; Kolom)</span>
+                <span class="excel-paste-hint">Baris baru (Enter) &darr; isi ke bawah per MP · Tab / gap lebar &rarr; isi ke kanan per tanggal (otomatis ke Spreadsheet)</span>
               </div>
               <textarea id="inputPasteTextarea" class="excel-paste-textarea" rows="3" placeholder="Klik di sini lalu tekan Ctrl+V dari Excel..."></textarea>
               <div class="excel-paste-foot">
@@ -551,7 +551,7 @@
             <div class="modal-body flush custom-scroll" id="modalMpContainer" style="max-height:48vh;"></div>
 
             <div class="modal-footer">
-              <span style="font-size:11.5px;color:#64748b;">Tips: Klik baris lalu tekan Ctrl+V untuk paste langsung dari Excel.</span>
+              <span class="paste-anchor-status" id="attDailyAnchorLabel">Klik sel/baris awal lalu tekan Ctrl+V langsung di kolomnya.</span>
               <button type="button" class="btn btn-primary" id="btnSaveAttendance">${C.ICONS.save}<span>Konfirmasi &amp; Simpan</span></button>
             </div>
           </div>
@@ -623,8 +623,8 @@
 
           <div class="excel-paste-drawer hidden" id="bulkPasteDrawer">
             <div class="excel-paste-head">
-              <span class="excel-paste-title">Tempel Raw Cell Excel ke Spreadsheet (Auto-Parse Kolom)</span>
-              <span class="excel-paste-hint">Mendukung blok grid status saja maupun tabel lengkap (No / NIK / Nama / Tanggal / Status)</span>
+              <span class="excel-paste-title">Tempel Raw Cell Excel ke Spreadsheet (Auto-Deteksi Arah &amp; Kolom)</span>
+              <span class="excel-paste-hint">Baris baru &darr; isi ke bawah per MP (tgl sama) · Tab / gap lebar &rarr; isi ke kanan per tanggal (MP sama)</span>
             </div>
             <textarea id="bulkPasteTextarea" class="excel-paste-textarea" rows="3" placeholder="Klik di sini lalu tekan Ctrl+V dari Excel..."></textarea>
             <div class="excel-paste-foot">
@@ -639,7 +639,7 @@
           <div class="modal-body flush custom-scroll" id="bulkEditTableWrap" style="max-height:58vh;"></div>
 
           <div class="modal-footer">
-            <span style="font-size:11.5px;color:#64748b;">Kode: H (✓), S, I, A, C, GH, LIBUR (L) · Klik sel &amp; tekan Ctrl+V untuk tempel dari Excel.</span>
+            <span class="paste-anchor-status" id="attBulkAnchorLabel">Klik sel awal lalu tekan Ctrl+V langsung di kolomnya (klik lagi untuk ubah dropdown).</span>
             <button type="button" class="btn btn-primary" id="btnSaveBulkEdit">${C.ICONS.save}<span>Simpan Perubahan</span></button>
           </div>
         </div>
@@ -1400,23 +1400,24 @@
       { v: 'GH', lbl: 'GH' }
     ];
 
-    const rowsHtml = list.map(mp => {
+    const rowsHtml = list.map((mp, ri) => {
       const recorded = getStatus(mp, y, m, d);
       const currentSt = (recorded && recorded !== 'LIBUR') ? recorded : 'H';
       const btns = opts.map(o => `
         <button type="button" class="abs-radio-btn ${currentSt === o.v ? `sel-${o.v}` : ''}" data-nik="${C.escapeHtml(mp.nik)}" data-val="${o.v}">${o.lbl}</button>
       `).join('');
+      const isFirst = ri === 0;
 
       return `
-        <tr class="mp-modal-row"
+        <tr class="mp-modal-row${isFirst ? ' is-paste-anchor-row' : ''}"
           data-name="${C.escapeHtml(mp.name.toLowerCase())}"
           data-display-name="${C.escapeHtml(mp.name)}"
           data-section="${C.escapeHtml(mp.section || '-')}"
           data-shift="${C.escapeHtml(mp.shift || '')}"
           data-nik="${C.escapeHtml(mp.nik)}"
           data-status="${C.escapeHtml(currentSt)}">
-          <td class="excel-meta sticky-col-name" title="${C.escapeHtml(mp.name)}">${C.escapeHtml(mp.name)}</td>
-          <td style="padding:6px 10px;">
+          <td class="excel-meta sticky-col-name" title="${C.escapeHtml(mp.name)} (klik untuk pilih baris awal paste)">${C.escapeHtml(mp.name)}</td>
+          <td class="att-daily-paste-cell${isFirst ? ' is-paste-anchor' : ''}" tabindex="0" style="padding:6px 10px;" title="Klik sel ini lalu tekan Ctrl+V untuk paste dari Excel">
             <div class="abs-radio-group">${btns}</div>
           </td>
         </tr>
@@ -1430,7 +1431,7 @@
         <thead>
           <tr>
             <th class="text-left sticky-col-name">Nama Manpower</th>
-            <th class="text-left" style="min-width:290px;">Status Kehadiran</th>
+            <th class="text-left" data-paste-col="0" style="min-width:290px;" title="Klik header untuk pilih baris pertama sebagai awal paste">Status Kehadiran</th>
           </tr>
         </thead>
         <tbody>${rowsHtml}</tbody>
@@ -1440,6 +1441,35 @@
     syncHadirSemuaCheckbox();
     filterModalMpList();
     renderAbsentSideModalCard();
+    updateDailyAnchorLabel();
+  }
+
+  function updateDailyAnchorLabel() {
+    const el = document.getElementById('attDailyAnchorLabel');
+    if (!el) return;
+    const visibleRows = Array.from(document.querySelectorAll('#modalMpContainer .mp-modal-row'))
+      .filter(r => r.style.display !== 'none');
+    const row = visibleRows[activeInputPasteRowIdx] || visibleRows[0];
+    const dateVal = document.getElementById('modalDate')?.value || '';
+    if (!row) {
+      el.textContent = 'Klik sel/baris awal lalu tekan Ctrl+V langsung di kolomnya.';
+      return;
+    }
+    const mpName = row.dataset.displayName || row.dataset.nik || '-';
+    const dateText = dateVal ? ` · ${C.formatDisplayDate(dateVal)}` : '';
+    el.innerHTML = `Kolom awal: <strong>${C.escapeHtml(mpName)}${C.escapeHtml(dateText)}</strong> · Tekan Ctrl+V langsung di sel ini.`;
+  }
+
+  function updateBulkAnchorLabel() {
+    const el = document.getElementById('attBulkAnchorLabel');
+    if (!el) return;
+    const mp = currentBulkMps[activeBulkAnchor.rowIdx];
+    const dt = currentBulkDates[activeBulkAnchor.colIdx];
+    if (!mp || !dt) {
+      el.textContent = 'Klik sel awal lalu tekan Ctrl+V langsung di kolomnya (klik lagi untuk ubah dropdown).';
+      return;
+    }
+    el.innerHTML = `Sel awal: <strong>${C.escapeHtml(mp.name)} · ${C.escapeHtml(dt.label)}</strong> · Ctrl+V langsung di sel ini (klik lagi untuk dropdown).`;
   }
 
   function renderAbsentSideModalCard() {
@@ -1637,55 +1667,110 @@
   }
 
   /* ================= EXCEL RAW CLIPBOARD & AUTO-PARSE ENGINE ================= */
+  function addDaysToIso(isoDate, deltaDays) {
+    const dt = C.parseFlexibleDate(isoDate);
+    if (!dt) return isoDate;
+    dt.setDate(dt.getDate() + Number(deltaDays || 0));
+    return C.toISODate(dt);
+  }
+
+  function extractPasteTextFromEvent(e) {
+    const cd = e && e.clipboardData;
+    if (!cd) return '';
+    const plain = cd.getData('text/plain');
+    if (plain && plain.trim()) return plain;
+
+    const html = cd.getData('text/html');
+    if (html && /<tr[\s>]/i.test(html)) {
+      try {
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(html, 'text/html');
+        const trs = Array.from(doc.querySelectorAll('tr'));
+        const lines = trs.map(tr =>
+          Array.from(tr.querySelectorAll('th,td'))
+            .map(td => String(td.textContent || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim())
+            .join('\t')
+        ).filter(line => line.replace(/\t/g, '').trim() !== '');
+        if (lines.length > 0) return lines.join('\n');
+      } catch (_e) { /* ignore html fallback */ }
+    }
+    return plain || '';
+  }
+
   function parseExcelRawGrid(rawText) {
     const text = String(rawText == null ? '' : rawText).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
     if (!text.trim()) return [];
 
-    // Decide delimiter: Excel/Sheets always uses TAB; fallback to ; or , only if no TAB exists
+    // Priority: TAB (Excel native) > wide horizontal space gap (2+ spaces) > semicolon > comma > pure status space-separated
     let delimiter = '\t';
+    let splitByWideGap = false;
+    let splitBySingleSpace = false;
     if (!text.includes('\t')) {
       const nonEmptyLines = text.split('\n').filter(l => l.trim() !== '');
+      const hasWideGap = nonEmptyLines.some(l => /[ \u00a0]{2,}|[\u2000-\u200a\u3000]/.test(l.trim()));
       const hasSemi = nonEmptyLines.some(l => l.includes(';'));
       const hasComma = nonEmptyLines.some(l => l.includes(','));
-      if (hasSemi) delimiter = ';';
+      if (hasWideGap) splitByWideGap = true;
+      else if (hasSemi) delimiter = ';';
       else if (hasComma) delimiter = ',';
+      else if (nonEmptyLines.some(l => /\s+/.test(l.trim()))) {
+        const allStatusTokens = nonEmptyLines.every(l => {
+          const parts = l.trim().split(/\s+/);
+          return parts.length >= 2 && parts.every(p => normalizePastedAttStatus(p, true, true).valid);
+        });
+        if (allStatusTokens) splitBySingleSpace = true;
+      }
     }
 
-    const rows = [];
-    let row = [];
-    let cell = '';
-    let inQuotes = false;
+    let rows = [];
+    if (splitByWideGap) {
+      rows = text.split('\n').map(line => {
+        const trimmed = line.trim();
+        if (!trimmed) return [''];
+        return trimmed.split(/[ \u00a0]{2,}|[\u2000-\u200a\u3000]+/);
+      });
+    } else if (splitBySingleSpace) {
+      rows = text.split('\n').map(line => {
+        const trimmed = line.trim();
+        if (!trimmed) return [''];
+        return trimmed.split(/\s+/);
+      });
+    } else {
+      let row = [];
+      let cell = '';
+      let inQuotes = false;
 
-    for (let i = 0; i < text.length; i++) {
-      const ch = text[i];
-      if (inQuotes) {
-        if (ch === '"') {
-          if (text[i + 1] === '"') {
-            cell += '"';
-            i++;
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (inQuotes) {
+          if (ch === '"') {
+            if (text[i + 1] === '"') {
+              cell += '"';
+              i++;
+            } else {
+              inQuotes = false;
+            }
           } else {
-            inQuotes = false;
+            cell += ch;
           }
+        } else if (ch === '"' && cell === '') {
+          inQuotes = true;
+        } else if (ch === delimiter) {
+          row.push(cell);
+          cell = '';
+        } else if (ch === '\n') {
+          row.push(cell);
+          rows.push(row);
+          row = [];
+          cell = '';
         } else {
           cell += ch;
         }
-      } else if (ch === '"' && cell === '') {
-        inQuotes = true;
-      } else if (ch === delimiter) {
-        row.push(cell);
-        cell = '';
-      } else if (ch === '\n') {
+      }
+      if (cell.length > 0 || row.length > 0) {
         row.push(cell);
         rows.push(row);
-        row = [];
-        cell = '';
-      } else {
-        cell += ch;
       }
-    }
-    if (cell.length > 0 || row.length > 0) {
-      row.push(cell);
-      rows.push(row);
     }
 
     while (rows.length > 0 && rows[rows.length - 1].every(c => String(c || '').trim() === '')) {
@@ -1762,11 +1847,11 @@
     return { mps: mps || [], byNik, byNormNik, byName };
   }
 
-  function resolveMpIndexFromLookup(lookup, rawNik, rawName) {
+  function resolveMpIndexFromLookup(lookup, rawNik, rawName, allowPartial = true) {
     if (rawNik) {
-      const upNik = String(rawNik).trim().toUpperCase();
+      const upNik = String(rawNik).trim().replace(/^'+/, '').toUpperCase();
       if (lookup.byNik.has(upNik)) return lookup.byNik.get(upNik);
-      const nNik = C.normalizeNikKey(rawNik);
+      const nNik = C.normalizeNikKey(upNik);
       if (nNik && lookup.byNormNik.has(nNik)) return lookup.byNormNik.get(nNik);
     }
     if (rawName) {
@@ -1774,7 +1859,7 @@
       if (nName && lookup.byName.has(nName)) {
         return lookup.byName.get(nName)[0];
       }
-      if (nName.length >= 3) {
+      if (allowPartial && nName.length >= 3) {
         const partialHits = [];
         lookup.mps.forEach((mp, idx) => {
           const cand = normPasteName(mp && mp.name);
@@ -1876,7 +1961,7 @@
       if (/^(NO|NO\.|#|URUT|NO URUT)$/.test(up)) return { role: 'ignore', label: 'No' };
       if (/^(NIK|ID|NPK|BADGE|NO KARYAWAN|ID KARYAWAN)$/.test(up)) return { role: 'nik', label: 'NIK' };
       if (/^(NAMA|NAME|NAMA MANPOWER|NAMA KARYAWAN|NAMA OPERATOR|OPERATOR|MANPOWER|KARYAWAN|MP)$/.test(up)) return { role: 'name', label: 'Nama' };
-      if (/^(SECTION|PROSES|PROCESS|BAGIAN|DEPT|DEPARTMENT|LINE|LINI|MASA KERJA|TENURE|JOIN DATE|TGL MASUK|SHIFT|GRUP|GROUP|TOTAL|RATA2|%|% KEHADIRAN|LIBUR)$/.test(up)) {
+      if (/^(SECTION|PROSES|PROCESS|BAGIAN|DEPT|DEPARTMENT|LINE|LINI|MASA KERJA|TENURE|JOIN DATE|TGL MASUK|SHIFT|GRUP|GROUP|TOTAL|RATA2|%|% KEHADIRAN)$/.test(up)) {
         return { role: 'ignore', label: up };
       }
       if (/^(STATUS|ABSEN|ABSENSI|KEHADIRAN|KETERANGAN|KET|ATTENDANCE)$/.test(up)) {
@@ -1886,13 +1971,13 @@
         const dCol = matchDateHeaderToCol(cell, dates);
         if (dCol !== -1) return { role: 'date', targetColIdx: dCol, label: dates[dCol].label };
       }
-      if (/^(HADIR|SAKIT|IZIN|ALPHA|ALPA|CUTI|✓)$/.test(up)) {
+      if (/^(HADIR|SAKIT|IZIN|ALPHA|ALPA|CUTI|LIBUR|OFF|✓)$/.test(up)) {
         return { role: 'summaryOrStatus', label: up };
       }
       return null;
     });
 
-    const row0MatchesMp = grid[0].some(cell => resolveMpIndexFromLookup(lookup, cell, cell) !== -1);
+    const row0MatchesMp = grid[0].some(cell => resolveMpIndexFromLookup(lookup, cell, cell, false) !== -1);
     const strongHeaderHits = headerCandidates.filter(h => h && h.role !== 'summaryOrStatus').length;
     const hasHeader = grid.length >= 2 && strongHeaderHits >= 1 && !row0MatchesMp;
     const dataRows = hasHeader ? grid.slice(1) : grid;
@@ -1909,7 +1994,7 @@
       const vals = dataRows.map(r => r[c] || '');
       const nonEmptyVals = vals.filter(v => v.trim() !== '');
       if (nonEmptyVals.length === 0) {
-        colSpecs.push({ col: c, role: 'ignore', label: 'Kosong' });
+        colSpecs.push({ col: c, role: 'blank', label: 'Kosong' });
         continue;
       }
 
@@ -1921,9 +2006,9 @@
       let numericVals = [];
 
       nonEmptyVals.forEach(v => {
-        const up = v.trim().toUpperCase();
-        if (lookup.byNik.has(up) || lookup.byNormNik.has(C.normalizeNikKey(v))) nikHits++;
-        else if (resolveMpIndexFromLookup(lookup, '', v) !== -1 && normPasteName(v).length >= 2) nameHits++;
+        const up = v.trim().replace(/^'+/, '').toUpperCase();
+        if (lookup.byNik.has(up) || lookup.byNormNik.has(C.normalizeNikKey(up))) nikHits++;
+        else if (resolveMpIndexFromLookup(lookup, '', v, true) !== -1 && normPasteName(v).length >= 2) nameHits++;
 
         const st = normalizePastedAttStatus(v, allowLibur, false);
         if (st.valid && !st.isBlank) statusHits++;
@@ -1940,11 +2025,13 @@
         numericVals[0] <= 5 &&
         numericVals.every((n, i) => i === 0 || n === numericVals[i - 1] + 1);
 
-      if (nikHits > 0 && nikHits >= statusHits && nikHits >= nameHits) {
+      if (numCols === 1 && !hasHeader && (statusHits > 0 || explicitClearHits > 0)) {
+        colSpecs.push({ col: c, role: 'status', label: 'Status' });
+      } else if (nikHits > 0 && nikHits >= statusHits && nikHits >= nameHits) {
         colSpecs.push({ col: c, role: 'nik', label: 'NIK' });
       } else if (nameHits > 0 && nameHits >= statusHits) {
         colSpecs.push({ col: c, role: 'name', label: 'Nama' });
-      } else if (isSeqNo) {
+      } else if (isSeqNo && c === 0 && numCols > 1) {
         colSpecs.push({ col: c, role: 'ignore', label: 'No' });
       } else if (hdr && hdr.role === 'summaryOrStatus' && numericVals.length > statusHits) {
         colSpecs.push({ col: c, role: 'ignore', label: hdr.label });
@@ -1957,12 +2044,10 @@
       }
     }
 
-    // If single column of pure text without identifiers and still 'unknown', check if values are numeric '1'
     const hasIdentifierCol = colSpecs.some(s => s.role === 'nik' || s.role === 'name');
     const statusCols = colSpecs.filter(s => s.role === 'status');
     const dateCols = colSpecs.filter(s => s.role === 'date');
 
-    // Guard: if a column tagged 'ignore' was actually a sequential 1..N when there are NO other columns, only skip if other status/id exists
     if (!hasIdentifierCol && statusCols.length === 0 && dateCols.length === 0) {
       colSpecs.forEach(s => {
         if (s.role === 'ignore' && s.label === 'No') {
@@ -1977,6 +2062,26 @@
 
     const finalStatusCols = colSpecs.filter(s => s.role === 'status');
     const finalDateCols = colSpecs.filter(s => s.role === 'date');
+
+    // Positional value span (includes internal/leading blank columns when no identifier/date header shifts them)
+    const firstStatusIdx = colSpecs.findIndex(s => s.role === 'status');
+    const lastStatusIdx = colSpecs.reduce((acc, s, idx) => (s.role === 'status' ? idx : acc), -1);
+    const positionalCols = [];
+    if (firstStatusIdx !== -1) {
+      const spanStart = (!hasIdentifierCol && finalDateCols.length === 0) ? 0 : firstStatusIdx;
+      for (let i = spanStart; i <= lastStatusIdx; i++) {
+        const sp = colSpecs[i];
+        if (sp.role === 'status' || sp.role === 'blank') {
+          positionalCols.push(sp);
+        }
+      }
+    }
+
+    const totalValCols = finalDateCols.length > 0 ? finalDateCols.length : positionalCols.length;
+    const orientation = (dataRows.length > 1 && totalValCols > 1)
+      ? 'grid'
+      : (totalValCols > 1 ? 'horizontal' : (dataRows.length > 1 ? 'vertical' : 'single'));
+
     return {
       grid,
       hasHeader,
@@ -1985,7 +2090,9 @@
       lookup,
       hasIdentifierCol,
       statusCols: finalStatusCols,
-      dateCols: finalDateCols
+      dateCols: finalDateCols,
+      positionalCols,
+      orientation
     };
   }
 
@@ -2055,6 +2162,31 @@
       return;
     }
 
+    const multiDateColCount = parsed.positionalCols.length;
+    if (multiDateColCount >= 2 && parsed.dateCols.length === 0) {
+      // Detected horizontal wide-gap / multi-date paste inside Daily modal -> hand off seamlessly to Multi-Day Spreadsheet
+      const visibleRows = allRows.filter(r => r.style.display !== 'none');
+      const anchorRowEl = visibleRows[activeInputPasteRowIdx] || visibleRows[0] || allRows[0];
+      const anchorNik = anchorRowEl ? anchorRowEl.dataset.nik : '';
+      const shiftForBulk = inputModeType === 'HKW' ? (document.getElementById('modalShift').value || 'ALL') : 'ALL';
+      const endIso = addDaysToIso(dateVal, Math.min(34, multiDateColCount - 1));
+
+      closeAttendanceModal();
+      document.getElementById('bulkStartDate').value = dateVal;
+      document.getElementById('bulkEndDate').value = endIso;
+      document.getElementById('bulkShiftFilter').value = shiftForBulk;
+      document.getElementById('bulkSectionFilter').value = 'ALL';
+      document.getElementById('bulkSearch').value = '';
+      populateSectionDropdowns();
+      renderBulkEditTable();
+      const targetBulkIdx = anchorNik ? currentBulkMps.findIndex(mp => mp.nik === anchorNik) : 0;
+      activeBulkAnchor = { rowIdx: targetBulkIdx !== -1 ? targetBulkIdx : 0, colIdx: 0 };
+      renderBulkEditTable();
+      document.getElementById('bulkEditModal').classList.remove('hidden');
+      applyPasteToBulkModal(rawText, triggerSource);
+      return;
+    }
+
     const statusColSpec = parsed.dateCols[0] || parsed.statusCols[0];
     if (!statusColSpec) {
       const msg = 'Kolom status (H / S / I / A / C / GH) tidak terdeteksi dari data Excel.';
@@ -2111,14 +2243,13 @@
     renderAbsentSideModalCard();
     if (firstUpdatedRow) firstUpdatedRow.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 
-    const detectedCols = parsed.colSpecs
-      .filter(s => s.role !== 'ignore' && s.role !== 'unknown')
-      .map(s => s.label);
-    const colDesc = detectedCols.length > 0 ? ` · Kolom: ${detectedCols.join(', ')}` : '';
+    const dirLabel = parsed.hasIdentifierCol
+      ? 'auto-match MP'
+      : (updated > 1 ? `↓ ke bawah · ${C.formatDisplayDate(dateVal)}` : C.formatDisplayDate(dateVal));
     const extraNotes = [];
     if (unmatched > 0) extraNotes.push(`${unmatched} MP tidak cocok`);
     if (invalid > 0) extraNotes.push(`${invalid} sel tidak valid`);
-    const summary = `${updated} MP diperbarui${parsed.hasIdentifierCol ? ' (auto-match MP)' : ''}${colDesc}${extraNotes.length ? ` · ${extraNotes.join(', ')}` : ''}`;
+    const summary = `${updated} MP diisi (${dirLabel})${extraNotes.length ? ` · ${extraNotes.join(', ')}` : ''}`;
 
     if (previewEl) previewEl.textContent = summary;
     C.showToast(summary);
@@ -2159,20 +2290,25 @@
     const startRow = parsed.hasIdentifierCol ? 0 : Math.max(0, activeBulkAnchor.rowIdx || 0);
     const startCol = Math.max(0, activeBulkAnchor.colIdx || 0);
 
-    // Map each pasted status/date column to target column index in Bulk Edit table
+    // Map each pasted status/date column to target column index in Bulk Edit table (preserving blank column gaps!)
     const colMappings = [];
+    let overflowCols = 0;
     parsed.dateCols.forEach(dc => {
       colMappings.push({ srcCol: dc.col, dstCol: dc.targetColIdx, viaHeader: true });
     });
-    if (parsed.statusCols.length > 0) {
+    if (parsed.positionalCols.length > 0) {
       const usedDst = new Set(colMappings.map(m => m.dstCol));
       let nextCol = hasDateMapped ? 0 : startCol;
-      parsed.statusCols.forEach(sc => {
+      parsed.positionalCols.forEach(sc => {
         while (usedDst.has(nextCol) && nextCol < currentBulkDates.length) nextCol++;
         if (nextCol < currentBulkDates.length) {
-          colMappings.push({ srcCol: sc.col, dstCol: nextCol, viaHeader: false });
+          if (sc.role !== 'blank') {
+            colMappings.push({ srcCol: sc.col, dstCol: nextCol, viaHeader: false });
+          }
           usedDst.add(nextCol);
           nextCol++;
+        } else if (sc.role !== 'blank') {
+          overflowCols++;
         }
       });
     }
@@ -2185,6 +2321,7 @@
 
     let updatedCells = 0;
     const touchedRows = new Set();
+    const touchedCols = new Set();
     let unmatchedRows = 0;
     let invalidCells = 0;
 
@@ -2226,6 +2363,7 @@
         td.classList.add('excel-pasted-flash');
         updatedCells++;
         touchedRows.add(targetRowIdx);
+        touchedCols.add(dstCol);
       });
     });
 
@@ -2236,14 +2374,24 @@
       if (chk) chk.checked = allCells.length > 0 && allCells.every(c => c.value === 'H');
     });
 
-    const detectedCols = parsed.colSpecs
-      .filter(s => s.role !== 'ignore' && s.role !== 'unknown')
-      .map(s => s.label);
-    const colInfo = detectedCols.length > 0 ? ` · Kolom: ${detectedCols.slice(0, 5).join(', ')}${detectedCols.length > 5 ? ` (+${detectedCols.length - 5})` : ''}` : '';
+    const sortedCols = Array.from(touchedCols).sort((a, b) => a - b);
+    const dateRangeDesc = sortedCols.length === 1
+      ? currentBulkDates[sortedCols[0]].label
+      : (sortedCols.length > 1
+        ? `${currentBulkDates[sortedCols[0]].label} – ${currentBulkDates[sortedCols[sortedCols.length - 1]].label}`
+        : '');
+    let dirNote = '';
+    if (parsed.hasIdentifierCol) dirNote = 'auto-match MP';
+    else if (parsed.orientation === 'horizontal') dirNote = `→ ke kanan (${dateRangeDesc})`;
+    else if (parsed.orientation === 'vertical') dirNote = `↓ ke bawah (${dateRangeDesc})`;
+    else if (parsed.orientation === 'grid') dirNote = `↘ grid (${dateRangeDesc})`;
+    else if (dateRangeDesc) dirNote = dateRangeDesc;
+
     const warns = [];
+    if (overflowCols > 0) warns.push(`${overflowCols} tanggal melebihi Sampai Tanggal`);
     if (unmatchedRows > 0) warns.push(`${unmatchedRows} MP tidak cocok`);
     if (invalidCells > 0) warns.push(`${invalidCells} nilai dilewati`);
-    const summary = `${updatedCells} sel diisi (${touchedRows.size} MP)${colInfo}${warns.length ? ` · ${warns.join(', ')}` : ''}`;
+    const summary = `${updatedCells} sel diisi (${touchedRows.size} MP${dirNote ? ` · ${dirNote}` : ''})${warns.length ? ` · ${warns.join(', ')}` : ''}`;
 
     if (previewEl) previewEl.textContent = summary;
     C.showToast(summary);
@@ -2343,7 +2491,7 @@
     dates.forEach((dt, ci) => {
       const allH = mps.every(mp => getStatus(mp, dt.y, dt.m, dt.d) === 'H');
       head += `
-        <th style="min-width:74px;">
+        <th style="min-width:74px;" data-paste-col="${ci}" title="Klik kolom ${dt.label} untuk pilih baris awal paste">
           <div class="mono" style="margin-bottom:4px;">${dt.label}</div>
           <label style="display:inline-flex;align-items:center;gap:4px;font-size:10px;font-weight:600;cursor:pointer;color:#059669;" title="Centang Hadir Semua untuk ${dt.label}">
             <input type="checkbox" class="bulk-hadir-all" data-col="${ci}" ${allH ? 'checked' : ''} style="width:13px;height:13px;accent-color:#059669;">
@@ -2363,7 +2511,7 @@
         const optHtml = statusOptions.map(o => `<option value="${o.v}" ${cur === o.v ? 'selected' : ''}>${o.l}</option>`).join('');
         const isAnchor = ri === activeBulkAnchor.rowIdx && ci === activeBulkAnchor.colIdx;
         body += `
-          <td class="${statusClass(cur)}${isAnchor ? ' is-paste-anchor' : ''}">
+          <td class="${statusClass(cur)}${isAnchor ? ' is-paste-anchor' : ''}" data-row="${ri}" data-col="${ci}" title="Klik sel untuk memilih awal paste (Ctrl+V), klik lagi untuk dropdown">
             <select class="excel-select excel-nav bulk-cell" data-nik="${C.escapeHtml(mp.nik)}" data-iso="${dt.iso}" data-row="${ri}" data-col="${ci}">${optHtml}</select>
           </td>`;
       });
@@ -2372,6 +2520,7 @@
 
     wrap.innerHTML = `<table class="excel-table"><thead>${head}</thead><tbody>${body}</tbody></table>`;
     C.bindExcelNavigation(wrap);
+    updateBulkAnchorLabel();
   }
 
   function saveBulkEdit() {
@@ -3036,20 +3185,51 @@
     });
     document.getElementById('chkHadirSemua').addEventListener('change', (e) => applyHadirSemua(e.target.checked));
 
-    document.getElementById('modalMpContainer').addEventListener('click', (e) => {
+    const modalMpContainer = document.getElementById('modalMpContainer');
+    const setDailyRowAnchor = (row, shouldFocusCell) => {
+      if (!row) return;
+      const visibleRows = Array.from(modalMpContainer.querySelectorAll('.mp-modal-row'))
+        .filter(r => r.style.display !== 'none');
+      const vIdx = visibleRows.indexOf(row);
+      if (vIdx !== -1) activeInputPasteRowIdx = vIdx;
+      modalMpContainer.querySelectorAll('.mp-modal-row.is-paste-anchor-row')
+        .forEach(r => r.classList.remove('is-paste-anchor-row'));
+      modalMpContainer.querySelectorAll('td.is-paste-anchor')
+        .forEach(td => td.classList.remove('is-paste-anchor'));
+      row.classList.add('is-paste-anchor-row');
+      const pasteTd = row.querySelector('.att-daily-paste-cell');
+      if (pasteTd) {
+        pasteTd.classList.add('is-paste-anchor');
+        if (shouldFocusCell) pasteTd.focus({ preventScroll: true });
+      }
+      updateDailyAnchorLabel();
+    };
+
+    modalMpContainer.addEventListener('mousedown', (e) => {
+      const th = e.target.closest('th[data-paste-col]');
+      if (th) {
+        const firstVisible = Array.from(modalMpContainer.querySelectorAll('.mp-modal-row'))
+          .find(r => r.style.display !== 'none');
+        if (firstVisible) setDailyRowAnchor(firstVisible, true);
+        return;
+      }
       const row = e.target.closest('.mp-modal-row');
       if (row) {
-        const visibleRows = Array.from(document.querySelectorAll('#modalMpContainer .mp-modal-row'))
-          .filter(r => r.style.display !== 'none');
-        const vIdx = visibleRows.indexOf(row);
-        if (vIdx !== -1) activeInputPasteRowIdx = vIdx;
-        document.querySelectorAll('#modalMpContainer .mp-modal-row.is-paste-anchor-row')
-          .forEach(r => r.classList.remove('is-paste-anchor-row'));
-        row.classList.add('is-paste-anchor-row');
+        const isRadioBtn = Boolean(e.target.closest('.abs-radio-btn'));
+        setDailyRowAnchor(row, !isRadioBtn);
       }
+    });
 
+    modalMpContainer.addEventListener('focusin', (e) => {
+      const row = e.target.closest('.mp-modal-row');
+      if (row) setDailyRowAnchor(row, false);
+    });
+
+    modalMpContainer.addEventListener('click', (e) => {
+      const row = e.target.closest('.mp-modal-row');
       const btn = e.target.closest('.abs-radio-btn');
       if (!btn || !row) return;
+      setDailyRowAnchor(row, true);
       const val = btn.dataset.val;
       row.dataset.status = val;
       row.querySelectorAll('.abs-radio-btn').forEach(b => {
@@ -3109,16 +3289,17 @@
 
     if (btnToggleInputPaste && inputPasteDrawer) {
       btnToggleInputPaste.addEventListener('click', async () => {
+        let clip = '';
         if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
           try {
-            const clip = await navigator.clipboard.readText();
-            if (clip && clip.trim()) {
-              applyPasteToDailyModal(clip, 'manual');
-              return;
-            }
+            clip = await navigator.clipboard.readText();
           } catch (_err) {
-            // Browser blocked clipboard.readText(): fall back to drawer
+            clip = '';
           }
+        }
+        if (clip && clip.trim()) {
+          applyPasteToDailyModal(clip, 'manual');
+          return;
         }
         inputPasteDrawer.classList.toggle('hidden');
         if (!inputPasteDrawer.classList.contains('hidden') && inputPasteTextarea) {
@@ -3130,10 +3311,18 @@
       btnCloseInputPaste.addEventListener('click', () => inputPasteDrawer.classList.add('hidden'));
     }
     if (inputPasteTextarea) {
-      inputPasteTextarea.addEventListener('paste', () => {
+      inputPasteTextarea.addEventListener('paste', (e) => {
+        const direct = extractPasteTextFromEvent(e);
+        if (direct && direct.trim()) {
+          setTimeout(() => {
+            if (!inputPasteTextarea.value.trim()) inputPasteTextarea.value = direct;
+            applyPasteToDailyModal(direct, 'manual');
+          }, 0);
+          return;
+        }
         setTimeout(() => {
           if (inputPasteTextarea.value.trim()) applyPasteToDailyModal(inputPasteTextarea.value, 'manual');
-        }, 0);
+        }, 20);
       });
     }
     if (btnApplyInputPaste && inputPasteTextarea) {
@@ -3151,16 +3340,17 @@
 
     if (btnToggleBulkPaste && bulkPasteDrawer) {
       btnToggleBulkPaste.addEventListener('click', async () => {
+        let clip = '';
         if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
           try {
-            const clip = await navigator.clipboard.readText();
-            if (clip && clip.trim()) {
-              applyPasteToBulkModal(clip, 'manual');
-              return;
-            }
+            clip = await navigator.clipboard.readText();
           } catch (_err) {
-            // Fall back to drawer when clipboard permission denied
+            clip = '';
           }
+        }
+        if (clip && clip.trim()) {
+          applyPasteToBulkModal(clip, 'manual');
+          return;
         }
         bulkPasteDrawer.classList.toggle('hidden');
         if (!bulkPasteDrawer.classList.contains('hidden') && bulkPasteTextarea) {
@@ -3172,10 +3362,18 @@
       btnCloseBulkPaste.addEventListener('click', () => bulkPasteDrawer.classList.add('hidden'));
     }
     if (bulkPasteTextarea) {
-      bulkPasteTextarea.addEventListener('paste', () => {
+      bulkPasteTextarea.addEventListener('paste', (e) => {
+        const direct = extractPasteTextFromEvent(e);
+        if (direct && direct.trim()) {
+          setTimeout(() => {
+            if (!bulkPasteTextarea.value.trim()) bulkPasteTextarea.value = direct;
+            applyPasteToBulkModal(direct, 'manual');
+          }, 0);
+          return;
+        }
         setTimeout(() => {
           if (bulkPasteTextarea.value.trim()) applyPasteToBulkModal(bulkPasteTextarea.value, 'manual');
-        }, 0);
+        }, 20);
       });
     }
     if (btnApplyBulkPaste && bulkPasteTextarea) {
@@ -3184,33 +3382,54 @@
       });
     }
 
-    // Direct Ctrl+V paste listener when Input or Bulk Edit modal is open
+    // Direct Ctrl+V paste listener (capture phase) when Input or Bulk Edit modal is open
     document.addEventListener('paste', (e) => {
       const bulkModal = document.getElementById('bulkEditModal');
       const attModal = document.getElementById('attendanceModal');
+      const targetEl = (e.target && e.target.nodeType === 1) ? e.target : document.activeElement;
       const activeEl = document.activeElement;
-      const isTextControl = activeEl && (
-        activeEl.tagName === 'TEXTAREA' ||
-        (activeEl.tagName === 'INPUT' && !['checkbox', 'radio', 'button'].includes((activeEl.type || '').toLowerCase()))
+      const checkEl = targetEl || activeEl;
+      const isTextControl = checkEl && (
+        checkEl.tagName === 'TEXTAREA' ||
+        (checkEl.tagName === 'INPUT' && !['checkbox', 'radio', 'button'].includes((checkEl.type || '').toLowerCase()))
       );
 
       if (bulkModal && !bulkModal.classList.contains('hidden')) {
         if (isTextControl) return;
-        const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+        const focusedCell = (targetEl && targetEl.closest && targetEl.closest('.bulk-cell')) ||
+          (activeEl && activeEl.closest && activeEl.closest('.bulk-cell'));
+        if (focusedCell) {
+          activeBulkAnchor = {
+            rowIdx: Number(focusedCell.dataset.row) || 0,
+            colIdx: Number(focusedCell.dataset.col) || 0
+          };
+          updateBulkAnchorLabel();
+        }
+        const text = extractPasteTextFromEvent(e);
         if (!text || !text.trim()) return;
         e.preventDefault();
+        e.stopPropagation();
         applyPasteToBulkModal(text, 'shortcut');
         return;
       }
 
       if (attModal && !attModal.classList.contains('hidden')) {
         if (isTextControl) return;
-        const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+        const focusedRow = (targetEl && targetEl.closest && targetEl.closest('#modalMpContainer .mp-modal-row')) ||
+          (activeEl && activeEl.closest && activeEl.closest('#modalMpContainer .mp-modal-row'));
+        if (focusedRow) {
+          const visibleRows = Array.from(document.querySelectorAll('#modalMpContainer .mp-modal-row'))
+            .filter(r => r.style.display !== 'none');
+          const vIdx = visibleRows.indexOf(focusedRow);
+          if (vIdx !== -1) activeInputPasteRowIdx = vIdx;
+        }
+        const text = extractPasteTextFromEvent(e);
         if (!text || !text.trim()) return;
         e.preventDefault();
+        e.stopPropagation();
         applyPasteToDailyModal(text, 'shortcut');
       }
-    });
+    }, true);
 
     document.getElementById('btnCloseBulkEdit').addEventListener('click', closeBulkEditModal);
     ['bulkStartDate', 'bulkEndDate', 'bulkShiftFilter', 'bulkSectionFilter'].forEach(id => {
@@ -3219,7 +3438,7 @@
     document.getElementById('bulkSearch').addEventListener('input', renderBulkEditTable);
 
     const bulkWrapEl = document.getElementById('bulkEditTableWrap');
-    const setBulkAnchor = (sel) => {
+    const setBulkAnchor = (sel, shouldFocus) => {
       if (!sel || !sel.classList.contains('bulk-cell')) return;
       activeBulkAnchor = {
         rowIdx: Number(sel.dataset.row) || 0,
@@ -3227,11 +3446,50 @@
       };
       bulkWrapEl.querySelectorAll('td.is-paste-anchor').forEach(td => td.classList.remove('is-paste-anchor'));
       if (sel.parentElement) sel.parentElement.classList.add('is-paste-anchor');
+      if (shouldFocus) sel.focus({ preventScroll: true });
+      updateBulkAnchorLabel();
     };
-    bulkWrapEl.addEventListener('focusin', (e) => setBulkAnchor(e.target.closest('.bulk-cell')));
+    bulkWrapEl.addEventListener('focusin', (e) => setBulkAnchor(e.target.closest('.bulk-cell'), false));
     bulkWrapEl.addEventListener('mousedown', (e) => {
-      const sel = e.target.closest('.bulk-cell') || (e.target.closest('td') && e.target.closest('td').querySelector('.bulk-cell'));
-      if (sel) setBulkAnchor(sel);
+      if (e.target.closest('.bulk-hadir-all') || e.target.closest('label')) return;
+      const th = e.target.closest('th[data-paste-col]');
+      if (th) {
+        e.preventDefault();
+        const colIdx = Number(th.dataset.pasteCol) || 0;
+        const firstCell = bulkWrapEl.querySelector(`.bulk-cell[data-row="0"][data-col="${colIdx}"]`);
+        if (firstCell) setBulkAnchor(firstCell, true);
+        return;
+      }
+      const td = e.target.closest('td');
+      const tr = e.target.closest('tr');
+      const sel = e.target.closest('.bulk-cell') ||
+        (td && td.querySelector('.bulk-cell')) ||
+        (tr && tr.querySelector('.bulk-cell'));
+      if (!sel) return;
+      const selTd = sel.parentElement;
+      const alreadyActive = selTd && selTd.classList.contains('is-paste-anchor') && document.activeElement === sel;
+      if (!alreadyActive) {
+        // Klik pertama memilih sel sebagai titik awal paste tanpa membuka dropdown native (agar Ctrl+V langsung bekerja di sel)
+        e.preventDefault();
+        setBulkAnchor(sel, true);
+      } else {
+        setBulkAnchor(sel, false);
+      }
+    });
+    bulkWrapEl.addEventListener('keydown', (e) => {
+      const sel = e.target.closest('.bulk-cell');
+      if (!sel || e.ctrlKey || e.metaKey || e.altKey) return;
+      const keyMap = { h: 'H', s: 'S', i: 'I', a: 'A', c: 'C', g: 'GH', l: 'LIBUR' };
+      const k = (e.key || '').toLowerCase();
+      if (k === 'backspace' || k === 'delete') {
+        e.preventDefault();
+        sel.value = '';
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+      } else if (keyMap[k]) {
+        e.preventDefault();
+        sel.value = keyMap[k];
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+      }
     });
 
     bulkWrapEl.addEventListener('change', (e) => {
