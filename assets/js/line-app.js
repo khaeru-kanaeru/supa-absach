@@ -74,6 +74,21 @@
     if (fAbs) fAbs.classList.toggle('active', activeModule === 'abs');
     if (fAch) fAch.classList.toggle('active', activeModule === 'ach');
     if (pDash) pDash.classList.toggle('active', activeModule === 'dash');
+
+    const btnHeaderEdit = document.getElementById('btnHeaderBulkEdit');
+    const btnHeaderEditLabel = document.getElementById('btnHeaderBulkEditLabel');
+    const btnHeaderExport = document.getElementById('btnHeaderExportExcel');
+    const isDash = activeModule === 'dash';
+    if (btnHeaderEdit) {
+      btnHeaderEdit.classList.toggle('hidden', isDash);
+      const editTitle = activeModule === 'ach' ? 'Edit Achievement' : 'Edit Absensi';
+      btnHeaderEdit.title = editTitle;
+      if (btnHeaderEditLabel) btnHeaderEditLabel.textContent = editTitle;
+    }
+    if (btnHeaderExport) {
+      btnHeaderExport.classList.toggle('hidden', isDash);
+      btnHeaderExport.title = activeModule === 'ach' ? 'Export Excel Achievement' : 'Export Excel Absensi';
+    }
   }
 
   function postToFrame(mod, payload) {
@@ -150,8 +165,10 @@
           </button>
           ${IS_LEADER
             ? `<span class="badge-viewonly" title="Akses Leader hanya lihat">View Only</span>`
-            : `<button type="button" class="btn btn-sm" id="btnOpenMpMgmt">${C.ICONS.users}<span>Manajemen MP</span></button>`
+            : `<button type="button" class="btn btn-sm" id="btnOpenMpMgmt">${C.ICONS.users}<span>Manajemen MP</span></button>
+               <button type="button" class="btn btn-sm btn-orange" id="btnHeaderBulkEdit" title="Edit Absensi">${C.ICONS.edit}<span id="btnHeaderBulkEditLabel">Edit Absensi</span></button>`
           }
+          <button type="button" class="btn btn-sm" id="btnHeaderExportExcel" title="Export Excel">${C.ICONS.excel}<span>Export Excel</span></button>
         </div>
       </header>
 
@@ -185,6 +202,22 @@
         } else {
           postToFrame(activeModule, { type: 'openMpMgmt' });
         }
+      });
+    }
+
+    const btnHeaderEdit = document.getElementById('btnHeaderBulkEdit');
+    if (btnHeaderEdit && !IS_LEADER) {
+      btnHeaderEdit.addEventListener('click', () => {
+        if (activeModule === 'dash') return;
+        postToFrame(activeModule, { type: 'openBulkEdit' });
+      });
+    }
+
+    const btnHeaderExport = document.getElementById('btnHeaderExportExcel');
+    if (btnHeaderExport) {
+      btnHeaderExport.addEventListener('click', () => {
+        if (activeModule === 'dash') return;
+        postToFrame(activeModule, { type: 'exportExcel' });
       });
     }
 

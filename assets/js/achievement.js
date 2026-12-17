@@ -317,8 +317,10 @@
             </button>
             ${IS_LEADER
               ? `<span class="badge-viewonly" title="Akses Leader hanya lihat">View Only</span>`
-              : `<button type="button" class="btn btn-sm" id="btnOpenMpMgmt">${C.ICONS.users}<span>Manajemen MP</span></button>`
+              : `<button type="button" class="btn btn-sm" id="btnOpenMpMgmt">${C.ICONS.users}<span>Manajemen MP</span></button>
+                 <button type="button" class="btn btn-sm btn-orange" id="btnOpenBulkEdit" title="Edit Achievement">${C.ICONS.edit}<span>Edit Achievement</span></button>`
             }
+            <button type="button" class="btn btn-sm" id="btnExportCsv" title="Export Excel" aria-label="Export Excel">${C.ICONS.excel}<span>Export Excel</span></button>
           </div>
         </header>
       ` : ''}
@@ -373,10 +375,8 @@
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>
             <span>Export Gambar</span>
           </button>
-          <button type="button" class="btn btn-icon-only" id="btnExportCsv" title="Ekspor CSV" aria-label="Ekspor CSV">${C.ICONS.excel}</button>
           ${!IS_LEADER ? `
             <span class="toolbar-divider"></span>
-            <button type="button" class="btn btn-secondary" id="btnOpenBulkEdit" title="Edit Achievement">${C.ICONS.edit}<span>Edit</span></button>
             <button type="button" class="btn btn-primary" id="btnOpenInputChoice" title="Input Achievement">${C.ICONS.plus}<span>Input</span></button>
           ` : ''}
         </div>
@@ -892,10 +892,11 @@
             <div class="field-col">
               <label class="field-label" for="bulkShiftFilter">Shift</label>
               <select id="bulkShiftFilter" class="ctrl-select">
-                <option value="ALL">Semua Shift</option>
+                ${IS_WIRE_COLLECT ? '' : '<option value="">-- Pilih Shift --</option>'}
                 <option value="Shift A">Shift A</option>
                 <option value="Shift B">Shift B</option>
                 ${IS_WIRE_COLLECT ? '' : '<option value="Non-shift">Non-shift</option>'}
+                <option value="ALL">Semua Shift</option>
               </select>
             </div>
             <div class="field-col">
@@ -3499,6 +3500,11 @@
 
   function applyPasteToBulkModal(rawText, triggerSource) {
     const previewEl = document.getElementById('bulkPastePreview');
+    if (!IS_WIRE_COLLECT && !document.getElementById('bulkShiftFilter').value) {
+      const msg = 'Pilih Shift terlebih dahulu sebelum paste.';
+      if (previewEl) previewEl.textContent = msg;
+      return C.showToast(msg);
+    }
     const wrap = document.getElementById('bulkEditTableWrap');
     const tbodyRows = Array.from(wrap.querySelectorAll('tbody tr'));
     if (tbodyRows.length === 0 || currentBulkDates.length === 0 || currentBulkMps.length === 0 || currentBulkMetrics.length === 0) {
@@ -3726,7 +3732,7 @@
     document.getElementById('bulkStartDate').value = `${currentYear}-${C.pad2(currentMonth)}-${C.pad2(startDay)}`;
     document.getElementById('bulkEndDate').value = `${currentYear}-${C.pad2(currentMonth)}-${C.pad2(endDay)}`;
     document.getElementById('bulkMetricFilter').value = currentMetric;
-    document.getElementById('bulkShiftFilter').value = currentShift;
+    document.getElementById('bulkShiftFilter').value = IS_WIRE_COLLECT ? (currentShift || 'ALL') : (currentShift === 'ALL' ? '' : currentShift);
     document.getElementById('bulkSectionFilter').value = 'ALL';
     document.getElementById('bulkSearch').value = '';
     bypassBulkGatekeeper = false;
@@ -3767,6 +3773,7 @@
 
   function renderBulkEditTable() {
     const wrap = document.getElementById('bulkEditTableWrap');
+    const saveBtn = document.getElementById('btnSaveBulkEdit');
     const startVal = document.getElementById('bulkStartDate').value;
     const endVal = document.getElementById('bulkEndDate').value;
     const metricVal = document.getElementById('bulkMetricFilter').value;
@@ -3774,12 +3781,26 @@
     const secVal = document.getElementById('bulkSectionFilter').value;
     const q = (document.getElementById('bulkSearch').value || '').trim().toLowerCase();
 
+    if (saveBtn) saveBtn.disabled = false;
+
     const dates = getDateListInRange(startVal, endVal);
     if (dates.length === 0) {
       currentBulkDates = [];
       currentBulkMps = [];
       currentBulkMetrics = [];
+      if (saveBtn) saveBtn.disabled = true;
       wrap.innerHTML = `<div class="empty-state"><div class="empty-state-desc">Pilih rentang tanggal yang valid (maks. 31 hari).</div></div>`;
+      updateBulkAchAnchorLabel();
+      return;
+    }
+
+    if (!IS_WIRE_COLLECT && !shiftVal) {
+      currentBulkDates = [];
+      currentBulkMps = [];
+      currentBulkMetrics = [];
+      if (saveBtn) saveBtn.disabled = true;
+      wrap.innerHTML = `<div class="empty-state" style="padding:36px;"><div class="empty-state-title">Pilih Shift Terlebih Dahulu</div><div class="empty-state-desc">Filter tabel utama masih All Shift. Silakan pilih Shift di atas untuk menampilkan daftar manpower.</div></div>`;
+      updateBulkAchAnchorLabel();
       return;
     }
 
@@ -3802,7 +3823,9 @@
     currentBulkMetrics = metrics;
 
     if (mps.length === 0) {
+      if (saveBtn) saveBtn.disabled = true;
       wrap.innerHTML = `<div class="empty-state"><div class="empty-state-desc">Tidak ada data untuk filter ini.</div></div>`;
+      updateBulkAchAnchorLabel();
       return;
     }
 
@@ -5589,7 +5612,8 @@
     }
     const btnOpenExportImg = document.getElementById('btnOpenExportImg');
     if (btnOpenExportImg) btnOpenExportImg.addEventListener('click', () => openExportImgModal());
-    document.getElementById('btnExportCsv').addEventListener('click', exportGridCsv);
+    const btnExportCsv = document.getElementById('btnExportCsv');
+    if (btnExportCsv) btnExportCsv.addEventListener('click', exportGridCsv);
 
     // Export Vertical Image Modal events
     const btnCloseExportImg = document.getElementById('btnCloseExportImg');
@@ -6221,6 +6245,10 @@
         switchView(msg.view);
       } else if (msg.type === 'openMpMgmt' && !IS_LEADER) {
         openMpManagementModal();
+      } else if (msg.type === 'openBulkEdit' && !IS_LEADER) {
+        openBulkEditModal();
+      } else if (msg.type === 'exportExcel') {
+        exportGridCsv();
       } else if (msg.type === 'onTabActivated' || msg.type === 'refreshAttendanceGate') {
         if (msg.type === 'refreshAttendanceGate') {
           if (Array.isArray(msg.months)) {

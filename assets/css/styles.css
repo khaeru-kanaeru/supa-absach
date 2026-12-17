@@ -274,6 +274,7 @@ body {
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
+  flex-wrap: wrap;
 }
 
 /* Smooth Zero-Reload Workspace Stack */
@@ -537,6 +538,20 @@ body {
 .btn-success:hover {
   background: #047857;
   border-color: #047857;
+}
+
+.btn-orange {
+  background: linear-gradient(135deg, #f97316 0%, #ea580c 100%);
+  border-color: #ea580c;
+  color: #ffffff;
+  font-weight: 600;
+  box-shadow: 0 1px 4px rgba(234, 88, 12, 0.25);
+}
+
+.btn-orange:hover {
+  background: linear-gradient(135deg, #ea580c 0%, #c2410c 100%);
+  border-color: #c2410c;
+  color: #ffffff;
 }
 
 .btn-export-img {

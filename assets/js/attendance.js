@@ -164,8 +164,10 @@
             </button>
             ${IS_LEADER
               ? `<span class="badge-viewonly" title="Akses Leader hanya lihat">View Only</span>`
-              : `<button type="button" class="btn btn-sm" id="btnOpenMpMgmt">${C.ICONS.users}<span>Manajemen MP</span></button>`
+              : `<button type="button" class="btn btn-sm" id="btnOpenMpMgmt">${C.ICONS.users}<span>Manajemen MP</span></button>
+                 <button type="button" class="btn btn-sm btn-orange" id="btnOpenBulkEdit" title="Edit Absensi">${C.ICONS.edit}<span>Edit Absensi</span></button>`
             }
+            <button type="button" class="btn btn-sm" id="btnExportCsv" title="Export Excel" aria-label="Export Excel">${C.ICONS.excel}<span>Export Excel</span></button>
           </div>
         </header>
       ` : ''}
@@ -200,14 +202,11 @@
           </div>
         </div>
 
-        <div class="toolbar-group toolbar-actions">
-          <button type="button" class="btn btn-icon-only" id="btnExportCsv" title="Ekspor CSV" aria-label="Ekspor CSV">${C.ICONS.excel}</button>
-          ${!IS_LEADER ? `
-            <span class="toolbar-divider"></span>
-            <button type="button" class="btn btn-secondary" id="btnOpenBulkEdit" title="Edit Absensi">${C.ICONS.edit}<span>Edit</span></button>
-            <button type="button" class="btn btn-primary" id="btnOpenInputChoice" title="Input Absensi">${C.ICONS.plus}<span>Input</span></button>
-          ` : ''}
-        </div>
+        ${!IS_LEADER ? `
+          <div class="toolbar-group toolbar-actions">
+            <button type="button" class="btn btn-primary" id="btnOpenInputChoice" title="Isi Absensi Hari Ini">${C.ICONS.plus}<span>Isi Absensi Hari Ini</span></button>
+          </div>
+        ` : ''}
       </section>
 
       <main class="view-pane" id="viewGrid">
@@ -599,10 +598,11 @@
             <div class="field-col">
               <label class="field-label" for="bulkShiftFilter">Shift</label>
               <select id="bulkShiftFilter" class="ctrl-select">
-                <option value="ALL">Semua Shift</option>
+                <option value="">-- Pilih Shift --</option>
                 <option value="Shift A">Shift A</option>
                 <option value="Shift B">Shift B</option>
                 <option value="Non-shift">Non-shift</option>
+                <option value="ALL">Semua Shift</option>
               </select>
             </div>
             <div class="field-col">
@@ -2257,6 +2257,11 @@
 
   function applyPasteToBulkModal(rawText, triggerSource) {
     const previewEl = document.getElementById('bulkPastePreview');
+    if (!document.getElementById('bulkShiftFilter').value) {
+      const msg = 'Pilih Shift terlebih dahulu sebelum paste.';
+      if (previewEl) previewEl.textContent = msg;
+      return C.showToast(msg);
+    }
     const wrap = document.getElementById('bulkEditTableWrap');
     const tbodyRows = Array.from(wrap.querySelectorAll('tbody tr'));
     if (tbodyRows.length === 0 || currentBulkDates.length === 0 || currentBulkMps.length === 0) {
@@ -2404,7 +2409,7 @@
     const startDay = Math.max(1, endDay - 4);
     document.getElementById('bulkStartDate').value = `${currentYear}-${C.pad2(currentMonth)}-${C.pad2(startDay)}`;
     document.getElementById('bulkEndDate').value = `${currentYear}-${C.pad2(currentMonth)}-${C.pad2(endDay)}`;
-    document.getElementById('bulkShiftFilter').value = currentShift;
+    document.getElementById('bulkShiftFilter').value = currentShift === 'ALL' ? '' : currentShift;
     document.getElementById('bulkSectionFilter').value = 'ALL';
     document.getElementById('bulkSearch').value = '';
     activeBulkAnchor = { rowIdx: 0, colIdx: 0 };
@@ -2442,17 +2447,31 @@
 
   function renderBulkEditTable() {
     const wrap = document.getElementById('bulkEditTableWrap');
+    const saveBtn = document.getElementById('btnSaveBulkEdit');
     const startVal = document.getElementById('bulkStartDate').value;
     const endVal = document.getElementById('bulkEndDate').value;
     const shiftVal = document.getElementById('bulkShiftFilter').value;
     const secVal = document.getElementById('bulkSectionFilter').value;
     const q = (document.getElementById('bulkSearch').value || '').trim().toLowerCase();
 
+    if (saveBtn) saveBtn.disabled = false;
+
     const dates = getDateListInRange(startVal, endVal);
     if (dates.length === 0) {
       currentBulkDates = [];
       currentBulkMps = [];
+      if (saveBtn) saveBtn.disabled = true;
       wrap.innerHTML = `<div class="empty-state"><div class="empty-state-desc">Pilih rentang tanggal yang valid (maks. 35 hari).</div></div>`;
+      updateBulkAnchorLabel();
+      return;
+    }
+
+    if (!shiftVal) {
+      currentBulkDates = [];
+      currentBulkMps = [];
+      if (saveBtn) saveBtn.disabled = true;
+      wrap.innerHTML = `<div class="empty-state" style="padding:36px;"><div class="empty-state-title">Pilih Shift Terlebih Dahulu</div><div class="empty-state-desc">Filter tabel utama masih All Shift. Silakan pilih Shift di atas untuk menampilkan daftar manpower.</div></div>`;
+      updateBulkAnchorLabel();
       return;
     }
 
@@ -2467,7 +2486,9 @@
     currentBulkMps = mps;
 
     if (mps.length === 0) {
+      if (saveBtn) saveBtn.disabled = true;
       wrap.innerHTML = `<div class="empty-state"><div class="empty-state-desc">Tidak ada manpower untuk filter ini.</div></div>`;
+      updateBulkAnchorLabel();
       return;
     }
 
@@ -3116,10 +3137,13 @@
     const btnOpenInputChoice = document.getElementById('btnOpenInputChoice');
     const btnForceRefreshLine = document.getElementById('btnForceRefreshLine');
 
+    const btnExportCsv = document.getElementById('btnExportCsv');
     if (btnForceRefreshLine) {
       btnForceRefreshLine.addEventListener('click', forceRefreshDirectFromGsheets);
     }
-    document.getElementById('btnExportCsv').addEventListener('click', exportGridCsv);
+    if (btnExportCsv) {
+      btnExportCsv.addEventListener('click', exportGridCsv);
+    }
     if (!IS_LEADER) {
       if (btnOpenMpMgmt) btnOpenMpMgmt.addEventListener('click', openMpManagementModal);
       if (btnOpenBulkEdit) btnOpenBulkEdit.addEventListener('click', openBulkEditModal);
@@ -3735,6 +3759,10 @@
         switchView(msg.view);
       } else if (msg.type === 'openMpMgmt' && !IS_LEADER) {
         openMpManagementModal();
+      } else if (msg.type === 'openBulkEdit' && !IS_LEADER) {
+        openBulkEditModal();
+      } else if (msg.type === 'exportExcel') {
+        exportGridCsv();
       } else if (msg.type === 'onTabActivated') {
         if (msg.playEntrance) pendingGridEntrance = true;
         refreshTodayBtn();
