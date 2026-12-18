@@ -54,6 +54,14 @@
   let currentBulkMps = [];
   let currentBulkMetrics = [];
 
+  const loadedCloudMonths = new Set();
+  let syncLoadingDepth = 0;
+  let loadingStage = '';
+  let loadingProgress = 0;
+  let loadingTrickleTimer = null;
+  let loadingWatchdogTimer = null;
+  let parentSyncToken = false;
+
   /* ================= STORAGE & HELPERS ================= */
   function emptyMonthObj() {
     return { OUTPUT: {}, WOS: {}, DOWNTIME: {}, STATUS: {} };
@@ -61,6 +69,206 @@
 
   function getMonthKey(y, m) {
     return `${y}_${C.pad2(m)}`;
+  }
+
+  function hasMonthRecords(y, m) {
+    const data = getMonthData(y, m);
+    if (data && typeof data === 'object') {
+      const hasMain = ['OUTPUT', 'WOS', 'DOWNTIME', 'STATUS'].some(met => {
+        const mMap = data[met];
+        return mMap && typeof mMap === 'object' && Object.keys(mMap).some(nik => mMap[nik] && Object.keys(mMap[nik]).length > 0);
+      });
+      if (hasMain) return true;
+    }
+    if (IS_WIRE_COLLECT && typeof getWcPpMonth === 'function') {
+      const pp = getWcPpMonth(y, m);
+      if (pp && ['A', 'B', 'SUMMARY'].some(k => pp[k] && Object.keys(pp[k]).length > 0)) return true;
+    }
+    return false;
+  }
+
+  function getLoadingCopy() {
+    const period = `${C.MONTH_LABELS[currentMonth - 1]} ${currentYear}`;
+    if (!IS_WIRE_COLLECT && (loadingStage === 'master' || lineManpowerList.length === 0)) {
+      return {
+        title: `Memuat daftar nama Manpower Line ${ACTIVE_LINE}...`,
+        sub: `Menarik data operator & target proses ${period}`
+      };
+    }
+    if (loadingStage === 'att_gate') {
+      return {
+        title: `Menyelaraskan status Absensi ${period}...`,
+        sub: `Memastikan data kehadiran & output sinkron untuk Line ${ACTIVE_LINE}`
+      };
+    }
+    if (loadingStage === 'fallback') {
+      return {
+        title: `Menyelaraskan bulan aktif ${ACTIVE_LINE}...`,
+        sub: `Mengecek catatan output & achievement terbaru (${period})`
+      };
+    }
+    const countLabel = IS_WIRE_COLLECT ? '2 Unit Shift Wire Collect' : `${lineManpowerList.length} Manpower Line ${ACTIVE_LINE}`;
+    return {
+      title: `Memuat data Output & Achievement ${period}...`,
+      sub: `${countLabel} · Sinkronisasi cloud`
+    };
+  }
+
+  function syncLoadingIndicators() {
+    const pct = Math.max(8, Math.min(100, Math.round(loadingProgress)));
+    const copy = getLoadingCopy();
+    const fill = document.getElementById('gridLoadingFill');
+    const pctEl = document.getElementById('gridLoadingPct');
+    const titleEl = document.getElementById('gridLoadingTitle');
+    const subEl = document.getElementById('gridLoadingSub');
+    if (fill) fill.style.width = `${pct}%`;
+    if (pctEl) pctEl.textContent = `${pct}%`;
+    if (titleEl) titleEl.textContent = copy.title;
+    if (subEl) subEl.textContent = copy.sub;
+
+    const stripFill = document.getElementById('gridSyncMiniFill');
+    const stripPct = document.getElementById('gridSyncPct');
+    const stripText = document.getElementById('gridSyncText');
+    if (stripFill) stripFill.style.width = `${pct}%`;
+    if (stripPct) stripPct.textContent = `${pct}%`;
+    if (stripText) stripText.textContent = copy.title;
+  }
+
+  function clearLoadingWatchdog() {
+    if (loadingWatchdogTimer) {
+      clearTimeout(loadingWatchdogTimer);
+      loadingWatchdogTimer = null;
+    }
+  }
+
+  function armLoadingWatchdog() {
+    clearLoadingWatchdog();
+    loadingWatchdogTimer = setTimeout(() => {
+      loadingWatchdogTimer = null;
+      if (syncLoadingDepth <= 0) return;
+      syncLoadingDepth = 0;
+      parentSyncToken = false;
+      if (loadingTrickleTimer) {
+        clearInterval(loadingTrickleTimer);
+        loadingTrickleTimer = null;
+      }
+      loadingStage = '';
+      loadingProgress = 0;
+      const syncBtn = document.getElementById('btnForceRefreshLine') || document.getElementById('btnSyncGsheets');
+      if (syncBtn) {
+        syncBtn.disabled = false;
+        syncBtn.classList.remove('is-spinning');
+      }
+      renderTable();
+      renderTargetViews();
+      if (activeView === 'charts') renderDashboardCharts();
+      if (activeView === 'dossier') renderDossierTable();
+      C.showToast('Koneksi sinkronisasi timeout — klik Refresh untuk mencoba ulang.');
+    }, 32000);
+  }
+
+  function startLoadingTrickle() {
+    if (loadingTrickleTimer) return;
+    loadingTrickleTimer = setInterval(() => {
+      if (syncLoadingDepth <= 0) {
+        clearInterval(loadingTrickleTimer);
+        loadingTrickleTimer = null;
+        return;
+      }
+      if (loadingProgress < 92) {
+        loadingProgress = Math.min(92, loadingProgress + (loadingProgress < 60 ? 5 : 2));
+        syncLoadingIndicators();
+      }
+    }, 360);
+  }
+
+  function beginLoadStage(stage, pct) {
+    syncLoadingDepth++;
+    loadingStage = stage || 'data';
+    loadingProgress = Math.max(loadingProgress || 0, Number(pct || 25));
+    startLoadingTrickle();
+    armLoadingWatchdog();
+    syncLoadingIndicators();
+  }
+
+  function setLoadStage(stage, pct) {
+    if (stage) loadingStage = stage;
+    if (typeof pct === 'number') loadingProgress = Math.max(loadingProgress, pct);
+    if (syncLoadingDepth > 0) armLoadingWatchdog();
+    syncLoadingIndicators();
+  }
+
+  function endLoadStage() {
+    syncLoadingDepth = Math.max(0, syncLoadingDepth - 1);
+    if (syncLoadingDepth === 0) {
+      clearLoadingWatchdog();
+      if (loadingTrickleTimer) {
+        clearInterval(loadingTrickleTimer);
+        loadingTrickleTimer = null;
+      }
+      loadingProgress = 100;
+      syncLoadingIndicators();
+      loadingStage = '';
+      loadingProgress = 0;
+      renderTable();
+      renderTargetViews();
+      if (activeView === 'charts') renderDashboardCharts();
+      if (activeView === 'dossier') renderDossierTable();
+    }
+  }
+
+  function buildGridLoadingHtml(daysInMonth) {
+    const pct = Math.max(8, Math.min(99, Math.round(loadingProgress)));
+    const copy = getLoadingCopy();
+    const previewDays = Math.min(10, daysInMonth || 10);
+    let thDays = '';
+    for (let d = 1; d <= previewDays; d++) {
+      thDays += `<th style="width:56px;text-align:center;">${d}</th>`;
+    }
+    let skelRows = '';
+    const rowCnt = IS_WIRE_COLLECT ? 2 : 8;
+    for (let r = 0; r < rowCnt; r++) {
+      let tds = `
+        <td style="width:44px;"><span class="grid-skel-bar is-sm" style="width:20px;"></span></td>
+        <td style="width:128px;"><span class="grid-skel-bar" style="width:76%;"></span></td>
+        <td style="width:204px;"><span class="grid-skel-bar" style="width:${64 + (r % 3) * 11}%;"></span></td>
+        <td style="width:124px;"><span class="grid-skel-bar" style="width:70%;"></span></td>`;
+      for (let d = 1; d <= previewDays; d++) {
+        tds += `<td><span class="grid-skel-bar is-sm" style="width:26px;"></span></td>`;
+      }
+      skelRows += `<tr>${tds}</tr>`;
+    }
+    return `
+      <div class="grid-loading-card" role="status" aria-live="polite">
+        <div class="grid-loading-head">
+          <div class="grid-loading-title-wrap">
+            <span class="grid-load-spinner is-lg" aria-hidden="true"></span>
+            <div>
+              <div class="grid-loading-title" id="gridLoadingTitle">${C.escapeHtml(copy.title)}</div>
+              <div class="grid-loading-sub" id="gridLoadingSub">${C.escapeHtml(copy.sub)}</div>
+            </div>
+          </div>
+          <span class="grid-loading-pct mono" id="gridLoadingPct">${pct}%</span>
+        </div>
+        <div class="grid-loading-track">
+          <div class="grid-loading-fill" id="gridLoadingFill" style="width:${pct}%;"></div>
+        </div>
+      </div>
+      <div class="grid-skeleton-wrap" aria-hidden="true">
+        <table class="grid-skeleton-table">
+          <thead>
+            <tr>
+              <th style="width:44px;">NO</th>
+              <th style="width:128px;">${IS_WIRE_COLLECT ? 'KODE' : 'NIK'}</th>
+              <th style="width:204px;">${IS_WIRE_COLLECT ? 'UNIT SHIFT WIRE COLLECT' : 'NAMA MANPOWER'}</th>
+              <th style="width:124px;">${IS_WIRE_COLLECT ? 'SHIFT' : 'SECTION'}</th>
+              ${thDays}
+            </tr>
+          </thead>
+          <tbody>${skelRows}</tbody>
+        </table>
+      </div>
+    `;
   }
 
   function getMonthData(y, m) {
@@ -136,12 +344,368 @@
     else data.DOWNTIME[nik][d] = Number(dtVal);
   }
 
+  const WC_PP_STORE_PREFIX = 'wc_pp_meta';
+  const WC_PP_DOW_SHORT = ['Min', 'Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab'];
+  const WC_PP_DEFAULTS_SECTION = '__WC_PP_DEFAULTS__';
+  let wcPpMonthCache = {};
+  let wcPpSyncTimer = null;
+  let wcPpPendingSyncDays = new Set();
+  let wcPpGridEventsBound = false;
+  let wcPpEditMode = false;
+
+  function getWcPpDefaults(isoDate) {
+    if (C && typeof C.resolveWcTargetForDate === 'function') {
+      const r = C.resolveWcTargetForDate(targetConfig, isoDate);
+      const groupWd = r.groupTarget > 0 ? r.groupTarget : 45000;
+      const groupWe = r.weekendTarget > 0 ? r.weekendGroupTarget : groupWd;
+      return {
+        effectiveFrom: r.effectiveFrom,
+        planPpc: r.planPpc > 0 ? r.planPpc : (groupWd * 2),
+        targetWireCollect: r.targetWireCollect > 0 ? r.targetWireCollect : (groupWd * 2),
+        groupTarget: groupWd,
+        targetCc: Number(r.targetCc || 0),
+        weekendTarget: Number(r.weekendTarget || 0),
+        weekendGroupTarget: groupWe,
+        weekdayTarget: groupWd,
+        weekdayHours: r.weekdayHours || 8,
+        weekendHours: r.weekendHours || 7
+      };
+    }
+    const mainDef = targetConfig && targetConfig.main ? targetConfig.main[WC_PP_DEFAULTS_SECTION] : null;
+    const matDef = targetConfig && targetConfig.matrix ? targetConfig.matrix[WC_PP_DEFAULTS_SECTION] : null;
+    const legacy = (targetConfig && targetConfig.wcPpDefaults && typeof targetConfig.wcPpDefaults === 'object')
+      ? targetConfig.wcPpDefaults
+      : {};
+    const wdT = Number(mainDef && mainDef.output > 0 ? mainDef.output : legacy.weekdayTarget) || 45000;
+    const weT = Number(mainDef && mainDef.wos > 0 ? mainDef.wos : legacy.weekendTarget) || wdT;
+    const wdH = Number(matDef && matDef.lt1m > 0 ? matDef.lt1m : legacy.weekdayHours) || 8;
+    const weH = Number(matDef && matDef['1_3m'] > 0 ? matDef['1_3m'] : legacy.weekendHours) || 7;
+    return {
+      effectiveFrom: null,
+      planPpc: wdT * 2,
+      targetWireCollect: wdT * 2,
+      groupTarget: wdT,
+      targetCc: 0,
+      weekendTarget: 0,
+      weekendGroupTarget: weT,
+      weekdayTarget: wdT,
+      weekdayHours: wdH,
+      weekendHours: weH
+    };
+  }
+
+  function emptyWcPpMonth() {
+    return { A: {}, B: {}, SUMMARY: {} };
+  }
+
+  function getWcPpMonth(y, m) {
+    const mk = getMonthKey(y, m);
+    if (!wcPpMonthCache[mk]) {
+      const loaded = C.loadMonthStore(WC_PP_STORE_PREFIX, ACTIVE_LINE, y, m, emptyWcPpMonth);
+      wcPpMonthCache[mk] = {
+        A: (loaded && loaded.A && typeof loaded.A === 'object') ? loaded.A : {},
+        B: (loaded && loaded.B && typeof loaded.B === 'object') ? loaded.B : {},
+        SUMMARY: (loaded && loaded.SUMMARY && typeof loaded.SUMMARY === 'object') ? loaded.SUMMARY : {}
+      };
+    }
+    return wcPpMonthCache[mk];
+  }
+
+  function saveWcPpMonth(y, m) {
+    const mk = getMonthKey(y, m);
+    C.saveMonthStore(WC_PP_STORE_PREFIX, ACTIVE_LINE, y, m, wcPpMonthCache[mk] || emptyWcPpMonth());
+  }
+
+  function parseWcPpNumber(raw) {
+    if (raw === null || raw === undefined) return null;
+    let s = String(raw).replace(/\u00a0/g, ' ').trim();
+    if (!s || s === '-' || s === '–' || /^#(REF|DIV\/0|VALUE|N\/A|NAME)\!?$/i.test(s)) return null;
+    s = s.replace(/%$/, '').replace(/\s+/g, '');
+    if (/^-?\d{1,3}(,\d{3})+(\.\d+)?$/.test(s)) {
+      s = s.replace(/,/g, '');
+    } else if (/^-?\d{1,3}(\.\d{3})+(,\d+)?$/.test(s)) {
+      s = s.replace(/\./g, '').replace(',', '.');
+    } else if (/^-?\d+,\d+$/.test(s)) {
+      s = s.replace(',', '.');
+    } else {
+      s = s.replace(/,/g, '');
+    }
+    const n = Number(s);
+    if (!Number.isFinite(n) || n < 0) return null;
+    return n;
+  }
+
+  function fmtWcPpNum(val, decimals) {
+    if (val === null || val === undefined || !Number.isFinite(Number(val))) return '-';
+    const n = Number(val);
+    if (decimals && decimals > 0) {
+      return n.toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+    }
+    return Math.round(n).toLocaleString('en-US');
+  }
+
+  function isWcWeekend(y, m, d) {
+    const dow = new Date(y, m - 1, d).getDay();
+    return dow === 0 || dow === 6;
+  }
+
+  function getWcAttendanceCounts(y, m) {
+    const daysInMonth = new Date(y, m, 0).getDate();
+    let roster = (C && typeof C.loadWireCollectSectionRoster === 'function')
+      ? C.loadWireCollectSectionRoster()
+      : [];
+    if (!Array.isArray(roster) || roster.length === 0) {
+      const absRoster = C.loadLineRoster(ACTIVE_LINE);
+      if (Array.isArray(absRoster) && absRoster.length > 0) {
+        roster = absRoster;
+      } else if (Array.isArray(masterManpowerPool) && masterManpowerPool.length > 0) {
+        roster = masterManpowerPool.filter(mp =>
+          C.resolveMpCanonicalLine(mp) === 'WIRE COLLECT' ||
+          String(mp.section || '').toUpperCase().includes('WIRE COLLECT')
+        );
+      } else {
+        roster = lineManpowerList.slice();
+      }
+    }
+
+    const rosterA = roster.filter(mp => C.matchesShiftFilter(mp.shift, 'Shift A'));
+    const rosterB = roster.filter(mp => C.matchesShiftFilter(mp.shift, 'Shift B'));
+    const attStore = C.loadMonthStore('attendance', ACTIVE_LINE, y, m, () => ({}));
+    const ABSENT_CODES = new Set(['S', 'I', 'C', 'A', 'GH']);
+
+    const out = { A: {}, B: {}, rosterCountA: rosterA.length, rosterCountB: rosterB.length };
+    const scanShift = (shKey, shList) => {
+      for (let d = 1; d <= daysInMonth; d++) {
+        const activeOnDay = shList.filter(mp =>
+          !(C && typeof C.isMpActiveOnDate === 'function') || C.isMpActiveOnDate(mp, y, m, d)
+        );
+        let present = 0;
+        let absent = 0;
+        let recorded = 0;
+        activeOnDay.forEach(mp => {
+          const st = C.normalizeAttendanceCode(C.resolveMpDayValue(attStore, mp, d) || '');
+          if (st) recorded++;
+          if (st === 'H') present++;
+          else if (ABSENT_CODES.has(st)) absent++;
+        });
+        out[shKey][d] = {
+          rosterCount: activeOnDay.length,
+          presentCount: present,
+          absentCount: absent,
+          hasAttData: recorded > 0
+        };
+      }
+    };
+    scanShift('A', rosterA);
+    scanShift('B', rosterB);
+    return out;
+  }
+
+  function computeWcPpDay(y, m, d, ppMonth, achMonth, attCounts, defaultsOpt) {
+    const isoDate = `${y}-${C.pad2(m)}-${C.pad2(d)}`;
+    const dayCfg = getWcPpDefaults(isoDate);
+    const weekend = isWcWeekend(y, m, d);
+    const dayHours = weekend ? dayCfg.weekendHours : dayCfg.weekdayHours;
+    const defHkwGroupTarget = (weekend && dayCfg.weekendTarget > 0) ? dayCfg.weekendGroupTarget : dayCfg.groupTarget;
+    const defCcGroupTarget = dayCfg.targetCc > 0 ? Math.round(dayCfg.targetCc / 2) : defHkwGroupTarget;
+
+    const calcShift = (shKey, shiftNik) => {
+      const raw = (ppMonth[shKey] && ppMonth[shKey][d]) || {};
+      const storedRaw = achMonth && achMonth.OUTPUT && achMonth.OUTPUT[shiftNik] ? achMonth.OUTPUT[shiftNik][d] : undefined;
+      const storedOut = (storedRaw !== undefined && storedRaw !== '' && Number.isFinite(Number(storedRaw))) ? Number(storedRaw) : null;
+
+      let output = null;
+      if (raw.output !== undefined && raw.output !== '') {
+        output = Number(raw.output);
+      } else if (raw.hkw !== undefined || raw.cc !== undefined) {
+        output = (raw.hkw !== undefined ? Number(raw.hkw) : 0) + (raw.cc !== undefined ? Number(raw.cc) : 0);
+      } else if (storedOut !== null) {
+        output = storedOut;
+      }
+
+      const mode = raw.mode === 'CC'
+        ? 'CC'
+        : (raw.mode === 'HKW'
+          ? 'HKW'
+          : ((raw.cc !== undefined && Number(raw.cc) > 0 && !(raw.hkw !== undefined && Number(raw.hkw) > 0)) ? 'CC' : 'HKW'));
+
+      const hasOutput = output !== null;
+      const defTarget = mode === 'CC' ? defCcGroupTarget : defHkwGroupTarget;
+      const targetManual = raw.target !== undefined ? Number(raw.target) : null;
+      const target = targetManual !== null ? targetManual : (hasOutput ? defTarget : null);
+      const targetAuto = targetManual === null && target !== null;
+
+      const pct = (output !== null && target !== null && target > 0)
+        ? Math.round((output / target) * 100)
+        : null;
+
+      const att = (attCounts && attCounts[shKey] && attCounts[shKey][d]) || { rosterCount: 0, presentCount: 0, absentCount: 0, hasAttData: false };
+      const mpLineManual = raw.mpLine !== undefined ? Number(raw.mpLine) : null;
+      const mpLine = mpLineManual !== null
+        ? mpLineManual
+        : ((hasOutput || att.hasAttData) && att.rosterCount > 0 ? att.rosterCount : null);
+      const mpLineAuto = mpLineManual === null && mpLine !== null;
+
+      const absentManual = raw.absent !== undefined ? Number(raw.absent) : null;
+      const absent = absentManual !== null
+        ? absentManual
+        : (att.hasAttData ? att.absentCount : ((hasOutput && mpLine !== null) ? 0 : null));
+      const absentAuto = absentManual === null && absent !== null;
+
+      const actMpManual = raw.actMp !== undefined
+        ? Number(raw.actMp)
+        : (raw.mpHkw !== undefined ? Number(raw.mpHkw) : null);
+      const actMp = actMpManual !== null
+        ? actMpManual
+        : (mpLine !== null ? Math.max(0, mpLine - (absent || 0)) : null);
+      const actMpAuto = actMpManual === null && actMp !== null;
+
+      const totalMhManual = raw.totalMh !== undefined ? Number(raw.totalMh) : null;
+      const totalMh = totalMhManual !== null
+        ? totalMhManual
+        : (actMp !== null ? Math.round(actMp * dayHours) : null);
+
+      const prodTotal = (output !== null && totalMh !== null && totalMh > 0) ? Math.round(output / totalMh) : null;
+
+      return {
+        mode,
+        target, targetAuto,
+        output, pct,
+        mpLine, mpLineAuto,
+        absent, absentAuto,
+        actMp, actMpAuto,
+        totalMh,
+        prodTotal,
+        dayHours
+      };
+    };
+
+    const A = calcShift('A', 'WC_SHIFT_A');
+    const B = calcShift('B', 'WC_SHIFT_B');
+
+    const sumPair = (va, vb) => (va !== null || vb !== null) ? ((va || 0) + (vb || 0)) : null;
+    const tTarget = sumPair(A.target, B.target);
+    const tOutput = sumPair(A.output, B.output);
+    const tPct = (tOutput !== null && tTarget !== null && tTarget > 0) ? Math.round((tOutput / tTarget) * 100) : null;
+    const tMpLine = sumPair(A.mpLine, B.mpLine);
+    const tAbsent = sumPair(A.absent, B.absent);
+    const tActMp = sumPair(A.actMp, B.actMp);
+    const tTotalMh = sumPair(A.totalMh, B.totalMh);
+    const tProdTotal = (tOutput !== null && tTotalMh !== null && tTotalMh > 0) ? Math.round(tOutput / tTotalMh) : null;
+    const tProdTotalDec = (tOutput !== null && tTotalMh !== null && tTotalMh > 0) ? Number((tOutput / tTotalMh).toFixed(1)) : null;
+
+    const T = {
+      target: tTarget,
+      output: tOutput,
+      pct: tPct,
+      mpLine: tMpLine,
+      absent: tAbsent,
+      actMp: tActMp,
+      totalMh: tTotalMh,
+      prodTotal: tProdTotal,
+      prodTotalDec: tProdTotalDec
+    };
+
+    const sumRaw = (ppMonth.SUMMARY && ppMonth.SUMMARY[d]) || {};
+    const hasActivity = tOutput !== null || tTarget !== null;
+    const dayMode = (A.mode === 'CC' || B.mode === 'CC') ? 'CC' : 'HKW';
+    const autoPlanPpc = hasActivity
+      ? (dayMode === 'CC'
+        ? (tTarget !== null ? tTarget : dayCfg.planPpc)
+        : ((weekend && dayCfg.weekendTarget > 0) ? dayCfg.weekendTarget : dayCfg.planPpc))
+      : null;
+    const planPpcManual = sumRaw.planPpc !== undefined ? Number(sumRaw.planPpc) : null;
+    const planPpc = planPpcManual !== null ? planPpcManual : autoPlanPpc;
+    const planPpcAuto = planPpcManual === null && planPpc !== null;
+
+    const sTarget = tTarget;
+    const sOutput = tOutput;
+    const denom = (sTarget !== null && sTarget > 0) ? sTarget : planPpc;
+    const sPct = (sOutput !== null && denom !== null && denom > 0) ? Math.round((sOutput / denom) * 100) : null;
+
+    const S = {
+      planPpc, planPpcAuto,
+      target: sTarget,
+      output: sOutput,
+      pct: sPct
+    };
+
+    return { A, B, T, S, weekend, dayHours, dayMode, dayCfg };
+  }
+
+  function computeWcPpMonthSummary(dayResults) {
+    const sumOf = (getter) => {
+      let s = 0; let has = false;
+      dayResults.forEach(dr => {
+        const v = getter(dr);
+        if (v !== null && v !== undefined && Number.isFinite(v)) { s += v; has = true; }
+      });
+      return has ? s : null;
+    };
+    const avgOf = (getter) => {
+      let s = 0; let c = 0;
+      dayResults.forEach(dr => {
+        const v = getter(dr);
+        if (v !== null && v !== undefined && Number.isFinite(v)) { s += v; c++; }
+      });
+      return c > 0 ? Math.round(s / c) : null;
+    };
+    const ratioPct = (num, den) => (num !== null && den !== null && den > 0) ? Math.round((num / den) * 100) : null;
+
+    const sumBlock = (key) => {
+      const target = sumOf(dr => dr[key].target);
+      const output = sumOf(dr => dr[key].output);
+      const pct = ratioPct(output, target);
+      const mpLine = avgOf(dr => dr[key].mpLine);
+      const absent = sumOf(dr => dr[key].absent);
+      const actMp = avgOf(dr => dr[key].actMp);
+      const totalMh = sumOf(dr => dr[key].totalMh);
+      const prodTotal = (output !== null && totalMh > 0) ? Math.round(output / totalMh) : null;
+      return { target, output, pct, mpLine, absent, actMp, totalMh, prodTotal };
+    };
+
+    const A = sumBlock('A');
+    const B = sumBlock('B');
+    const tTarget = sumOf(dr => dr.T.target);
+    const tOutput = sumOf(dr => dr.T.output);
+    const tPct = ratioPct(tOutput, tTarget);
+    const tMpLine = avgOf(dr => dr.T.mpLine);
+    const tAbsent = sumOf(dr => dr.T.absent);
+    const tActMp = avgOf(dr => dr.T.actMp);
+    const tTotalMh = sumOf(dr => dr.T.totalMh);
+    const T = {
+      target: tTarget,
+      output: tOutput,
+      pct: tPct,
+      mpLine: tMpLine,
+      absent: tAbsent,
+      actMp: tActMp,
+      totalMh: tTotalMh,
+      prodTotal: (tOutput !== null && tTotalMh > 0) ? Number((tOutput / tTotalMh).toFixed(1)) : null
+    };
+
+    const planPpc = sumOf(dr => dr.S.planPpc);
+    const sTarget = sumOf(dr => dr.S.target);
+    const sOutput = sumOf(dr => dr.S.output);
+    const S = {
+      planPpc,
+      target: sTarget,
+      output: sOutput,
+      pct: ratioPct(sOutput, (sTarget !== null && sTarget > 0) ? sTarget : planPpc)
+    };
+    return { A, B, T, S };
+  }
+
   function loadTargetConfig() {
     try {
       const raw = C.safeGetItem(`target_proses_${ACTIVE_LINE}`);
       if (raw) {
         const parsed = JSON.parse(raw);
-        targetConfig = { main: parsed.main || {}, matrix: parsed.matrix || {} };
+        targetConfig = {
+          main: parsed.main || {},
+          matrix: parsed.matrix || {},
+          ...(parsed.wcPpDefaults ? { wcPpDefaults: parsed.wcPpDefaults } : {})
+        };
       }
     } catch (e) {
       targetConfig = { main: {}, matrix: {} };
@@ -158,7 +722,10 @@
     if (!nextCfg || typeof nextCfg !== 'object') return;
     targetConfig = {
       main: (nextCfg.main && typeof nextCfg.main === 'object') ? nextCfg.main : {},
-      matrix: (nextCfg.matrix && typeof nextCfg.matrix === 'object') ? nextCfg.matrix : {}
+      matrix: (nextCfg.matrix && typeof nextCfg.matrix === 'object') ? nextCfg.matrix : {},
+      ...(nextCfg.wcPpDefaults && typeof nextCfg.wcPpDefaults === 'object'
+        ? { wcPpDefaults: nextCfg.wcPpDefaults }
+        : (targetConfig.wcPpDefaults ? { wcPpDefaults: targetConfig.wcPpDefaults } : {}))
     };
     saveTargetConfig();
     if (!skipParentNotify) {
@@ -184,17 +751,22 @@
 
   function getAllSections() {
     const set = new Set();
-    lineManpowerList.forEach(mp => { if (mp.section && mp.section !== '-') set.add(mp.section); });
-    Object.keys(targetConfig.main || {}).forEach(s => { if (s && s !== '-') set.add(s); });
-    Object.keys(targetConfig.matrix || {}).forEach(s => { if (s && s !== '-') set.add(s); });
+    const isVisibleSec = (s) => Boolean(s && s !== '-' && !String(s).startsWith('__'));
+    lineManpowerList.forEach(mp => { if (isVisibleSec(mp.section)) set.add(mp.section); });
+    Object.keys(targetConfig.main || {}).forEach(s => { if (isVisibleSec(s)) set.add(s); });
+    Object.keys(targetConfig.matrix || {}).forEach(s => { if (isVisibleSec(s)) set.add(s); });
     return Array.from(set).sort();
   }
 
-  function getSectionMainTarget(section) {
+  function getSectionMainTarget(section, refDate) {
+    if (C && typeof C.resolveSectionTargetForDate === 'function') {
+      return C.resolveSectionTargetForDate(targetConfig, section, refDate);
+    }
     const t = targetConfig.main[section];
     return {
       output: t && Number(t.output) > 0 ? Number(t.output) : 0,
-      wos: t && Number(t.wos) > 0 ? Number(t.wos) : 0
+      wos: t && Number(t.wos) > 0 ? Number(t.wos) : 0,
+      effectiveFrom: null
     };
   }
 
@@ -207,10 +779,10 @@
     return out;
   }
 
-  function getEffectiveTargetForMp(mp) {
+  function getEffectiveTargetForMp(mp, refDate) {
     const sec = mp.section || '-';
-    const base = getSectionMainTarget(sec);
-    const tenure = C.calculateTenure(mp.joinDate);
+    const base = getSectionMainTarget(sec, refDate);
+    const tenure = C.calculateTenure(mp.joinDate, refDate);
     const matrixRow = getSectionMatrixRow(sec);
     const factorPct = matrixRow[tenure.bucketKey] ?? 100;
     const factor = factorPct / 100;
@@ -221,6 +793,7 @@
       factorPct,
       baseOutput: base.output,
       baseWos: base.wos,
+      effectiveFrom: base.effectiveFrom || null,
       effOutput: base.output > 0 ? Math.round(base.output * factor) : 0,
       effWos: base.wos > 0 ? Math.round(base.wos * factor) : 0
     };
@@ -286,50 +859,56 @@
 
     document.body.innerHTML = `
       ${!IS_EMBEDDED ? `
-        <header class="app-header">
-          <div class="header-brand">
-            <div class="brand-badge" aria-hidden="true">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
-            </div>
-            <div class="brand-titles">
+        <header class="app-header line-topbar">
+          <div class="header-left-group">
+            <div class="header-brand">
+              <div class="brand-badge brand-badge-sm" aria-hidden="true">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
+              </div>
               <h1 class="brand-title">LINE ${C.escapeHtml(ACTIVE_LINE)}</h1>
-              <p class="brand-sub" id="lineHeaderBadge">Achievement Monitoring${IS_LEADER ? ' · View Only' : ''}</p>
+              ${IS_LEADER ? `<span class="brand-viewonly-text" id="lineHeaderBadge">View Only</span>` : `<span class="hidden" id="lineHeaderBadge"></span>`}
             </div>
-          </div>
 
-          <div class="header-center">
+            <span class="header-divider" aria-hidden="true"></span>
+
             <div class="module-switch" role="tablist" aria-label="Pilih Modul">
               <a href="${C.appUrl(`line.html?line=${lineCode}&module=abs${IS_LEADER ? '&mode=leader' : ''}`)}" class="module-switch-btn" title="Beralih ke Absensi Line ${C.escapeHtml(ACTIVE_LINE)}">Absensi</a>
               <span class="module-switch-btn active-ach" aria-current="page">Achievements</span>
+              <a href="${C.appUrl(`line.html?line=${lineCode}&module=dash${IS_LEADER ? '&mode=leader' : ''}`)}" class="module-switch-btn" title="Beralih ke Dashboard Line ${C.escapeHtml(ACTIVE_LINE)}">Dashboard</a>
             </div>
-            <nav class="nav-tabs" aria-label="Tampilan">
-              <button type="button" class="nav-tab active" data-view="grid" id="tabBtnGrid">Sheet Grid</button>
-              <button type="button" class="nav-tab" data-view="charts" id="tabBtnCharts">Insights &amp; Grafik</button>
-              <button type="button" class="nav-tab" data-view="dossier" id="tabBtnDossier">Dossier MP</button>
-              <button type="button" class="nav-tab" data-view="target" id="tabBtnTarget">Target Proses</button>
-            </nav>
           </div>
 
           <div class="header-right">
-            <button type="button" class="btn btn-sm" id="btnForceRefreshLine" title="Force Refresh: Tarik paksa Master MP (GSheets) &amp; data achievement + absensi terbaru dari Supabase (abaikan cache sesi)">
+            ${!IS_LEADER ? `<button type="button" class="btn-ghost-nav" id="btnOpenMpMgmt" title="Kelola Daftar Manpower Line">${C.ICONS.users}<span>Manajemen MP</span></button><span class="header-divider"></span>` : ''}
+            <button type="button" class="btn-ghost-nav" id="btnForceRefreshLine" title="Tarik data achievement terbaru dari Supabase">
               ${C.ICONS.refresh}
-              <span>Force Refresh</span>
+              <span>Sync</span>
             </button>
-            ${IS_LEADER
-              ? `<span class="badge-viewonly" title="Akses Leader hanya lihat">View Only</span>`
-              : `<button type="button" class="btn btn-sm" id="btnOpenMpMgmt">${C.ICONS.users}<span>Manajemen MP</span></button>
-                 <button type="button" class="btn btn-sm btn-orange" id="btnOpenBulkEdit" title="Edit Achievement">${C.ICONS.edit}<span>Edit Achievement</span></button>`
-            }
-            <button type="button" class="btn btn-sm" id="btnExportCsv" title="Export Excel" aria-label="Export Excel">${C.ICONS.excel}<span>Export Excel</span></button>
+            <button type="button" class="btn-ghost-nav" id="btnExportCsv" title="Export Excel" aria-label="Export Excel">${C.ICONS.excel}<span>Export</span></button>
           </div>
         </header>
+
+        <div class="workspace-subbar">
+          <nav class="nav-tabs" aria-label="Tampilan">
+            <button type="button" class="nav-tab active" data-view="grid" id="tabBtnGrid">Sheet Grid</button>
+            <button type="button" class="nav-tab" data-view="charts" id="tabBtnCharts">Insights &amp; Grafik</button>
+            <button type="button" class="nav-tab" data-view="dossier" id="tabBtnDossier">Dossier MP</button>
+            <a href="${C.appUrl(`line.html?line=${lineCode}&module=ach&view=resume${IS_LEADER ? '&mode=leader' : ''}`)}" class="nav-tab" id="tabBtnResume">Resume</a>
+            <button type="button" class="nav-tab" data-view="target" id="tabBtnTarget">Target Proses</button>
+          </nav>
+          ${!IS_LEADER ? `
+            <div class="subbar-actions">
+              <button type="button" class="btn-subbar-edit" id="btnOpenBulkEdit" title="Edit Achievement">${C.ICONS.edit}<span>Edit Achievement</span></button>
+            </div>
+          ` : ''}
+        </div>
       ` : ''}
 
       <section class="app-toolbar" id="mainToolbar">
         <div class="toolbar-group">
           ${IS_WIRE_COLLECT ? `
             <div class="segmented" id="metricSegmented">
-              <button type="button" class="seg-btn active" data-metric="OUTPUT">Output Per Shift</button>
+              <button type="button" class="seg-btn active" data-metric="OUTPUT">Monitoring Produksi PP</button>
             </div>
           ` : `
             <div class="segmented" id="metricSegmented">
@@ -343,9 +922,9 @@
           <span class="toolbar-divider"></span>
 
           <select id="shiftFilter" class="ctrl-select" aria-label="Filter Shift">
-            <option value="ALL" selected>All Shift</option>
-            <option value="Shift A">Shift A</option>
-            <option value="Shift B">Shift B</option>
+            <option value="ALL" selected>${IS_WIRE_COLLECT ? 'Semua Group (A + B + Total)' : 'All Shift'}</option>
+            <option value="Shift A">${IS_WIRE_COLLECT ? 'Group A (Shift A)' : 'Shift A'}</option>
+            <option value="Shift B">${IS_WIRE_COLLECT ? 'Group B (Shift B)' : 'Shift B'}</option>
             ${IS_WIRE_COLLECT ? '' : '<option value="Non-shift">Non-shift</option>'}
           </select>
 
@@ -366,35 +945,64 @@
 
           <div class="search-box">
             ${C.ICONS.search}
-            <input type="text" id="searchInput" class="ctrl-input" placeholder="Cari MP..." title="Cari NIK, Nama, atau Section">
+            <input type="text" id="searchInput" class="ctrl-input" placeholder="${IS_WIRE_COLLECT ? 'Cari item (HKW, Target, MH)...' : 'Cari MP...'}" title="${IS_WIRE_COLLECT ? 'Filter baris item Monitoring Produksi PP' : 'Cari NIK, Nama, atau Section'}">
           </div>
         </div>
 
         <div class="toolbar-group toolbar-actions">
+          ${IS_WIRE_COLLECT && !IS_LEADER ? `
+            <button type="button" class="btn" id="btnOpenWcPpDefaults" title="Atur Default Target Harian & Jam Kerja">Target &amp; Jam</button>
+          ` : ''}
           <button type="button" class="btn btn-export-img" id="btnOpenExportImg" title="Export Output Harian ke Gambar (1 Halaman)">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>
             <span>Export Gambar</span>
           </button>
           ${!IS_LEADER ? `
             <span class="toolbar-divider"></span>
-            <button type="button" class="btn btn-primary" id="btnOpenInputChoice" title="Input Achievement">${C.ICONS.plus}<span>Input</span></button>
+            <button type="button" class="btn btn-primary" id="btnOpenInputChoice" title="${IS_WIRE_COLLECT ? 'Input Harian Produksi PP' : 'Input Achievement'}">${C.ICONS.plus}<span>${IS_WIRE_COLLECT ? 'Input Harian' : 'Input'}</span></button>
           ` : ''}
         </div>
       </section>
 
       <!-- VIEW 1: SHEET GRID -->
       <main class="view-pane" id="viewGrid">
+        ${IS_WIRE_COLLECT && !IS_LEADER ? `
+          <div class="wc-pp-edit-bar hidden" id="wcPpEditBar">
+            <div class="wc-pp-edit-bar-info">
+              <strong>Mode Edit &amp; Tempel Excel</strong>
+              <span>· Ketik langsung di sel atau tekan Ctrl+V dari Excel (rumus terhitung otomatis).</span>
+            </div>
+            <div class="wc-pp-edit-bar-actions">
+              <input type="file" id="wcPpCsvFileInput" accept=".csv,.tsv,.txt" class="hidden">
+              <button type="button" class="btn btn-sm" id="btnWcPpImportCsv">${C.ICONS.excel}<span>Import CSV</span></button>
+              <button type="button" class="btn btn-sm btn-primary" id="btnWcPpExitEdit">${C.ICONS.save}<span>Selesai Edit</span></button>
+            </div>
+          </div>
+        ` : ''}
+        <div id="gridSyncBanner" class="grid-sync-strip hidden" role="status" aria-live="polite">
+          <div class="grid-sync-left">
+            <span class="grid-load-spinner" aria-hidden="true"></span>
+            <span id="gridSyncText">Memuat data Output &amp; Achievement terbaru...</span>
+          </div>
+          <div class="grid-sync-right">
+            <div class="grid-sync-mini-track">
+              <div class="grid-sync-mini-fill" id="gridSyncMiniFill" style="width:30%;"></div>
+            </div>
+            <span class="grid-sync-pct mono" id="gridSyncPct">30%</span>
+          </div>
+        </div>
         <div class="view-scroll custom-scroll" id="gridScrollContainer">
-          <table class="sheet-table" id="achievementTable">
+          <table class="sheet-table ${IS_WIRE_COLLECT ? 'wc-pp-table' : ''}" id="achievementTable">
             <thead id="tableHeader"></thead>
             <tbody id="tableBody"></tbody>
             <tfoot id="tableFooter"></tfoot>
           </table>
+          <div id="gridLoadingState" class="grid-loading-state hidden"></div>
           <div id="gridEmptyState" class="empty-state hidden">
             <div class="empty-state-title">Belum ada data Manpower DIRECT di Line ${C.escapeHtml(ACTIVE_LINE)}</div>
             <div class="empty-state-desc">${IS_LEADER
               ? 'Belum ada data achievement atau daftar manpower yang tercatat untuk line ini.'
-              : 'Data manpower sedang dimuat atau belum tersedia di line ini. Gunakan Manajemen MP untuk menambah operator.'}</div>
+              : 'Data manpower belum tersedia di line ini. Gunakan Manajemen MP untuk menambah operator.'}</div>
           </div>
         </div>
 
@@ -405,16 +1013,20 @@
 
         <footer class="status-footer">
           <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
-            <span>Total Manpower: <strong class="mono" id="footerTotalMP">0</strong></span>
+            <span>${IS_WIRE_COLLECT ? 'Unit Group:' : 'Total Manpower:'} <strong class="mono" id="footerTotalMP">0</strong></span>
             <span style="color:#cbd5e1;">|</span>
             <div class="legend-inline">
               <span class="legend-item"><span class="legend-swatch" style="background:#dcfce7;border:1px solid #86efac;"></span>&ge; 91% Target</span>
               <span class="legend-item"><span class="legend-swatch" style="background:#ffedd5;border:1px solid #fdba74;"></span>71–90% Target</span>
               <span class="legend-item"><span class="legend-swatch" style="background:#fee2e2;border:1px solid #fca5a5;"></span>&le; 70% Target</span>
-              <span class="legend-item"><span class="legend-swatch" style="background:#f1f5f9;border:1px solid #cbd5e1;"></span>L Libur (Non-CC)</span>
+              ${IS_WIRE_COLLECT
+                ? '<span class="legend-item"><span class="legend-swatch" style="background:#f1f5f9;border:1px solid #cbd5e1;"></span>Akhir Pekan (7 Jam)</span>'
+                : '<span class="legend-item"><span class="legend-swatch" style="background:#f1f5f9;border:1px solid #cbd5e1;"></span>L Libur (Non-CC)</span>'}
             </div>
           </div>
-          <div style="font-size:11px;color:#64748b;">Hover sel nilai / NIK / Nama MP untuk detail</div>
+          <div id="gridFooterHint" style="font-size:11px;color:#64748b;">${IS_WIRE_COLLECT
+            ? (IS_LEADER ? 'Mode lihat saja' : 'Klik tanggal untuk Input Harian · Klik Edit Achievements untuk ketik/tempel Excel')
+            : 'Hover sel nilai / NIK / Nama MP untuk detail'}</div>
         </footer>
       </main>
 
@@ -424,24 +1036,24 @@
           <div class="page-container">
             <div class="kpi-grid">
               <div class="kpi-card">
-                <span class="kpi-label">Total Output (Pcs)</span>
+                <span class="kpi-label">${IS_WIRE_COLLECT ? 'Total Output PP (HKW+CC)' : 'Total Output (Pcs)'}</span>
                 <span class="kpi-value tabular" style="color:#2563eb;" id="kpiTotalOutput">0</span>
                 <span class="kpi-sub">Akumulasi produksi fisik bulan ini</span>
               </div>
               <div class="kpi-card">
-                <span class="kpi-label">Total WOS (Qty)</span>
+                <span class="kpi-label">${IS_WIRE_COLLECT ? 'Total Target PP' : 'Total WOS (Qty)'}</span>
                 <span class="kpi-value tabular" style="color:#4f46e5;" id="kpiTotalWos">0</span>
-                <span class="kpi-sub">Akumulasi standar kuantitas</span>
+                <span class="kpi-sub">${IS_WIRE_COLLECT ? 'Akumulasi target Group A + B' : 'Akumulasi standar kuantitas'}</span>
               </div>
               <div class="kpi-card">
-                <span class="kpi-label">Rasio Output vs WOS</span>
+                <span class="kpi-label">${IS_WIRE_COLLECT ? '% Achieve PP' : 'Rasio Output vs WOS'}</span>
                 <span class="kpi-value tabular" style="color:#059669;" id="kpiEffRatio">0%</span>
-                <span class="kpi-sub">Pencapaian terhadap standar</span>
+                <span class="kpi-sub">${IS_WIRE_COLLECT ? 'Pencapaian total terhadap target PP' : 'Pencapaian terhadap standar'}</span>
               </div>
               <div class="kpi-card">
-                <span class="kpi-label">Total Downtime (Menit)</span>
-                <span class="kpi-value tabular" style="color:#dc2626;" id="kpiTotalDowntime">0</span>
-                <span class="kpi-sub">Akumulasi stop line tercatat</span>
+                <span class="kpi-label">${IS_WIRE_COLLECT ? 'Rata-rata Productivity' : 'Total Downtime (Menit)'}</span>
+                <span class="kpi-value tabular" style="color:${IS_WIRE_COLLECT ? '#0f766e' : '#dc2626'};" id="kpiTotalDowntime">0</span>
+                <span class="kpi-sub">${IS_WIRE_COLLECT ? 'Total Output / Total MH (Cct/MH)' : 'Akumulasi stop line tercatat'}</span>
               </div>
             </div>
 
@@ -449,8 +1061,8 @@
               <div class="panel-card">
                 <div class="panel-head">
                   <div>
-                    <h3 class="panel-title">Tren Harian Output vs WOS</h3>
-                    <p class="panel-desc">Perbandingan total produksi harian terhadap WOS</p>
+                    <h3 class="panel-title">${IS_WIRE_COLLECT ? 'Tren Harian Output vs Target PP' : 'Tren Harian Output vs WOS'}</h3>
+                    <p class="panel-desc">${IS_WIRE_COLLECT ? 'Perbandingan output aktual harian (Group A + B) terhadap Target PP' : 'Perbandingan total produksi harian terhadap WOS'}</p>
                   </div>
                 </div>
                 <div class="chart-stage" id="chartOutputWos"></div>
@@ -470,8 +1082,8 @@
               <div class="panel-card">
                 <div class="panel-head">
                   <div>
-                    <h3 class="panel-title">Tren Downtime Harian (Menit)</h3>
-                    <p class="panel-desc">Fluktuasi kendala harian sepanjang bulan</p>
+                    <h3 class="panel-title">${IS_WIRE_COLLECT ? 'Tren Productivity Harian (Cct/MH)' : 'Tren Downtime Harian (Menit)'}</h3>
+                    <p class="panel-desc">${IS_WIRE_COLLECT ? 'Rasio output terhadap Total Man-Hour harian' : 'Fluktuasi kendala harian sepanjang bulan'}</p>
                   </div>
                 </div>
                 <div class="chart-stage-sm" id="chartDowntime"></div>
@@ -576,13 +1188,13 @@
         <div class="app-toolbar">
           <div class="toolbar-group">
             <div class="segmented">
-              <button type="button" class="seg-btn active" id="subTabTargetMain">Target Utama per Section</button>
-              <button type="button" class="seg-btn" id="subTabTargetMatrix">Matrix % Masa Kerja</button>
+              <button type="button" class="seg-btn active" id="subTabTargetMain">${IS_WIRE_COLLECT ? 'Target Wire Collect &amp; PPC' : 'Target Utama per Section'}</button>
+              <button type="button" class="seg-btn ${IS_WIRE_COLLECT ? 'hidden' : ''}" id="subTabTargetMatrix">Matrix % Masa Kerja</button>
             </div>
           </div>
           <div class="toolbar-group">
             ${!IS_LEADER ? `
-              <button type="button" class="btn btn-primary" id="btnOpenTargetEditModal">${C.ICONS.edit}<span>Edit Target</span></button>
+              <button type="button" class="btn btn-primary" id="btnOpenTargetEditModal">${C.ICONS.edit}<span>${IS_WIRE_COLLECT ? 'Atur Target Baru' : 'Edit Target'}</span></button>
               <button type="button" class="btn btn-primary hidden" id="btnOpenMatrixEditModal">${C.ICONS.edit}<span>Edit Matrix</span></button>
             ` : `<span class="badge-viewonly">View Only</span>`}
           </div>
@@ -590,51 +1202,81 @@
 
         <div class="page-scroll custom-scroll">
           <div class="page-container">
-            <!-- Sub-tab 1: Main Target Read-only -->
-            <div id="targetMainPanel" class="panel-card">
-              <div class="panel-head">
-                <div>
-                  <h3 class="panel-title">Target Utama Output &amp; WOS — Line ${C.escapeHtml(ACTIVE_LINE)}</h3>
-                  <p class="panel-desc">Tabel bersifat read-only. Klik tombol Edit Target di kanan atas untuk mengubah nilai per section. Warna Sheet Grid otomatis mengikuti ambang &le;70% (Merah), 71-90% (Oranye), dan &ge;91% (Hijau).</p>
+            ${IS_WIRE_COLLECT ? `
+              <div id="targetMainPanel" class="panel-card">
+                <div class="panel-head">
+                  <div>
+                    <h3 class="panel-title">Target Proses Wire Collect (Berlaku per Tanggal)</h3>
+                    <p class="panel-desc">Target Wire Collect otomatis dibagi <strong>50:50</strong> untuk Group A dan Group B. Perubahan target hanya berlaku mulai tanggal efektif ke depan — hari sebelumnya tidak berubah.</p>
+                  </div>
+                </div>
+                <div id="wcTargetActiveSummary" class="kpi-grid" style="margin-bottom:16px;"></div>
+                <div class="data-table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th style="width:140px;">Berlaku Mulai</th>
+                        <th class="text-right">Plan PPC</th>
+                        <th class="text-right">Target Wire Collect (Total)</th>
+                        <th class="text-right">Group A / B (50:50)</th>
+                        <th class="text-right">Target CC (Total)</th>
+                        <th class="text-center">Jam Kerja</th>
+                        ${!IS_LEADER ? '<th class="text-center" style="width:120px;">Aksi</th>' : ''}
+                      </tr>
+                    </thead>
+                    <tbody id="targetMainReadonlyBody" class="tabular"></tbody>
+                  </table>
                 </div>
               </div>
-              <div class="data-table-wrap">
-                <table class="data-table">
-                  <thead>
-                    <tr>
-                      <th class="text-center" style="width:52px;">No</th>
-                      <th>Section / Proses</th>
-                      <th class="text-right">Target Output (Pcs / Hari)</th>
-                      <th class="text-right">Target WOS (Qty / Hari)</th>
-                      <th class="text-center">Jumlah MP</th>
-                    </tr>
-                  </thead>
-                  <tbody id="targetMainReadonlyBody" class="tabular"></tbody>
-                </table>
+              <div id="targetMatrixPanel" class="hidden"><tbody id="targetMatrixReadonlyBody"></tbody></div>
+            ` : `
+              <!-- Sub-tab 1: Main Target Read-only -->
+              <div id="targetMainPanel" class="panel-card">
+                <div class="panel-head">
+                  <div>
+                    <h3 class="panel-title">Target Utama Output &amp; WOS — Line ${C.escapeHtml(ACTIVE_LINE)}</h3>
+                    <p class="panel-desc">Tabel bersifat read-only. Perubahan target berlaku mulai tanggal yang dipilih ke depan tanpa mengubah catatan hari-hari sebelumnya.</p>
+                  </div>
+                </div>
+                <div class="data-table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th class="text-center" style="width:52px;">No</th>
+                        <th>Section / Proses</th>
+                        <th class="text-right">Target Output (Pcs / Hari)</th>
+                        <th class="text-right">Target WOS (Qty / Hari)</th>
+                        <th class="text-center">Berlaku Sejak</th>
+                        <th class="text-center">Jumlah MP</th>
+                      </tr>
+                    </thead>
+                    <tbody id="targetMainReadonlyBody" class="tabular"></tbody>
+                  </table>
+                </div>
               </div>
-            </div>
 
-            <!-- Sub-tab 2: Matrix % Masa Kerja Read-only -->
-            <div id="targetMatrixPanel" class="panel-card hidden">
-              <div class="panel-head">
-                <div>
-                  <h3 class="panel-title">Matrix % Pencapaian Output &amp; WOS Berdasarkan Masa Kerja</h3>
-                  <p class="panel-desc">Menyesuaikan target efektif manpower sesuai lama bekerja (dihitung dari Join Date). Tabel read-only — klik Edit Matrix untuk mengubah persentase per section.</p>
+              <!-- Sub-tab 2: Matrix % Masa Kerja Read-only -->
+              <div id="targetMatrixPanel" class="panel-card hidden">
+                <div class="panel-head">
+                  <div>
+                    <h3 class="panel-title">Matrix % Pencapaian Output &amp; WOS Berdasarkan Masa Kerja</h3>
+                    <p class="panel-desc">Menyesuaikan target efektif manpower sesuai lama bekerja (dihitung dari Join Date). Tabel read-only — klik Edit Matrix untuk mengubah persentase per section.</p>
+                  </div>
+                </div>
+                <div class="data-table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th class="text-center" style="width:52px;">No</th>
+                        <th>Section / Proses</th>
+                        ${C.TENURE_BUCKETS.map(b => `<th class="text-center">${C.escapeHtml(b.label)}</th>`).join('')}
+                      </tr>
+                    </thead>
+                    <tbody id="targetMatrixReadonlyBody" class="tabular"></tbody>
+                  </table>
                 </div>
               </div>
-              <div class="data-table-wrap">
-                <table class="data-table">
-                  <thead>
-                    <tr>
-                      <th class="text-center" style="width:52px;">No</th>
-                      <th>Section / Proses</th>
-                      ${C.TENURE_BUCKETS.map(b => `<th class="text-center">${C.escapeHtml(b.label)}</th>`).join('')}
-                    </tr>
-                  </thead>
-                  <tbody id="targetMatrixReadonlyBody" class="tabular"></tbody>
-                </table>
-              </div>
-            </div>
+            `}
           </div>
         </div>
       </main>
@@ -645,19 +1287,23 @@
           <div class="modal-header">
             <div>
               <h2 class="modal-title">Edit Target Utama per Section</h2>
-              <p class="modal-subtitle">Tekan Enter untuk berpindah ke kolom sebelahnya (Output &rarr; WOS &rarr; baris selanjutnya).</p>
+              <p class="modal-subtitle">Berlaku mulai tanggal yang dipilih ke depan. Hari sebelumnya tetap menggunakan target sebelumnya.</p>
             </div>
             <button type="button" class="modal-close" id="btnCloseEditTarget" aria-label="Tutup">${C.ICONS.close}</button>
           </div>
-          <div class="modal-controls" style="justify-content:space-between;">
-            <div style="display:flex;gap:8px;align-items:center;flex:1;">
-              <input type="text" id="newSectionNameInput" class="ctrl-input" placeholder="Tambah nama section baru (opsional)...">
+          <div class="modal-controls" style="justify-content:space-between;flex-wrap:wrap;gap:10px;">
+            <div class="field-col">
+              <label class="field-label" for="targetEffectiveFrom">Berlaku Mulai Tanggal</label>
+              <input type="date" id="targetEffectiveFrom" class="ctrl-date">
+            </div>
+            <div style="display:flex;gap:8px;align-items:flex-end;flex:1;">
+              <input type="text" id="newSectionNameInput" class="ctrl-input" style="flex:1;min-width:160px;" placeholder="Tambah nama section baru (opsional)...">
               <button type="button" class="btn btn-sm" id="btnAddCustomSection">${C.ICONS.plus}<span>Tambah Section</span></button>
             </div>
           </div>
           <div class="modal-body flush custom-scroll" id="editTargetTableWrap" style="max-height:54vh;"></div>
           <div class="modal-footer">
-            <span style="font-size:11.5px;color:#64748b;">Tutup lewat tombol × di kanan atas jika tidak jadi menyimpan.</span>
+            <span style="font-size:11.5px;color:#64748b;">Perubahan hanya berlaku mulai tanggal efektif ke depan.</span>
             <button type="button" class="btn btn-primary" id="btnSaveTargetMain">${C.ICONS.save}<span>Simpan Target</span></button>
           </div>
         </div>
@@ -783,6 +1429,15 @@
               <label class="field-label" for="modalDate">Tanggal Kerja</label>
               <input type="date" id="modalDate" class="ctrl-date">
             </div>
+            ${IS_WIRE_COLLECT ? `
+              <div class="field-col" id="wcModalModeWrap">
+                <label class="field-label">Jenis Input</label>
+                <div class="segmented" role="group" aria-label="Jenis Input Wire Collect">
+                  <button type="button" class="seg-btn active" data-wc-mode="HKW" id="btnWcModeHkw">HKW</button>
+                  <button type="button" class="seg-btn" data-wc-mode="CC" id="btnWcModeCc">CC</button>
+                </div>
+              </div>
+            ` : ''}
             <div class="field-col" id="modalShiftWrap">
               <label class="field-label" for="modalShift">Shift Penempatan</label>
               <select id="modalShift" class="ctrl-select">
@@ -790,12 +1445,16 @@
                 <option value="Shift A">Shift A</option>
                 <option value="Shift B">Shift B</option>
                 <option value="Non-shift">Non-shift</option>
+                <option value="ALL">All Shift</option>
               </select>
             </div>
-            <div class="field-col" style="flex:1;min-width:170px;">
+            <div class="field-col ${IS_WIRE_COLLECT ? 'hidden' : ''}" style="flex:1;min-width:170px;">
               <label class="field-label" for="modalSearch">Cari Manpower</label>
               <input type="text" id="modalSearch" class="ctrl-input" style="min-width:0;width:100%;" placeholder="Ketik nama / NIK...">
             </div>
+            ${IS_WIRE_COLLECT ? `<div class="field-col" style="flex:1;min-width:160px;justify-content:flex-end;padding-bottom:7px;">
+              <span id="wcDailyDateBadge" style="font-size:12px;color:var(--text-secondary);"></span>
+            </div>` : ''}
             <div class="field-col hidden" id="btnEditCcWrap">
               <label class="field-label">&nbsp;</label>
               <button type="button" class="btn btn-secondary" id="btnBackToEditCc">${C.ICONS.users}<span>Edit Peserta CC</span></button>
@@ -804,7 +1463,7 @@
               <input type="checkbox" id="inputBypassGatekeeper">
               <span>Bypass Absensi</span>
             </label>`}
-            <div class="field-col">
+            <div class="field-col ${IS_WIRE_COLLECT ? 'hidden' : ''}">
               <label class="field-label">&nbsp;</label>
               <button type="button" class="btn btn-secondary" id="btnToggleInputPaste" title="Tempel raw cell dari Excel (atau klik sel &amp; Ctrl+V)">${C.ICONS.excel}<span>Tempel Excel</span></button>
             </div>
@@ -1084,8 +1743,8 @@
         <div class="modal-card" style="max-width:880px;">
           <div class="modal-header">
             <div>
-              <h2 class="modal-title">Export Output Harian ke Gambar</h2>
-              <p class="modal-subtitle">Otomatis 1 halaman penuh: Vertikal jika MP ringkas, atau Horizontal 2 kolom (dengan batas tengah) jika MP banyak agar tetap jelas terbaca</p>
+              <h2 class="modal-title">${IS_WIRE_COLLECT ? 'Export Achievement Wire Collect Harian ke Gambar' : 'Export Output Harian ke Gambar'}</h2>
+              <p class="modal-subtitle">${IS_WIRE_COLLECT ? 'Menampilkan ringkasan harian Monitoring Produksi PP sesuai data tabel Achievement (Group A, Group B, Total &amp; Summary)' : 'Otomatis 1 halaman penuh: Vertikal jika MP ringkas, atau Horizontal 2 kolom (dengan batas tengah) jika MP banyak agar tetap jelas terbaca'}</p>
             </div>
             <button type="button" class="modal-close" id="btnCloseExportImg" aria-label="Tutup">${C.ICONS.close}</button>
           </div>
@@ -1097,14 +1756,15 @@
                 <input type="date" id="exportImgDate" class="ctrl-date">
               </div>
               <div class="field-col">
-                <label class="field-label" for="exportImgShift">Shift</label>
+                <label class="field-label" for="exportImgShift">${IS_WIRE_COLLECT ? 'Group / Shift' : 'Shift'}</label>
                 <select id="exportImgShift" class="ctrl-select">
-                  <option value="ALL">All Shift</option>
-                  <option value="Shift A">Shift A</option>
-                  <option value="Shift B">Shift B</option>
+                  <option value="ALL">${IS_WIRE_COLLECT ? 'Semua Group (A + B + Summary)' : 'All Shift'}</option>
+                  <option value="Shift A">${IS_WIRE_COLLECT ? 'Group A (Shift A)' : 'Shift A'}</option>
+                  <option value="Shift B">${IS_WIRE_COLLECT ? 'Group B (Shift B)' : 'Shift B'}</option>
                   ${IS_WIRE_COLLECT ? '' : '<option value="Non-shift">Non-shift</option>'}
                 </select>
               </div>
+              ${IS_WIRE_COLLECT ? '' : `
               <div class="field-col">
                 <label class="field-label" for="exportImgLayout">Orientasi</label>
                 <select id="exportImgLayout" class="ctrl-select">
@@ -1121,6 +1781,7 @@
                 <input type="checkbox" id="exportImgSortByOutput" style="width:14px;height:14px;accent-color:#2563eb;">
                 <span>Urutkan by Output</span>
               </label>
+              `}
             </div>
           </div>
 
@@ -1135,6 +1796,68 @@
           </div>
         </div>
       </div>
+
+      ${IS_WIRE_COLLECT ? `
+      <!-- MODAL: TARGET PROSES & JAM KERJA WIRE COLLECT PP -->
+      <div class="modal-backdrop hidden" id="wcPpDefaultsModal">
+        <div class="modal-card" style="max-width:520px;">
+          <div class="modal-header">
+            <div>
+              <h2 class="modal-title">Target Proses Wire Collect &amp; Jam Kerja</h2>
+              <p class="modal-subtitle">Berlaku mulai tanggal efektif ke depan — tanggal sebelumnya tetap menggunakan target lama.</p>
+            </div>
+            <button type="button" class="modal-close" id="btnCloseWcPpDefaults" aria-label="Tutup">${C.ICONS.close}</button>
+          </div>
+          <div class="modal-body">
+            <div class="wc-pp-defaults-grid">
+              <div class="field-col">
+                <label class="field-label" for="wcDefEffectiveFrom">Berlaku Mulai Tanggal</label>
+                <input type="date" id="wcDefEffectiveFrom" class="ctrl-date" style="width:100%;">
+              </div>
+              <div class="field-col">
+                <label class="field-label" for="wcDefPlanPpc">Plan PPC (Total / Hari)</label>
+                <input type="number" id="wcDefPlanPpc" class="ctrl-input" min="0" step="100" placeholder="90000">
+              </div>
+              <div class="field-col">
+                <label class="field-label" for="wcDefWeekdayTarget">Target Wire Collect (Total)</label>
+                <input type="number" id="wcDefWeekdayTarget" class="ctrl-input" min="0" step="100" placeholder="90000">
+                <span id="wcDefSplitPreview" style="font-size:11px;color:#2563eb;font-weight:600;margin-top:3px;">Group A: 45,000 · Group B: 45,000 (50:50)</span>
+              </div>
+              <div class="field-col">
+                <label class="field-label" for="wcDefTargetCc">Target CC (Total / Hari)</label>
+                <input type="number" id="wcDefTargetCc" class="ctrl-input" min="0" step="100" placeholder="0">
+                <span id="wcDefCcSplitPreview" style="font-size:11px;color:#64748b;margin-top:3px;">Group A: 0 · Group B: 0 (50:50)</span>
+              </div>
+              <div class="field-col">
+                <label class="field-label" for="wcDefWeekendTarget">Target Akhir Pekan (Opsional)</label>
+                <input type="number" id="wcDefWeekendTarget" class="ctrl-input" min="0" step="100" placeholder="0 (ikut target harian)">
+              </div>
+              <div class="field-col" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+                <div class="field-col">
+                  <label class="field-label" for="wcDefWeekdayHours">Jam Weekday</label>
+                  <input type="number" id="wcDefWeekdayHours" class="ctrl-input" min="1" max="24" step="0.5" placeholder="8">
+                </div>
+                <div class="field-col">
+                  <label class="field-label" for="wcDefWeekendHours">Jam Weekend</label>
+                  <input type="number" id="wcDefWeekendHours" class="ctrl-input" min="1" max="24" step="0.5" placeholder="7">
+                </div>
+              </div>
+            </div>
+            <p style="font-size:11.5px;color:#64748b;margin:12px 0 0;line-height:1.45;">
+              MP Line &amp; Absent otomatis mengikuti Absensi Section Wire Collect (Direct &amp; Indirect, hanya MP yang sudah melewati Join Date). <strong>Act MP = MP Line &minus; Absent</strong>.
+            </p>
+            <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border-hairline);display:flex;align-items:center;justify-content:space-between;gap:10px;">
+              <span style="font-size:11.5px;color:#64748b;">Kembalikan MP Line &amp; Absent bulan ini ke otomatis dari Absensi</span>
+              <button type="button" class="btn btn-sm" id="btnResetWcAutoAtt">Reset Absensi</button>
+            </div>
+          </div>
+          <div class="modal-footer" style="justify-content:space-between;flex-wrap:wrap;gap:8px;">
+            <button type="button" class="btn" id="btnCancelWcPpDefaults">Batal</button>
+            <button type="button" class="btn btn-primary" id="btnSaveWcPpDefaults">${C.ICONS.save}<span>Simpan Target (Berlaku Kedepan)</span></button>
+          </div>
+        </div>
+      </div>
+      ` : ''}
     `;
   }
 
@@ -1190,6 +1913,15 @@
       }
       if (typeof C.applyPendingQueueToAchievementStore === 'function') {
         C.applyPendingQueueToAchievementStore(ACTIVE_LINE, y, m, cur);
+      }
+      if (parsed && parsed.WC_PP_META && typeof parsed.WC_PP_META === 'object') {
+        const nextMeta = {
+          A: (parsed.WC_PP_META.A && typeof parsed.WC_PP_META.A === 'object') ? { ...parsed.WC_PP_META.A } : {},
+          B: (parsed.WC_PP_META.B && typeof parsed.WC_PP_META.B === 'object') ? { ...parsed.WC_PP_META.B } : {},
+          SUMMARY: (parsed.WC_PP_META.SUMMARY && typeof parsed.WC_PP_META.SUMMARY === 'object') ? { ...parsed.WC_PP_META.SUMMARY } : {}
+        };
+        wcPpMonthCache[mk] = nextMeta;
+        saveWcPpMonth(y, m);
       }
       monthDataCache[mk] = cur;
       saveMonthData(y, m);
@@ -1250,6 +1982,7 @@
     const hasCachedMaster = Array.isArray(masterManpowerPool) && masterManpowerPool.length > 0;
 
     if (syncBtn) syncBtn.disabled = true;
+    beginLoadStage(hasCachedMaster ? 'data' : 'master', hasCachedMaster ? 52 : 25);
 
     const flushTask = (typeof C.flushPendingSyncQueue === 'function')
       ? C.flushPendingSyncQueue({ force: true, silent: true }).catch(() => null)
@@ -1262,14 +1995,18 @@
         if (syncedAttMonths.has(activeMk)) {
           return null;
         }
-        return syncGatekeeperAttendanceMonth(currentYear, currentMonth);
+        setLoadStage('att_gate', 82);
+        return Promise.race([
+          syncGatekeeperAttendanceMonth(currentYear, currentMonth),
+          new Promise((resolve) => setTimeout(() => resolve(null), 18000))
+        ]);
       });
     };
 
     const runSync = flushTask.then(() => {
       const masterTask = (!showFeedback && hasCachedMaster)
         ? Promise.resolve(masterManpowerPool)
-        : C.fetchMasterManpowerFromGsheets();
+        : C.fetchMasterManpowerFromGsheets({ forceGsheet: Boolean(showFeedback) });
 
       return masterTask
         .then(pulled => {
@@ -1277,11 +2014,14 @@
             masterManpowerPool = pulled;
             initDefaultLineManpower([]);
             populateSectionDropdowns();
+            setLoadStage('data', 58);
             renderTable();
             renderTargetViews();
             if (showFeedback) {
               C.showToast(`Master MP termuat (${lineManpowerList.length} MP Line ${ACTIVE_LINE} / ${masterManpowerPool.length} total). Menarik data achievement dari Supabase...`);
             }
+          } else {
+            setLoadStage('data', 58);
           }
           return runMonthSync();
         })
@@ -1291,6 +2031,7 @@
           } else if (showFeedback) {
             C.showToast('Gagal mengambil Master MP dari Supabase. Menggunakan data tersimpan.');
           }
+          setLoadStage('data', 58);
           return runMonthSync();
         });
     }).finally(() => {
@@ -1298,6 +2039,7 @@
       if (_initialSyncInFlight === runSync) {
         _initialSyncInFlight = null;
       }
+      endLoadStage();
     });
 
     if (!showFeedback) {
@@ -1307,12 +2049,16 @@
   }
 
   function fetchAchievementsFromGoogleSheets(y, m, silent, autoDetectActiveMonth) {
+    beginLoadStage('data', 58);
+    let fetchSucceeded = false;
     return C.gsheetGet('ach', { action: 'getAchievements', year: y, month: m, line: ACTIVE_LINE }, SCRIPT_URL)
       .then(res => {
+        fetchSucceeded = true;
         const result = C.parseAchievementResponse(res, y, m);
         const validPayload = Boolean(res && (res.success || res.achievements || res.data));
         if (result.totalEntries > 0) {
           replaceParsedAchievements(y, m, result.parsed);
+          loadedCloudMonths.add(getMonthKey(y, m));
           C.setActiveGsheetMonth(ACTIVE_LINE, y, m);
           if (result.activeNiks && result.activeNiks.length > 0 && masterManpowerPool.length > 0) {
             initDefaultLineManpower(result.activeNiks);
@@ -1338,12 +2084,14 @@
 
         // If requested month is empty on initial load, perform at most ONE fallback to latest active month in Supabase
         if (autoDetectActiveMonth) {
+          setLoadStage('fallback', 76);
           const applyDiscovered = (discoveredY, discoveredM, achData, hasAttEntries) => {
             const prevLabel = `${C.MONTH_LABELS[m - 1]} ${y}`;
             if (achData.totalEntries > 0) {
               replaceParsedAchievements(discoveredY, discoveredM, achData.parsed);
             }
             if (discoveredY && discoveredM) {
+              loadedCloudMonths.add(getMonthKey(discoveredY, discoveredM));
               C.setActiveGsheetMonth(ACTIVE_LINE, discoveredY, discoveredM);
             }
             if (achData.activeNiks && achData.activeNiks.length > 0 && masterManpowerPool.length > 0) {
@@ -1409,6 +2157,7 @@
                   }
                   if (validPayload) {
                     replaceParsedAchievements(y, m, { OUTPUT: {}, WOS: {}, DOWNTIME: {} });
+                    loadedCloudMonths.add(getMonthKey(y, m));
                     if (!silent && y === currentYear && m === currentMonth) renderTable();
                   }
                   return result;
@@ -1416,6 +2165,7 @@
             });
         } else if (validPayload) {
           replaceParsedAchievements(y, m, { OUTPUT: {}, WOS: {}, DOWNTIME: {} });
+          loadedCloudMonths.add(getMonthKey(y, m));
           notifyParent({
             type: 'achievementUpdated',
             sourceModule: 'ach',
@@ -1435,9 +2185,16 @@
         return result;
       })
       .catch(err => {
-        if (err && err.htmlError) {
+        if (err && (err.htmlError || (!silent && err.message))) {
           C.showToast(err.message);
         }
+      })
+      .finally(() => {
+        if (fetchSucceeded) {
+          loadedCloudMonths.add(getMonthKey(y, m));
+          loadedCloudMonths.add(getMonthKey(currentYear, currentMonth));
+        }
+        endLoadStage();
       });
   }
 
@@ -1473,6 +2230,7 @@
     masterManpowerPool = C.getMasterPool();
     lineManpowerList = C.loadAchievementLineRoster(ACTIVE_LINE);
     monthDataCache = {};
+    wcPpMonthCache = {};
     loadTargetConfig();
 
     populateSectionDropdowns();
@@ -1505,10 +2263,10 @@
         document.getElementById('monthPickerPopover').classList.add('hidden');
         notifyParent({ type: 'monthChanged', module: 'ach', year: currentYear, month: currentMonth });
         pendingGridEntrance = true;
-        renderTable();
-        if (activeView === 'charts') renderDashboardCharts();
         fetchAchievementsFromGoogleSheets(currentYear, currentMonth);
         syncGatekeeperAttendanceMonth(currentYear, currentMonth);
+        renderTable();
+        if (activeView === 'charts') renderDashboardCharts();
       });
       container.appendChild(btn);
     });
@@ -1544,6 +2302,931 @@
     return { code: st, cls: clsMap[st] || 'st-LIBUR', label: st };
   }
 
+  /* ================= WIRE COLLECT EXCEL-STYLE PP GRID ENGINE ================= */
+  const WC_PP_ROW_DEFS = [
+    // GROUP A
+    { key: 'A.target', block: 'A', blockLabel: 'GROUP A', blockCls: 'wc-grp-a', cat: 'Production Output', sub: 'Target', editable: true, store: 'A', field: 'target', autoFlag: 'targetAuto' },
+    { key: 'A.output', block: 'A', blockLabel: 'GROUP A', blockCls: 'wc-grp-a', cat: 'Production Output', sub: 'Output', editable: true, store: 'A', field: 'output', isHkw: true },
+    { key: 'A.pct', block: 'A', blockLabel: 'GROUP A', blockCls: 'wc-grp-a', cat: 'Production Output', sub: '%-Tage', editable: false, calc: true, isPct: true },
+    { key: 'A.mpLine', block: 'A', blockLabel: 'GROUP A', blockCls: 'wc-grp-a', cat: 'Manpower Availability', sub: 'MP Line', editable: true, store: 'A', field: 'mpLine', autoFlag: 'mpLineAuto', sumAvg: true },
+    { key: 'A.absent', block: 'A', blockLabel: 'GROUP A', blockCls: 'wc-grp-a', cat: 'Manpower Availability', sub: 'Absent', editable: true, store: 'A', field: 'absent', autoFlag: 'absentAuto' },
+    { key: 'A.actMp', block: 'A', blockLabel: 'GROUP A', blockCls: 'wc-grp-a', cat: 'Manpower Availability', sub: 'Act MP', editable: false, calc: true, autoFlag: 'actMpAuto', sumAvg: true },
+    { key: 'A.prodTotal', block: 'A', blockLabel: 'GROUP A', blockCls: 'wc-grp-a', cat: 'Productivity (Cct/MH)', sub: 'CCT/MH', editable: false, calc: true },
+    // GROUP B
+    { key: 'B.target', block: 'B', blockLabel: 'GROUP B', blockCls: 'wc-grp-b', cat: 'Production Output', sub: 'Target', editable: true, store: 'B', field: 'target', autoFlag: 'targetAuto' },
+    { key: 'B.output', block: 'B', blockLabel: 'GROUP B', blockCls: 'wc-grp-b', cat: 'Production Output', sub: 'Output', editable: true, store: 'B', field: 'output', isHkw: true },
+    { key: 'B.pct', block: 'B', blockLabel: 'GROUP B', blockCls: 'wc-grp-b', cat: 'Production Output', sub: '%-Tage', editable: false, calc: true, isPct: true },
+    { key: 'B.mpLine', block: 'B', blockLabel: 'GROUP B', blockCls: 'wc-grp-b', cat: 'Manpower Availability', sub: 'MP Line', editable: true, store: 'B', field: 'mpLine', autoFlag: 'mpLineAuto', sumAvg: true },
+    { key: 'B.absent', block: 'B', blockLabel: 'GROUP B', blockCls: 'wc-grp-b', cat: 'Manpower Availability', sub: 'Absent', editable: true, store: 'B', field: 'absent', autoFlag: 'absentAuto' },
+    { key: 'B.actMp', block: 'B', blockLabel: 'GROUP B', blockCls: 'wc-grp-b', cat: 'Manpower Availability', sub: 'Act MP', editable: false, calc: true, autoFlag: 'actMpAuto', sumAvg: true },
+    { key: 'B.prodTotal', block: 'B', blockLabel: 'GROUP B', blockCls: 'wc-grp-b', cat: 'Productivity (Cct/MH)', sub: 'CCT/MH', editable: false, calc: true },
+    // TOTAL
+    { key: 'T.target', block: 'T', blockLabel: 'TOTAL', blockCls: 'wc-grp-total', cat: 'Production Output', sub: 'Target', editable: false, isTotalBlock: true },
+    { key: 'T.output', block: 'T', blockLabel: 'TOTAL', blockCls: 'wc-grp-total', cat: 'Production Output', sub: 'Output', editable: false, isTotalBlock: true },
+    { key: 'T.pct', block: 'T', blockLabel: 'TOTAL', blockCls: 'wc-grp-total', cat: 'Production Output', sub: '%-Tage', editable: false, isTotalBlock: true, isPct: true },
+    { key: 'T.mpLine', block: 'T', blockLabel: 'TOTAL', blockCls: 'wc-grp-total', cat: 'Manpower Availability', sub: 'MP Line', editable: false, isTotalBlock: true, sumAvg: true },
+    { key: 'T.absent', block: 'T', blockLabel: 'TOTAL', blockCls: 'wc-grp-total', cat: 'Manpower Availability', sub: 'Absent', editable: false, isTotalBlock: true },
+    { key: 'T.actMp', block: 'T', blockLabel: 'TOTAL', blockCls: 'wc-grp-total', cat: 'Manpower Availability', sub: 'Act MP', editable: false, isTotalBlock: true, sumAvg: true },
+    { key: 'T.prodTotal', block: 'T', blockLabel: 'TOTAL', blockCls: 'wc-grp-total', cat: 'Productivity (Cct/MH)', sub: 'CCT/MH', editable: false, isTotalBlock: true, sumDecimals: 1 },
+    // SUMMARY (1 blok terpadu HKW & CC)
+    { key: 'S.planPpc', block: 'S', blockLabel: 'SUMMARY', blockCls: 'wc-grp-summary', cat: 'Achievement (HKW & CC)', sub: 'Plan PPC', editable: true, store: 'SUMMARY', field: 'planPpc', autoFlag: 'planPpcAuto', isSummaryBlock: true },
+    { key: 'S.target', block: 'S', blockLabel: 'SUMMARY', blockCls: 'wc-grp-summary', cat: 'Achievement (HKW & CC)', sub: 'Target', editable: false, isSummaryBlock: true },
+    { key: 'S.output', block: 'S', blockLabel: 'SUMMARY', blockCls: 'wc-grp-summary', cat: 'Achievement (HKW & CC)', sub: 'Output', editable: false, isSummaryBlock: true },
+    { key: 'S.pct', block: 'S', blockLabel: 'SUMMARY', blockCls: 'wc-grp-summary', cat: 'Achievement (HKW & CC)', sub: '% Achieve', editable: false, isSummaryBlock: true, isPct: true }
+  ];
+
+  function getWcPpPctClass(pct) {
+    if (pct === null || pct === undefined || !Number.isFinite(pct)) return '';
+    if (pct >= 91) return 'ach-green';
+    if (pct >= 71) return 'ach-orange';
+    return 'ach-red';
+  }
+
+  function getWcPpVisibleRows() {
+    const q = (document.getElementById('searchInput')?.value || '').trim().toLowerCase();
+    return WC_PP_ROW_DEFS.filter(row => {
+      if (currentShift === 'Shift A' && row.block !== 'A') return false;
+      if (currentShift === 'Shift B' && row.block !== 'B') return false;
+      if (q) {
+        const hay = `${row.blockLabel} ${row.cat} ${row.sub}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function readWcPpCellValue(dayCalc, rowKey) {
+    const [b, f] = rowKey.split('.');
+    return dayCalc && dayCalc[b] ? dayCalc[b][f] : null;
+  }
+
+  function setWcPpSaveBadge(stateText, isSaving) {
+    const el = document.getElementById('wcPpSaveStatus');
+    if (!el) return;
+    el.textContent = stateText;
+    el.classList.toggle('is-saving', Boolean(isSaving));
+  }
+
+  function syncWcShiftOutputToAchievementStore(y, m, d) {
+    const ppMonth = getWcPpMonth(y, m);
+    const achMonth = getMonthData(y, m);
+    if (!achMonth.OUTPUT) achMonth.OUTPUT = {};
+    ['A', 'B'].forEach(shKey => {
+      const nik = shKey === 'A' ? 'WC_SHIFT_A' : 'WC_SHIFT_B';
+      const raw = (ppMonth[shKey] && ppMonth[shKey][d]) || {};
+      const hasOut = raw.output !== undefined && raw.output !== '';
+      const hasHkw = raw.hkw !== undefined;
+      const hasCc = raw.cc !== undefined;
+      if (!achMonth.OUTPUT[nik]) achMonth.OUTPUT[nik] = {};
+      if (hasOut) {
+        achMonth.OUTPUT[nik][d] = Number(raw.output);
+      } else if (hasHkw || hasCc) {
+        achMonth.OUTPUT[nik][d] = (hasHkw ? Number(raw.hkw) : 0) + (hasCc ? Number(raw.cc) : 0);
+      } else {
+        delete achMonth.OUTPUT[nik][d];
+      }
+    });
+    saveMonthData(y, m);
+  }
+
+  function buildWcPpCloudRecordsForDay(y, m, d) {
+    const ppMonth = getWcPpMonth(y, m);
+    const achData = getMonthData(y, m);
+    const sumRaw = (ppMonth.SUMMARY && ppMonth.SUMMARY[d]) || {};
+    const records = [];
+
+    ['A', 'B'].forEach(shKey => {
+      const nik = shKey === 'A' ? 'WC_SHIFT_A' : 'WC_SHIFT_B';
+      const raw = (ppMonth[shKey] && ppMonth[shKey][d]) || {};
+      const outVal = achData.OUTPUT && achData.OUTPUT[nik] ? achData.OUTPUT[nik][d] : undefined;
+      const meta = {};
+      if (raw.target !== undefined) meta.t = Number(raw.target);
+      if (raw.output !== undefined) meta.o = Number(raw.output);
+      if (raw.mode) meta.m = String(raw.mode);
+      if (raw.hkw !== undefined) meta.h = Number(raw.hkw);
+      if (raw.cc !== undefined) meta.c = Number(raw.cc);
+      if (raw.mpLine !== undefined) meta.ml = Number(raw.mpLine);
+      if (raw.absent !== undefined) meta.ab = Number(raw.absent);
+      if (raw.actMp !== undefined) meta.am = Number(raw.actMp);
+      if (raw.mpCc !== undefined) meta.mc = Number(raw.mpCc);
+      if (raw.totalMh !== undefined) meta.mh = Number(raw.totalMh);
+      if (shKey === 'A') {
+        if (sumRaw.planPpc !== undefined) meta.p = Number(sumRaw.planPpc);
+      }
+      const hasMeta = Object.keys(meta).length > 0;
+      const hasOut = outVal !== undefined && outVal !== '';
+      records.push({
+        nik,
+        name: shKey === 'A' ? 'Wire Collect Shift A' : 'Wire Collect Shift B',
+        shift: shKey === 'A' ? 'Shift A' : 'Shift B',
+        section: 'WIRE COLLECT',
+        output: hasOut ? Number(outVal) : '',
+        wos: '',
+        downtime: '',
+        mode: hasMeta ? `WCPP:${JSON.stringify(meta)}` : (hasOut ? (raw.mode || 'HKW') : '')
+      });
+    });
+
+    return records;
+  }
+
+  function flushWcPpCloudSyncNow() {
+    if (wcPpSyncTimer) {
+      clearTimeout(wcPpSyncTimer);
+      wcPpSyncTimer = null;
+    }
+    if (wcPpPendingSyncDays.size === 0) return;
+    const pending = Array.from(wcPpPendingSyncDays);
+    wcPpPendingSyncDays.clear();
+    const touchedMonths = new Map();
+
+    pending.forEach(token => {
+      const [py, pm, pd] = token.split('_').map(Number);
+      const records = buildWcPpCloudRecordsForDay(py, pm, pd);
+      if (records.length > 0) {
+        postAchievementBatch(py, pm, pd, 'PER_SHIFT', records);
+      }
+      const mk = `${py}_${pm}`;
+      if (!touchedMonths.has(mk)) {
+        const achData = getMonthData(py, pm);
+        touchedMonths.set(mk, {
+          year: py,
+          month: pm,
+          achievementStore: { ...achData, WC_PP_META: getWcPpMonth(py, pm) }
+        });
+      }
+    });
+
+    touchedMonths.forEach(item => {
+      notifyParent({
+        type: 'achievementUpdated',
+        sourceModule: 'ach',
+        line: ACTIVE_LINE,
+        year: item.year,
+        month: item.month,
+        achievementStore: item.achievementStore
+      });
+    });
+    if (activeView === 'charts') renderDashboardCharts();
+    if (activeView === 'dossier') renderDossierTable();
+    setWcPpSaveBadge('Tersimpan', false);
+  }
+
+  function scheduleWcPpCloudSync(y, m, daysArr) {
+    daysArr.forEach(d => wcPpPendingSyncDays.add(`${y}_${m}_${d}`));
+    setWcPpSaveBadge('Menyimpan...', true);
+    if (wcPpSyncTimer) clearTimeout(wcPpSyncTimer);
+    wcPpSyncTimer = setTimeout(flushWcPpCloudSyncNow, 450);
+  }
+
+  function enterWcPpEditMode() {
+    if (!IS_WIRE_COLLECT || IS_LEADER) return;
+    if (activeView !== 'grid') switchView('grid');
+    if (wcPpEditMode) {
+      const firstInp = document.querySelector('#tableBody input.wc-pp-inp');
+      if (firstInp) firstInp.focus();
+      return;
+    }
+    wcPpEditMode = true;
+    const bar = document.getElementById('wcPpEditBar');
+    if (bar) bar.classList.remove('hidden');
+    const tbl = document.getElementById('achievementTable');
+    if (tbl) tbl.classList.add('is-edit-mode');
+    renderTable();
+    setTimeout(() => {
+      const today = new Date();
+      const targetDay = (today.getFullYear() === currentYear && today.getMonth() + 1 === currentMonth) ? today.getDate() : 1;
+      const inp = document.querySelector(`#tableBody input.wc-pp-inp[data-wc-key="A.output"][data-wc-day="${targetDay}"]`)
+        || document.querySelector('#tableBody input.wc-pp-inp');
+      if (inp) {
+        inp.focus();
+        inp.select();
+      }
+    }, 30);
+  }
+
+  function exitWcPpEditMode() {
+    if (!IS_WIRE_COLLECT) return;
+    flushWcPpCloudSyncNow();
+    wcPpEditMode = false;
+    const bar = document.getElementById('wcPpEditBar');
+    if (bar) bar.classList.add('hidden');
+    const tbl = document.getElementById('achievementTable');
+    if (tbl) tbl.classList.remove('is-edit-mode');
+    renderTable();
+    C.showToast('Perubahan Monitoring Produksi PP tersimpan.');
+  }
+
+  function importWcPpFromCsvText(rawCsv) {
+    if (!IS_WIRE_COLLECT || !rawCsv || !rawCsv.trim()) return;
+    const normCsv = String(rawCsv).replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const firstNonEmpty = normCsv.split('\n').slice(0, 8).join('\n');
+    const countOutsideQuotes = (str, ch) => {
+      let inQ = false;
+      let cnt = 0;
+      for (let i = 0; i < str.length; i++) {
+        if (str[i] === '"') inQ = !inQ;
+        else if (!inQ && str[i] === ch) cnt++;
+      }
+      return cnt;
+    };
+    const tabCnt = countOutsideQuotes(firstNonEmpty, '\t');
+    const semiCnt = countOutsideQuotes(firstNonEmpty, ';');
+    const commaCnt = countOutsideQuotes(firstNonEmpty, ',');
+    const csvDelim = tabCnt >= Math.max(semiCnt, commaCnt) && tabCnt > 0
+      ? '\t'
+      : (semiCnt > commaCnt ? ';' : ',');
+
+    const grid = [];
+    let curRow = [];
+    let curCell = '';
+    let inQuotes = false;
+    for (let i = 0; i < normCsv.length; i++) {
+      const ch = normCsv[i];
+      if (inQuotes) {
+        if (ch === '"') {
+          if (normCsv[i + 1] === '"') { curCell += '"'; i++; }
+          else inQuotes = false;
+        } else {
+          curCell += ch;
+        }
+      } else if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === csvDelim) {
+        curRow.push(curCell.trim());
+        curCell = '';
+      } else if (ch === '\n') {
+        curRow.push(curCell.trim());
+        if (curRow.some(c => c !== '')) grid.push(curRow);
+        curRow = [];
+        curCell = '';
+      } else {
+        curCell += ch;
+      }
+    }
+    if (curCell !== '' || curRow.length > 0) {
+      curRow.push(curCell.trim());
+      if (curRow.some(c => c !== '')) grid.push(curRow);
+    }
+
+    if (grid.length === 0) {
+      C.showToast('File CSV kosong atau tidak dapat dibaca.');
+      return;
+    }
+
+    // Locate header row containing date numbers (1..31)
+    let headerRowIdx = -1;
+    const dayColMap = []; // [{ colIdx, day }]
+    for (let r = 0; r < Math.min(grid.length, 12); r++) {
+      const cols = grid[r];
+      const hits = [];
+      for (let c = 0; c < cols.length; c++) {
+        const tok = String(cols[c] || '').trim();
+        if (/^\d{1,2}$/.test(tok)) {
+          const n = Number(tok);
+          if (n >= 1 && n <= 31) hits.push({ colIdx: c, day: n });
+        }
+      }
+      if (hits.length >= 5) {
+        headerRowIdx = r;
+        hits.forEach(h => dayColMap.push(h));
+        break;
+      }
+    }
+
+    if (headerRowIdx === -1 || dayColMap.length === 0) {
+      C.showToast('Header tanggal (1–31) tidak ditemukan di file CSV.');
+      return;
+    }
+
+    const daysInMonth = new Date(currentYear, currentMonth, 0).getDate();
+    const touchedDays = new Set();
+    let currentBlock = '';
+    let currentCat = '';
+    let importedCells = 0;
+
+    const matchEditableRow = (blk, catNorm, subNorm) => {
+      if (blk === 'A' || blk === 'B') {
+        if (subNorm === 'target') return { store: blk, field: 'target' };
+        if (subNorm === 'output' || subNorm === 'hkw') return { store: blk, field: 'output' };
+        if (subNorm === 'mp line' || subNorm === 'mpline') return { store: blk, field: 'mpLine' };
+        if (subNorm === 'absent' || subNorm === 'absen') return { store: blk, field: 'absent' };
+      } else if (blk === 'S') {
+        if (catNorm.includes('plan ppc') || subNorm.includes('plan ppc')) return { store: 'SUMMARY', field: 'planPpc' };
+      }
+      return null;
+    };
+
+    for (let r = headerRowIdx + 1; r < grid.length; r++) {
+      const cols = grid[r];
+      const c0 = String(cols[0] || '').trim().toUpperCase();
+      const c1 = String(cols[1] || '').trim();
+      const c2 = String(cols[2] || '').trim();
+
+      if (c0.includes('GROUP A') || c0 === 'SHIFT A') currentBlock = 'A';
+      else if (c0.includes('GROUP B') || c0 === 'SHIFT B') currentBlock = 'B';
+      else if (c0 === 'TOTAL') currentBlock = 'T';
+      else if (c0.includes('SUMMARY')) currentBlock = 'S';
+
+      if (c1) currentCat = c1.toLowerCase();
+      const subNorm = (c2 || c1).toLowerCase();
+      const target = matchEditableRow(currentBlock, currentCat, subNorm);
+      if (!target) continue;
+
+      dayColMap.forEach(({ colIdx, day }) => {
+        if (day < 1 || day > daysInMonth) return;
+        const rawCell = String(cols[colIdx] || '').trim();
+        if (!rawCell || rawCell === '-') return;
+        const val = parseWcPpNumber(rawCell);
+        if (val === null) return;
+        setWcPpFieldValue(currentYear, currentMonth, day, target.store, target.field, val);
+        touchedDays.add(day);
+        importedCells++;
+      });
+    }
+
+    if (touchedDays.size === 0) {
+      C.showToast('Tidak ada sel data Group A/B yang terbaca dari file CSV tersebut.');
+      return;
+    }
+
+    const daysArr = Array.from(touchedDays);
+    renderTable();
+    scheduleWcPpCloudSync(currentYear, currentMonth, daysArr);
+    C.showToast(`Import CSV berhasil: ${importedCells} sel (${daysArr.length} tanggal) masuk ke ${C.MONTH_LABELS[currentMonth - 1]} ${currentYear}.`);
+  }
+
+  function setWcPpFieldValue(y, m, d, storeKey, fieldKey, parsedNum) {
+    const ppMonth = getWcPpMonth(y, m);
+    if (!ppMonth[storeKey]) ppMonth[storeKey] = {};
+    if (!ppMonth[storeKey][d]) ppMonth[storeKey][d] = {};
+    const cellObj = ppMonth[storeKey][d];
+
+    if (parsedNum === null) {
+      delete cellObj[fieldKey];
+      if (fieldKey === 'output') {
+        delete cellObj.hkw;
+        delete cellObj.cc;
+      }
+      if (Object.keys(cellObj).length === 0) delete ppMonth[storeKey][d];
+    } else {
+      cellObj[fieldKey] = parsedNum;
+      if (fieldKey === 'output') {
+        if (cellObj.mode === 'CC') {
+          cellObj.cc = parsedNum;
+          delete cellObj.hkw;
+        } else {
+          cellObj.hkw = parsedNum;
+          delete cellObj.cc;
+        }
+      }
+    }
+
+    saveWcPpMonth(y, m);
+    if (storeKey === 'A' || storeKey === 'B') {
+      if (fieldKey === 'output' || fieldKey === 'hkw' || fieldKey === 'cc') {
+        syncWcShiftOutputToAchievementStore(y, m, d);
+      }
+    }
+  }
+
+  function refreshWcPpDomForDays(daysToUpdate) {
+    const tbody = document.getElementById('tableBody');
+    if (!tbody) return;
+    const daysInMonth = new Date(currentYear, currentMonth, 0).getDate();
+    const ppMonth = getWcPpMonth(currentYear, currentMonth);
+    const achMonth = getMonthData(currentYear, currentMonth);
+    const attCounts = getWcAttendanceCounts(currentYear, currentMonth);
+
+    const dayResults = [];
+    for (let d = 1; d <= daysInMonth; d++) {
+      dayResults[d] = computeWcPpDay(currentYear, currentMonth, d, ppMonth, achMonth, attCounts);
+    }
+    const monthSum = computeWcPpMonthSummary(dayResults.slice(1));
+    const daySet = new Set(daysToUpdate || []);
+    const activeEl = document.activeElement;
+
+    const visibleRows = getWcPpVisibleRows();
+    visibleRows.forEach(row => {
+      const [blk, field] = row.key.split('.');
+      daySet.forEach(d => {
+        const dr = dayResults[d];
+        if (!dr) return;
+        const val = readWcPpCellValue(dr, row.key);
+        const td = tbody.querySelector(`td[data-wc-key="${row.key}"][data-wc-day="${d}"]`);
+        if (!td) return;
+
+        if (row.editable && !IS_LEADER && wcPpEditMode) {
+          const inp = td.querySelector('input.wc-pp-inp');
+          if (inp && inp !== activeEl) {
+            const isAuto = Boolean(row.autoFlag && dr[blk] && dr[blk][row.autoFlag]);
+            inp.value = val !== null ? fmtWcPpNum(val, 0) : '';
+            inp.classList.toggle('is-auto', isAuto);
+            inp.dataset.rawVal = val !== null ? String(val) : '';
+          }
+        } else if (row.isPct) {
+          td.textContent = val !== null ? `${val}%` : '-';
+          td.classList.remove('ach-green', 'ach-orange', 'ach-red');
+          const pCls = getWcPpPctClass(val);
+          if (pCls) td.classList.add(pCls);
+        } else {
+          td.textContent = val !== null ? fmtWcPpNum(val, 0) : '-';
+          if (row.key === 'T.prodTotal' && dr.T.prodTotalDec !== null) {
+            td.title = `Productivity Total: ${dr.T.prodTotalDec} Cct/MH`;
+          }
+        }
+      });
+
+      // Always refresh sticky right monthly TOTAL / AVG cell
+      const sumTd = tbody.querySelector(`td[data-wc-sum="${row.key}"]`);
+      if (sumTd) {
+        const sVal = monthSum[blk] ? monthSum[blk][field] : null;
+        if (row.isPct) {
+          sumTd.textContent = sVal !== null ? `${sVal}%` : '-';
+          sumTd.classList.remove('ach-green', 'ach-orange', 'ach-red');
+          const pCls = getWcPpPctClass(sVal);
+          if (pCls) sumTd.classList.add(pCls);
+        } else {
+          sumTd.textContent = sVal !== null ? fmtWcPpNum(sVal, row.sumDecimals || 0) : '-';
+        }
+      }
+    });
+  }
+
+  function moveWcPpFocus(fromInp, dRow, dDay) {
+    const tbody = document.getElementById('tableBody');
+    if (!tbody) return;
+    const curRow = Number(fromInp.dataset.wcRidx);
+    const curDay = Number(fromInp.dataset.wcDay);
+    const daysInMonth = new Date(currentYear, currentMonth, 0).getDate();
+
+    if (dDay !== 0) {
+      const nextDay = Math.max(1, Math.min(daysInMonth, curDay + dDay));
+      const target = tbody.querySelector(`input.wc-pp-inp[data-wc-ridx="${curRow}"][data-wc-day="${nextDay}"]`);
+      if (target) {
+        target.focus();
+        target.select();
+      }
+      return;
+    }
+
+    if (dRow !== 0) {
+      const allEditableRows = Array.from(new Set(
+        Array.from(tbody.querySelectorAll('input.wc-pp-inp[data-wc-day="1"]')).map(el => Number(el.dataset.wcRidx))
+      )).sort((a, b) => a - b);
+      const pos = allEditableRows.indexOf(curRow);
+      if (pos === -1) return;
+      const nextPos = pos + (dRow > 0 ? 1 : -1);
+      if (nextPos >= 0 && nextPos < allEditableRows.length) {
+        const nextRowIdx = allEditableRows[nextPos];
+        const target = tbody.querySelector(`input.wc-pp-inp[data-wc-ridx="${nextRowIdx}"][data-wc-day="${curDay}"]`);
+        if (target) {
+          target.focus();
+          target.select();
+        }
+      }
+    }
+  }
+
+  function handleWcPpPaste(e, startInp) {
+    const rawText = (e.clipboardData || window.clipboardData)?.getData('text') || '';
+    if (!rawText) return;
+    const grid = parseExcelRawGrid(rawText);
+    if (grid.length === 0) return;
+
+    // Single-cell scalar paste without tabs/newlines: let native paste happen only if it's a clean number, otherwise handle cleanly
+    const isMultiCell = grid.length > 1 || (grid[0] && grid[0].length > 1);
+    e.preventDefault();
+
+    const tbody = document.getElementById('tableBody');
+    const visibleRows = getWcPpVisibleRows();
+    const startRidx = Number(startInp.dataset.wcRidx);
+    const startDay = Number(startInp.dataset.wcDay);
+    const daysInMonth = new Date(currentYear, currentMonth, 0).getDate();
+
+    const touchedDays = new Set();
+    let appliedCount = 0;
+
+    for (let r = 0; r < grid.length; r++) {
+      const rowDef = visibleRows[startRidx + r];
+      if (!rowDef) break;
+      if (!rowDef.editable) continue; // Aligns 1:1 with Excel blocks by skipping Total / %-Tage / Productivity formula rows
+      const cols = grid[r];
+      for (let c = 0; c < cols.length; c++) {
+        const targetDay = startDay + c;
+        if (targetDay < 1 || targetDay > daysInMonth) break;
+        const rawCell = String(cols[c] ?? '').trim();
+        if (rawCell === '' && isMultiCell) continue;
+        const parsed = parseWcPpNumber(rawCell);
+        setWcPpFieldValue(currentYear, currentMonth, targetDay, rowDef.store, rowDef.field, parsed);
+        touchedDays.add(targetDay);
+        appliedCount++;
+
+        const targetInp = tbody && tbody.querySelector(`input.wc-pp-inp[data-wc-key="${rowDef.key}"][data-wc-day="${targetDay}"]`);
+        if (targetInp) {
+          targetInp.value = parsed !== null ? (targetInp === document.activeElement ? String(parsed) : fmtWcPpNum(parsed, 0)) : '';
+          targetInp.dataset.rawVal = parsed !== null ? String(parsed) : '';
+          targetInp.classList.remove('is-auto');
+          targetInp.classList.add('is-pasted-flash');
+          setTimeout(() => targetInp.classList.remove('is-pasted-flash'), 600);
+        }
+      }
+    }
+
+    if (touchedDays.size > 0) {
+      const arr = Array.from(touchedDays);
+      refreshWcPpDomForDays(arr);
+      scheduleWcPpCloudSync(currentYear, currentMonth, arr);
+      if (isMultiCell) {
+        C.showToast(`Berhasil menempel ${appliedCount} sel dari Excel ke Monitoring Produksi PP.`);
+      }
+    }
+  }
+
+  function bindWcPpGridEvents() {
+    if (wcPpGridEventsBound) return;
+    const tbody = document.getElementById('tableBody');
+    if (!tbody) return;
+    wcPpGridEventsBound = true;
+
+    tbody.addEventListener('focusin', (e) => {
+      const inp = e.target.closest('input.wc-pp-inp');
+      if (!inp) return;
+      const raw = inp.dataset.rawVal || '';
+      inp.dataset.prevVal = inp.value;
+      inp.value = inp.classList.contains('is-auto') ? raw : raw;
+      setTimeout(() => { try { inp.select(); } catch (_err) { /* ignore */ } }, 0);
+    });
+
+    tbody.addEventListener('input', (e) => {
+      const inp = e.target.closest('input.wc-pp-inp');
+      if (!inp) return;
+      const key = inp.dataset.wcKey;
+      const day = Number(inp.dataset.wcDay);
+      const rowDef = WC_PP_ROW_DEFS.find(r => r.key === key);
+      if (!rowDef || !rowDef.editable) return;
+      const trimmed = inp.value.trim();
+      const parsed = trimmed === '' ? null : parseWcPpNumber(trimmed);
+      if (trimmed !== '' && parsed === null) return; // wait while typing partial input
+      inp.dataset.rawVal = parsed !== null ? String(parsed) : '';
+      inp.classList.remove('is-auto');
+      setWcPpFieldValue(currentYear, currentMonth, day, rowDef.store, rowDef.field, parsed);
+      refreshWcPpDomForDays([day]);
+      scheduleWcPpCloudSync(currentYear, currentMonth, [day]);
+    });
+
+    tbody.addEventListener('focusout', (e) => {
+      const inp = e.target.closest('input.wc-pp-inp');
+      if (!inp) return;
+      const key = inp.dataset.wcKey;
+      const day = Number(inp.dataset.wcDay);
+      const rowDef = WC_PP_ROW_DEFS.find(r => r.key === key);
+      if (!rowDef || !rowDef.editable) return;
+      const trimmed = inp.value.trim();
+      const parsed = trimmed === '' ? null : parseWcPpNumber(trimmed);
+      if (trimmed === '' && inp.dataset.prevVal !== '') {
+        setWcPpFieldValue(currentYear, currentMonth, day, rowDef.store, rowDef.field, null);
+        scheduleWcPpCloudSync(currentYear, currentMonth, [day]);
+      } else if (parsed !== null) {
+        setWcPpFieldValue(currentYear, currentMonth, day, rowDef.store, rowDef.field, parsed);
+      }
+      refreshWcPpDomForDays([day]);
+    });
+
+    tbody.addEventListener('keydown', (e) => {
+      const inp = e.target.closest('input.wc-pp-inp');
+      if (!inp) return;
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        moveWcPpFocus(inp, e.shiftKey ? -1 : 1, 0);
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        moveWcPpFocus(inp, 1, 0);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        moveWcPpFocus(inp, -1, 0);
+      } else if (e.key === 'Tab') {
+        e.preventDefault();
+        moveWcPpFocus(inp, 0, e.shiftKey ? -1 : 1);
+      } else if (e.key === 'ArrowRight' && inp.selectionStart === inp.value.length && inp.selectionEnd === inp.value.length) {
+        e.preventDefault();
+        moveWcPpFocus(inp, 0, 1);
+      } else if (e.key === 'ArrowLeft' && inp.selectionStart === 0 && inp.selectionEnd === 0) {
+        e.preventDefault();
+        moveWcPpFocus(inp, 0, -1);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        inp.value = inp.dataset.prevVal || '';
+        inp.blur();
+      }
+    });
+
+    tbody.addEventListener('paste', (e) => {
+      const inp = e.target.closest('input.wc-pp-inp');
+      if (!inp) return;
+      handleWcPpPaste(e, inp);
+    });
+
+    tbody.addEventListener('dblclick', (e) => {
+      if (wcPpEditMode || IS_LEADER) return;
+      const td = e.target.closest('td[data-wc-day]');
+      if (!td) return;
+      const d = Number(td.dataset.wcDay);
+      if (!d) return;
+      openAchievementInputModal('HKW', `${currentYear}-${C.pad2(currentMonth)}-${C.pad2(d)}`);
+    });
+
+    const thead = document.getElementById('tableHeader');
+    if (thead) {
+      thead.addEventListener('click', (e) => {
+        if (wcPpEditMode || IS_LEADER) return;
+        const th = e.target.closest('th.wc-pp-day-clickable[data-day]');
+        if (!th) return;
+        const d = Number(th.dataset.day);
+        if (!d) return;
+        openAchievementInputModal('HKW', `${currentYear}-${C.pad2(currentMonth)}-${C.pad2(d)}`);
+      });
+    }
+  }
+
+  function renderWcPpTable(daysInMonth, todayDate) {
+    const thead = document.getElementById('tableHeader');
+    const tbody = document.getElementById('tableBody');
+    const tfoot = document.getElementById('tableFooter');
+    if (!thead || !tbody || !tfoot) return;
+
+    const visibleRows = getWcPpVisibleRows();
+    const visibleBlocks = new Set(visibleRows.map(r => r.block).filter(b => b === 'A' || b === 'B'));
+    const footerEl = document.getElementById('footerTotalMP');
+    if (footerEl) footerEl.textContent = `${visibleBlocks.size} Group (${visibleRows.length} baris)`;
+
+    const ppMonth = getWcPpMonth(currentYear, currentMonth);
+    const achMonth = getMonthData(currentYear, currentMonth);
+    const attCounts = getWcAttendanceCounts(currentYear, currentMonth);
+    const defaults = getWcPpDefaults();
+
+    const dayResults = [];
+    for (let d = 1; d <= daysInMonth; d++) {
+      dayResults[d] = computeWcPpDay(currentYear, currentMonth, d, ppMonth, achMonth, attCounts, defaults);
+    }
+    const monthSum = computeWcPpMonthSummary(dayResults.slice(1));
+
+    const canInlineEdit = Boolean(wcPpEditMode && !IS_LEADER);
+    const editBar = document.getElementById('wcPpEditBar');
+    if (editBar) editBar.classList.toggle('hidden', !canInlineEdit);
+    const tbl = document.getElementById('achievementTable');
+    if (tbl) tbl.classList.toggle('is-edit-mode', canInlineEdit);
+    const hintEl = document.getElementById('gridFooterHint');
+    if (hintEl && IS_WIRE_COLLECT) {
+      hintEl.textContent = IS_LEADER
+        ? 'Mode lihat saja'
+        : (canInlineEdit
+          ? 'Enter: turun · Tab: kanan · Ctrl+V: tempel dari Excel · Klik Selesai Edit saat sudah selesai'
+          : 'Klik tanggal untuk Input Harian · Klik Edit Achievements untuk ketik/tempel Excel');
+    }
+
+    // Build Header
+    let hRow = `<tr>
+      <th class="wc-pp-col-shift">SHIFTING</th>
+      <th class="wc-pp-col-item">ITEMS</th>
+      <th class="wc-pp-col-sub">SUB ITEM</th>`;
+    for (let d = 1; d <= daysInMonth; d++) {
+      const dt = new Date(currentYear, currentMonth - 1, d);
+      const dow = dt.getDay();
+      const isWe = dow === 0 || dow === 6;
+      const isToday = d === todayDate;
+      const clickableCls = (!canInlineEdit && !IS_LEADER) ? 'wc-pp-day-clickable' : '';
+      const thTitle = (!canInlineEdit && !IS_LEADER) ? ` title="Klik untuk Input Harian tanggal ${d}"` : '';
+      hRow += `<th data-day="${d}" class="wc-pp-col-day tabular ${isWe ? 'wc-pp-weekend' : ''} ${isToday ? 'today-head' : ''} ${clickableCls}"${thTitle}>${d}<span class="wc-pp-dow">${WC_PP_DOW_SHORT[dow]}</span></th>`;
+    }
+    hRow += `<th class="wc-pp-col-sum">TOTAL / AVG</th></tr>`;
+    thead.innerHTML = hRow;
+
+    if (visibleRows.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="${daysInMonth + 4}" style="text-align:center;padding:28px;color:#64748b;">Tidak ada item Monitoring Produksi PP yang cocok dengan filter.</td></tr>`;
+      tfoot.innerHTML = '';
+      refreshTodayBtn();
+      return;
+    }
+
+    // Compute dynamic rowspans for block & (block+cat) so filtering never breaks layout
+    const blockSpans = new Array(visibleRows.length).fill(0);
+    const catSpans = new Array(visibleRows.length).fill(0);
+    let i = 0;
+    while (i < visibleRows.length) {
+      let j = i + 1;
+      while (j < visibleRows.length && visibleRows[j].block === visibleRows[i].block) j++;
+      blockSpans[i] = j - i;
+      i = j;
+    }
+    i = 0;
+    while (i < visibleRows.length) {
+      let j = i + 1;
+      while (j < visibleRows.length && visibleRows[j].block === visibleRows[i].block && visibleRows[j].cat === visibleRows[i].cat) j++;
+      catSpans[i] = j - i;
+      i = j;
+    }
+
+    let bodyHtml = '';
+    visibleRows.forEach((row, rIdx) => {
+      const [blk, field] = row.key.split('.');
+      const trClasses = [];
+      if (row.block === 'A') trClasses.push('wc-pp-row-grp-a');
+      if (row.block === 'B') trClasses.push('wc-pp-row-grp-b');
+      if (blockSpans[rIdx] > 0 && rIdx > 0) trClasses.push('wc-pp-block-start');
+      if (catSpans[rIdx] > 0 && blockSpans[rIdx] === 0) trClasses.push('wc-pp-cat-start');
+      if (row.calc) trClasses.push('wc-pp-row-calc');
+      if (row.isTotalBlock) trClasses.push('wc-pp-row-total-block');
+      if (row.isSummaryBlock) trClasses.push('wc-pp-row-summary-block');
+
+      let tr = `<tr class="${trClasses.join(' ')}" data-wc-row="${row.key}">`;
+      if (blockSpans[rIdx] > 0) {
+        tr += `<td rowspan="${blockSpans[rIdx]}" class="wc-pp-col-shift ${row.blockCls}">${C.escapeHtml(row.blockLabel)}</td>`;
+      }
+      if (catSpans[rIdx] > 0) {
+        tr += `<td rowspan="${catSpans[rIdx]}" class="wc-pp-col-item">${C.escapeHtml(row.cat)}</td>`;
+      }
+      tr += `<td class="wc-pp-col-sub">${C.escapeHtml(row.sub)}</td>`;
+
+      for (let d = 1; d <= daysInMonth; d++) {
+        const dr = dayResults[d];
+        const val = readWcPpCellValue(dr, row.key);
+        const isWe = dr.weekend;
+        const isToday = d === todayDate;
+        const cellClasses = ['wc-pp-day-cell', 'tabular'];
+        if (isWe) cellClasses.push('wc-pp-weekend');
+        if (isToday) cellClasses.push('today-col-single');
+
+        if (row.editable && canInlineEdit) {
+          cellClasses.push('wc-pp-edit-cell');
+          const isAuto = Boolean(row.autoFlag && dr[blk] && dr[blk][row.autoFlag]);
+          const inpClasses = ['wc-pp-inp'];
+          if (isAuto) inpClasses.push('is-auto');
+          if (row.isHkw) inpClasses.push('is-hkw');
+          const tip = isAuto
+            ? 'Nilai otomatis dari Absensi/Target/Rumus — ketik untuk ubah, kosongkan untuk reset otomatis'
+            : `${row.blockLabel} · ${row.cat} · ${row.sub} (Tgl ${d})`;
+          tr += `<td class="${cellClasses.join(' ')}" data-wc-key="${row.key}" data-wc-day="${d}">
+            <input type="text" inputmode="decimal" class="${inpClasses.join(' ')}" data-wc-key="${row.key}" data-wc-day="${d}" data-wc-ridx="${rIdx}" data-raw-val="${val !== null ? String(val) : ''}" value="${val !== null ? fmtWcPpNum(val, 0) : ''}" placeholder="-" title="${C.escapeHtml(tip)}" aria-label="${C.escapeHtml(`${row.blockLabel} ${row.sub} Tanggal ${d}`)}">
+          </td>`;
+        } else if (row.isPct) {
+          cellClasses.push('wc-pp-pct-cell');
+          if (!IS_LEADER && !canInlineEdit) cellClasses.push('wc-pp-day-dblclick');
+          const pCls = getWcPpPctClass(val);
+          if (pCls) cellClasses.push(pCls);
+          tr += `<td class="${cellClasses.join(' ')}" data-wc-key="${row.key}" data-wc-day="${d}">${val !== null ? `${val}%` : '-'}</td>`;
+        } else {
+          if (!IS_LEADER && !canInlineEdit) cellClasses.push('wc-pp-day-dblclick');
+          const extraTip = (row.key === 'T.prodTotal' && dr.T.prodTotalDec !== null)
+            ? ` title="Productivity Total: ${dr.T.prodTotalDec} Cct/MH"`
+            : (!IS_LEADER && !canInlineEdit ? ` title="Klik 2x untuk Input Harian Tgl ${d}"` : '');
+          if (row.editable) {
+            const isAuto = Boolean(row.autoFlag && dr[blk] && dr[blk][row.autoFlag]);
+            tr += `<td class="${cellClasses.join(' ')}" data-wc-key="${row.key}" data-wc-day="${d}"${extraTip}><span class="wc-pp-readonly-val ${isAuto ? 'is-auto' : ''}">${val !== null ? fmtWcPpNum(val, 0) : '-'}</span></td>`;
+          } else {
+            tr += `<td class="${cellClasses.join(' ')}" data-wc-key="${row.key}" data-wc-day="${d}"${extraTip}>${val !== null ? fmtWcPpNum(val, 0) : '-'}</td>`;
+          }
+        }
+      }
+
+      // Sticky right TOTAL / AVG column
+      const sVal = monthSum[blk] ? monthSum[blk][field] : null;
+      const sumClasses = ['wc-pp-col-sum', 'tabular'];
+      if (row.isPct) {
+        sumClasses.push('wc-pp-pct-cell');
+        const pCls = getWcPpPctClass(sVal);
+        if (pCls) sumClasses.push(pCls);
+      }
+      const sumText = row.isPct
+        ? (sVal !== null ? `${sVal}%` : '-')
+        : (sVal !== null ? fmtWcPpNum(sVal, row.sumDecimals || 0) : '-');
+      const sumTitle = row.sumAvg ? 'Rata-rata harian bulan ini' : (row.isPct ? 'Pencapaian kumulatif bulan ini' : 'Total kumulatif bulan ini');
+      tr += `<td class="${sumClasses.join(' ')}" data-wc-sum="${row.key}" title="${sumTitle}">${sumText}</td>`;
+      tr += `</tr>`;
+      bodyHtml += tr;
+    });
+
+    tbody.innerHTML = bodyHtml;
+    tfoot.innerHTML = '';
+    bindWcPpGridEvents();
+    refreshTodayBtn();
+  }
+
+  function updateWcDefaultsSplitPreview() {
+    const tInp = document.getElementById('wcDefWeekdayTarget');
+    const cInp = document.getElementById('wcDefTargetCc');
+    const sp1 = document.getElementById('wcDefSplitPreview');
+    const sp2 = document.getElementById('wcDefCcSplitPreview');
+    const tVal = Math.max(0, Number(tInp && tInp.value) || 0);
+    const halfT = Math.round(tVal / 2);
+    if (sp1) sp1.textContent = `Group A: ${fmtWcPpNum(halfT, 0)} · Group B: ${fmtWcPpNum(tVal - halfT, 0)} (50:50)`;
+    const cVal = Math.max(0, Number(cInp && cInp.value) || 0);
+    const halfC = Math.round(cVal / 2);
+    if (sp2) sp2.textContent = `Group A: ${fmtWcPpNum(halfC, 0)} · Group B: ${fmtWcPpNum(cVal - halfC, 0)} (50:50)`;
+  }
+
+  function openWcPpDefaultsModal(presetIso, editVersionObj) {
+    const modal = document.getElementById('wcPpDefaultsModal');
+    if (!modal) return;
+    const effIso = (editVersionObj && editVersionObj.effectiveFrom) || presetIso || C.toISODate(new Date());
+    const def = editVersionObj || getWcPpDefaults(effIso);
+    const elEff = document.getElementById('wcDefEffectiveFrom');
+    const elPlan = document.getElementById('wcDefPlanPpc');
+    const elWdT = document.getElementById('wcDefWeekdayTarget');
+    const elCcT = document.getElementById('wcDefTargetCc');
+    const elWeT = document.getElementById('wcDefWeekendTarget');
+    const elWdH = document.getElementById('wcDefWeekdayHours');
+    const elWeH = document.getElementById('wcDefWeekendHours');
+    if (elEff) elEff.value = effIso;
+    if (elPlan) elPlan.value = def.planPpc !== undefined ? def.planPpc : (def.weekdayTarget || 0);
+    if (elWdT) elWdT.value = def.weekdayTarget !== undefined ? def.weekdayTarget : 90000;
+    if (elCcT) elCcT.value = def.targetCc !== undefined ? def.targetCc : 0;
+    if (elWeT) elWeT.value = def.weekendTarget !== undefined ? def.weekendTarget : 0;
+    if (elWdH) elWdH.value = def.weekdayHours || 8;
+    if (elWeH) elWeH.value = def.weekendHours || 7;
+    updateWcDefaultsSplitPreview();
+    modal.classList.remove('hidden');
+  }
+
+  function closeWcPpDefaultsModal() {
+    const modal = document.getElementById('wcPpDefaultsModal');
+    if (modal) modal.classList.add('hidden');
+  }
+
+  async function saveWcPpDefaultsFromModal() {
+    const effIso = (document.getElementById('wcDefEffectiveFrom')?.value || '').trim() || C.toISODate(new Date());
+    const wdT = Math.max(0, Number(document.getElementById('wcDefWeekdayTarget')?.value) || 0);
+    const planRaw = document.getElementById('wcDefPlanPpc')?.value;
+    const planPpc = (planRaw !== undefined && String(planRaw).trim() !== '') ? Math.max(0, Number(planRaw) || 0) : wdT;
+    const targetCc = Math.max(0, Number(document.getElementById('wcDefTargetCc')?.value) || 0);
+    const weT = Math.max(0, Number(document.getElementById('wcDefWeekendTarget')?.value) || 0);
+    const wdH = Math.max(1, Number(document.getElementById('wcDefWeekdayHours')?.value) || 8);
+    const weH = Math.max(1, Number(document.getElementById('wcDefWeekendHours')?.value) || 7);
+
+    const payload = {
+      effectiveFrom: effIso,
+      planPpc,
+      weekdayTarget: wdT,
+      targetCc,
+      weekendTarget: weT,
+      weekdayHours: wdH,
+      weekendHours: weH
+    };
+
+    if (C && typeof C.upsertWcTargetVersion === 'function') {
+      C.upsertWcTargetVersion(targetConfig, payload);
+    } else {
+      targetConfig.wcPpDefaults = payload;
+    }
+    saveTargetConfig();
+
+    closeWcPpDefaultsModal();
+    renderTargetViews();
+    renderTable();
+    if (activeView === 'charts') renderDashboardCharts();
+
+    try {
+      await syncTargetConfigToCloud(`Target Wire Collect (${effIso})`);
+      notifyParent({ type: 'targetConfigUpdated', sourceModule: 'ach', line: ACTIVE_LINE, targetConfig });
+    } catch (_err) { /* ignore offline */ }
+
+    C.showToast(`Target Wire Collect disimpan & berlaku mulai ${C.formatDisplayDate(effIso)} ke depan (hari sebelumnya tidak berubah).`);
+  }
+
+  function resetWcAutoAttendanceOverrides() {
+    const ppMonth = getWcPpMonth(currentYear, currentMonth);
+    let cleared = 0;
+    const clearedDays = new Set();
+    ['A', 'B'].forEach(shKey => {
+      Object.keys(ppMonth[shKey] || {}).forEach(d => {
+        const obj = ppMonth[shKey][d];
+        if (!obj) return;
+        let touched = false;
+        ['mpLine', 'absent', 'mpHkw', 'totalMh'].forEach(f => {
+          if (obj[f] !== undefined) {
+            delete obj[f];
+            cleared++;
+            touched = true;
+          }
+        });
+        if (touched) {
+          const dayNum = parseInt(d, 10);
+          if (dayNum >= 1 && dayNum <= 31) clearedDays.add(dayNum);
+        }
+        if (Object.keys(obj).length === 0) delete ppMonth[shKey][d];
+      });
+    });
+    saveWcPpMonth(currentYear, currentMonth);
+    if (clearedDays.size > 0) {
+      scheduleWcPpCloudSync(currentYear, currentMonth, Array.from(clearedDays));
+    }
+    closeWcPpDefaultsModal();
+    renderTable();
+    C.showToast(cleared > 0
+      ? `Override manual (${cleared} sel) direset — MP Line, Absent & Total MH kembali mengikuti Absensi otomatis.`
+      : 'MP Line & Absent bulan ini sudah menggunakan data Absensi otomatis.');
+  }
+
   function renderTable() {
     const daysInMonth = new Date(currentYear, currentMonth, 0).getDate();
     const today = new Date();
@@ -1555,17 +3238,55 @@
 
     const table = document.getElementById('achievementTable');
     const emptyEl = document.getElementById('gridEmptyState');
+    const loadEl = document.getElementById('gridLoadingState');
+    const syncBanner = document.getElementById('gridSyncBanner');
     const thead = document.getElementById('tableHeader');
     const tbody = document.getElementById('tableBody');
     const tfoot = document.getElementById('tableFooter');
 
+    const isLoadingAny = syncLoadingDepth > 0;
+    const monthCachedOrSynced = hasMonthRecords(currentYear, currentMonth) || loadedCloudMonths.has(getMonthKey(currentYear, currentMonth));
+    const needBlockingLoader = isLoadingAny && ((!IS_WIRE_COLLECT && lineManpowerList.length === 0) || !monthCachedOrSynced);
+
+    if (needBlockingLoader) {
+      table.classList.add('hidden');
+      emptyEl.classList.add('hidden');
+      if (syncBanner) syncBanner.classList.add('hidden');
+      if (loadEl) {
+        loadEl.innerHTML = buildGridLoadingHtml(daysInMonth);
+        loadEl.classList.remove('hidden');
+        syncLoadingIndicators();
+      }
+      const fb = document.getElementById('floatingTodayBtn');
+      if (fb) fb.classList.add('is-hidden');
+      return;
+    }
+
+    if (loadEl) loadEl.classList.add('hidden');
+
     if (!IS_WIRE_COLLECT && lineManpowerList.length === 0) {
       table.classList.add('hidden');
+      if (syncBanner) syncBanner.classList.add('hidden');
       emptyEl.classList.remove('hidden');
       return;
     }
     table.classList.remove('hidden');
     emptyEl.classList.add('hidden');
+
+    if (syncBanner) {
+      if (isLoadingAny) {
+        syncBanner.classList.remove('hidden');
+        syncLoadingIndicators();
+      } else {
+        syncBanner.classList.add('hidden');
+      }
+    }
+
+    if (IS_WIRE_COLLECT) {
+      pendingGridEntrance = false;
+      renderWcPpTable(daysInMonth, todayDate);
+      return;
+    }
 
     const mName = C.MONTH_SHORT[currentMonth - 1];
     const effectiveMetric = IS_WIRE_COLLECT ? 'OUTPUT' : currentMetric;
@@ -1607,7 +3328,6 @@
       let bodyHtml = '';
 
       mpList.forEach((mp, idx) => {
-        const eff = getEffectiveTargetForMp(mp);
         const idInfo = C.getIdentityInfo(mp);
         const hasNikHist = idInfo.history && idInfo.history.length > 0;
         const rowI = Math.min(idx, 18);
@@ -1623,6 +3343,8 @@
 
         for (let d = 1; d <= daysInMonth; d++) {
           const isToday = d === todayDate;
+          const dayIso = `${currentYear}-${C.pad2(currentMonth)}-${C.pad2(d)}`;
+          const eff = getEffectiveTargetForMp(mp, dayIso);
           const libur = isDayLibur(mp, currentYear, currentMonth, d);
           const o = getMetricVal('OUTPUT', mp, currentYear, currentMonth, d);
           const w = getMetricVal('WOS', mp, currentYear, currentMonth, d);
@@ -1701,7 +3423,6 @@
       let bodyHtml = '';
 
       mpList.forEach((mp, idx) => {
-        const eff = getEffectiveTargetForMp(mp);
         const idInfo = C.getIdentityInfo(mp);
         const hasNikHist = !IS_WIRE_COLLECT && idInfo.history && idInfo.history.length > 0;
         const rowI = Math.min(idx, 18);
@@ -1716,6 +3437,8 @@
         let sumVal = 0;
         for (let d = 1; d <= daysInMonth; d++) {
           const isToday = d === todayDate;
+          const dayIso = `${currentYear}-${C.pad2(currentMonth)}-${C.pad2(d)}`;
+          const eff = getEffectiveTargetForMp(mp, dayIso);
           const libur = !IS_WIRE_COLLECT && isDayLibur(mp, currentYear, currentMonth, d);
           const attSt = IS_WIRE_COLLECT ? 'H' : C.getAttendanceStatusForMp(ACTIVE_LINE, mp, currentYear, currentMonth, d);
           const val = getMetricVal(effectiveMetric, mp, currentYear, currentMonth, d);
@@ -1787,8 +3510,8 @@
       currentMonth = today.getMonth() + 1;
       updateMonthPickerLabel();
       pendingGridEntrance = true;
-      renderTable();
       fetchAchievementsFromGoogleSheets(currentYear, currentMonth);
+      renderTable();
     }
     setTimeout(() => {
       C.scrollToTodayCenter(document.getElementById('gridScrollContainer'), today.getDate());
@@ -1798,7 +3521,8 @@
 
   /* ================= HOVER POPOVERS (NIK, NAME, TARGET VS ACTUAL) ================= */
   function buildAchievementTargetPopover(mp, day) {
-    const eff = getEffectiveTargetForMp(mp);
+    const dayIso = `${currentYear}-${C.pad2(currentMonth)}-${C.pad2(day)}`;
+    const eff = getEffectiveTargetForMp(mp, dayIso);
     const o = getMetricVal('OUTPUT', mp, currentYear, currentMonth, day);
     const w = getMetricVal('WOS', mp, currentYear, currentMonth, day);
     const dt = getMetricVal('DOWNTIME', mp, currentYear, currentMonth, day);
@@ -1809,7 +3533,7 @@
     return `
       <div class="popover-header">
         <div class="popover-title">${C.escapeHtml(mp.name)}</div>
-        <div class="popover-sub">${day} ${C.MONTH_LABELS[currentMonth - 1]} ${currentYear} · ${C.escapeHtml(eff.section)}</div>
+        <div class="popover-sub">${day} ${C.MONTH_LABELS[currentMonth - 1]} ${currentYear} · ${C.escapeHtml(eff.section)}${eff.effectiveFrom ? ` · Berlaku ${C.formatDisplayDate(eff.effectiveFrom)}` : ''}</div>
       </div>
       <div class="popover-kv">
         <span class="popover-k">Masa Kerja (${C.escapeHtml(eff.tenure.bucketLabel)})</span>
@@ -1873,57 +3597,142 @@
 
   /* ================= TARGET PROSES TAB & MODALS ================= */
   function renderTargetViews() {
+    const mainBody = document.getElementById('targetMainReadonlyBody');
+    const todayIso = C.toISODate(new Date());
+
+    if (IS_WIRE_COLLECT) {
+      const sumEl = document.getElementById('wcTargetActiveSummary');
+      const activeCfg = getWcPpDefaults(todayIso);
+      if (sumEl) {
+        const halfCc = Math.round((activeCfg.targetCc || 0) / 2);
+        sumEl.innerHTML = `
+          <div class="kpi-card">
+            <span class="kpi-label">Plan PPC (Aktif Hari Ini)</span>
+            <span class="kpi-value tabular" style="color:#0f766e;">${fmtWcPpNum(activeCfg.planPpc, 0)}</span>
+            <span class="kpi-sub">Berlaku mulai ${activeCfg.effectiveFrom ? C.formatDisplayDate(activeCfg.effectiveFrom) : 'Default'}</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Target Wire Collect (Total)</span>
+            <span class="kpi-value tabular" style="color:#2563eb;">${fmtWcPpNum(activeCfg.weekdayTarget, 0)}</span>
+            <span class="kpi-sub">Group A: <strong>${fmtWcPpNum(activeCfg.groupTarget, 0)}</strong> · Group B: <strong>${fmtWcPpNum(activeCfg.weekdayTarget - activeCfg.groupTarget, 0)}</strong> (50:50)</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Target CC (Total / Hari)</span>
+            <span class="kpi-value tabular" style="color:#4f46e5;">${fmtWcPpNum(activeCfg.targetCc || 0, 0)}</span>
+            <span class="kpi-sub">Group A: ${fmtWcPpNum(halfCc, 0)} · Group B: ${fmtWcPpNum((activeCfg.targetCc || 0) - halfCc, 0)} (bisa diubah saat input)</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Jam Kerja &amp; Akhir Pekan</span>
+            <span class="kpi-value tabular">${activeCfg.weekdayHours}j / ${activeCfg.weekendHours}j</span>
+            <span class="kpi-sub">${activeCfg.weekendTarget > 0 ? `Weekend Target: ${fmtWcPpNum(activeCfg.weekendTarget, 0)}` : 'Weekend mengikuti target harian'}</span>
+          </div>
+        `;
+      }
+
+      const versions = (C && typeof C.listWcTargetVersions === 'function')
+        ? C.listWcTargetVersions(targetConfig)
+        : [activeCfg];
+      if (mainBody) {
+        if (versions.length === 0) {
+          mainBody.innerHTML = `<tr><td colspan="${IS_LEADER ? 6 : 7}" style="text-align:center;padding:24px;color:#64748b;">Belum ada aturan Target Wire Collect. Klik Atur / Ubah Target untuk menambahkan.</td></tr>`;
+        } else {
+          mainBody.innerHTML = versions.map(ver => {
+            const effLbl = ver.effectiveFrom ? C.formatDisplayDate(ver.effectiveFrom) : 'Default Awal';
+            const totW = Number(ver.weekdayTarget) || 0;
+            const halfW = Math.round(totW / 2);
+            const ccT = Number(ver.targetCc) || 0;
+            const wdH = Number(ver.weekdayHours) || 8;
+            const weH = Number(ver.weekendHours) || 7;
+            const isDefault = !ver.effectiveFrom;
+            return `
+              <tr>
+                <td class="mono" style="font-weight:700;">${C.escapeHtml(effLbl)}</td>
+                <td class="text-right mono" style="font-weight:700;color:#0f766e;">${fmtWcPpNum(ver.planPpc, 0)}</td>
+                <td class="text-right mono" style="font-weight:700;color:#2563eb;">${fmtWcPpNum(totW, 0)}</td>
+                <td class="text-right mono">${fmtWcPpNum(halfW, 0)} / ${fmtWcPpNum(totW - halfW, 0)}</td>
+                <td class="text-right mono" style="color:#4f46e5;">${fmtWcPpNum(ccT, 0)}</td>
+                <td class="text-center mono">${wdH}j / ${weH}j</td>
+                ${!IS_LEADER ? `<td class="text-center">
+                  <div style="display:inline-flex;gap:4px;">
+                    <button type="button" class="btn btn-xs btn-wc-ver-edit" data-eff="${C.escapeHtml(ver.effectiveFrom || '')}">Edit</button>
+                    ${!isDefault ? `<button type="button" class="btn btn-xs btn-danger-ghost btn-wc-ver-del" data-eff="${C.escapeHtml(ver.effectiveFrom)}">Hapus</button>` : ''}
+                  </div>
+                </td>` : ''}
+              </tr>
+            `;
+          }).join('');
+        }
+      }
+      return;
+    }
+
     const sections = getAllSections();
 
-    // Read-only Main Target table
-    const mainBody = document.getElementById('targetMainReadonlyBody');
-    if (sections.length === 0) {
-      mainBody.innerHTML = `<tr><td colspan="5" style="text-align:center;padding:24px;color:#64748b;">Belum ada section terdeteksi. Klik Edit Target untuk menambahkan section.</td></tr>`;
-    } else {
-      mainBody.innerHTML = sections.map((sec, idx) => {
-        const t = getSectionMainTarget(sec);
-        const mpCount = lineManpowerList.filter(m => (m.section || '-') === sec).length;
-        return `
-          <tr>
-            <td class="text-center mono" style="color:#64748b;">${idx + 1}</td>
-            <td style="font-weight:700;">${C.escapeHtml(sec)}</td>
-            <td class="text-right mono" style="font-weight:700;color:#2563eb;">${t.output ? t.output.toLocaleString() : '-'}</td>
-            <td class="text-right mono" style="font-weight:700;color:#4f46e5;">${t.wos ? t.wos.toLocaleString() : '-'}</td>
-            <td class="text-center mono">${mpCount} MP</td>
-          </tr>
-        `;
-      }).join('');
+    // Read-only Main Target table (active effective target per section)
+    if (mainBody) {
+      if (sections.length === 0) {
+        mainBody.innerHTML = `<tr><td colspan="6" style="text-align:center;padding:24px;color:#64748b;">Belum ada section terdeteksi. Klik Edit Target untuk menambahkan section.</td></tr>`;
+      } else {
+        mainBody.innerHTML = sections.map((sec, idx) => {
+          const t = getSectionMainTarget(sec, todayIso);
+          const mpCount = lineManpowerList.filter(m => (m.section || '-') === sec).length;
+          return `
+            <tr>
+              <td class="text-center mono" style="color:#64748b;">${idx + 1}</td>
+              <td style="font-weight:700;">${C.escapeHtml(sec)}</td>
+              <td class="text-right mono" style="font-weight:700;color:#2563eb;">${t.output ? t.output.toLocaleString() : '-'}</td>
+              <td class="text-right mono" style="font-weight:700;color:#4f46e5;">${t.wos ? t.wos.toLocaleString() : '-'}</td>
+              <td class="text-center mono" style="font-size:11.5px;color:#64748b;">${t.effectiveFrom ? C.formatDisplayDate(t.effectiveFrom) : 'Default Awal'}</td>
+              <td class="text-center mono">${mpCount} MP</td>
+            </tr>
+          `;
+        }).join('');
+      }
     }
 
     // Read-only Matrix table
     const matrixBody = document.getElementById('targetMatrixReadonlyBody');
-    if (sections.length === 0) {
-      matrixBody.innerHTML = `<tr><td colspan="${2 + C.TENURE_BUCKETS.length}" style="text-align:center;padding:24px;color:#64748b;">Belum ada section terdeteksi.</td></tr>`;
-    } else {
-      matrixBody.innerHTML = sections.map((sec, idx) => {
-        const row = getSectionMatrixRow(sec);
-        return `
-          <tr>
-            <td class="text-center mono" style="color:#64748b;">${idx + 1}</td>
-            <td style="font-weight:700;">${C.escapeHtml(sec)}</td>
-            ${C.TENURE_BUCKETS.map(b => `<td class="text-center mono" style="font-weight:700;">${row[b.key]}%</td>`).join('')}
-          </tr>
-        `;
-      }).join('');
+    if (matrixBody) {
+      if (sections.length === 0) {
+        matrixBody.innerHTML = `<tr><td colspan="${2 + C.TENURE_BUCKETS.length}" style="text-align:center;padding:24px;color:#64748b;">Belum ada section terdeteksi.</td></tr>`;
+      } else {
+        matrixBody.innerHTML = sections.map((sec, idx) => {
+          const row = getSectionMatrixRow(sec);
+          return `
+            <tr>
+              <td class="text-center mono" style="color:#64748b;">${idx + 1}</td>
+              <td style="font-weight:700;">${C.escapeHtml(sec)}</td>
+              ${C.TENURE_BUCKETS.map(b => `<td class="text-center mono" style="font-weight:700;">${row[b.key]}%</td>`).join('')}
+            </tr>
+          `;
+        }).join('');
+      }
     }
   }
 
   function switchTargetSubTab(tab) {
     activeTargetSubTab = tab;
-    document.getElementById('subTabTargetMain').classList.toggle('active', tab === 'main');
-    document.getElementById('subTabTargetMatrix').classList.toggle('active', tab === 'matrix');
-    document.getElementById('targetMainPanel').classList.toggle('hidden', tab !== 'main');
-    document.getElementById('targetMatrixPanel').classList.toggle('hidden', tab !== 'matrix');
-    document.getElementById('btnOpenTargetEditModal').classList.toggle('hidden', tab !== 'main');
-    document.getElementById('btnOpenMatrixEditModal').classList.toggle('hidden', tab !== 'matrix');
+    const subMain = document.getElementById('subTabTargetMain');
+    const subMat = document.getElementById('subTabTargetMatrix');
+    const pMain = document.getElementById('targetMainPanel');
+    const pMat = document.getElementById('targetMatrixPanel');
+    const bMain = document.getElementById('btnOpenTargetEditModal');
+    const bMat = document.getElementById('btnOpenMatrixEditModal');
+    if (subMain) subMain.classList.toggle('active', tab === 'main');
+    if (subMat) subMat.classList.toggle('active', tab === 'matrix');
+    if (pMain) pMain.classList.toggle('hidden', tab !== 'main');
+    if (pMat) pMat.classList.toggle('hidden', tab !== 'matrix');
+    if (bMain) bMain.classList.toggle('hidden', tab !== 'main');
+    if (bMat) bMat.classList.toggle('hidden', tab !== 'matrix');
   }
 
   function openEditTargetModal() {
+    if (IS_WIRE_COLLECT) {
+      openWcPpDefaultsModal();
+      return;
+    }
+    const effEl = document.getElementById('targetEffectiveFrom');
+    if (effEl) effEl.value = C.toISODate(new Date());
     renderEditTargetTable();
     document.getElementById('editTargetModal').classList.remove('hidden');
   }
@@ -1936,8 +3745,9 @@
       return;
     }
 
+    const effIso = document.getElementById('targetEffectiveFrom')?.value || C.toISODate(new Date());
     const rows = sections.map((sec, idx) => {
-      const t = getSectionMainTarget(sec);
+      const t = getSectionMainTarget(sec, effIso);
       return `
         <tr>
           <td class="excel-meta mono text-center" style="width:44px;color:#64748b;">${idx + 1}</td>
@@ -1976,13 +3786,17 @@
       saveBtn.textContent = 'Menyimpan...';
     }
 
+    const effIso = (document.getElementById('targetEffectiveFrom')?.value || '').trim() || C.toISODate(new Date());
     document.querySelectorAll('#editTargetTableWrap .tgt-out-inp').forEach(inp => {
       const sec = inp.dataset.sec;
       const wosInp = document.querySelector(`#editTargetTableWrap .tgt-wos-inp[data-sec="${CSS.escape(sec)}"]`);
-      targetConfig.main[sec] = {
-        output: inp.value !== '' ? Number(inp.value) : 0,
-        wos: wosInp && wosInp.value !== '' ? Number(wosInp.value) : 0
-      };
+      const outVal = inp.value !== '' ? Number(inp.value) : 0;
+      const wosVal = wosInp && wosInp.value !== '' ? Number(wosInp.value) : 0;
+      if (C && typeof C.upsertSectionTargetVersion === 'function') {
+        C.upsertSectionTargetVersion(targetConfig, sec, outVal, wosVal, effIso);
+      } else {
+        targetConfig.main[sec] = { output: outVal, wos: wosVal };
+      }
     });
     saveTargetConfig();
     notifyParent({ type: 'targetConfigUpdated', sourceModule: 'ach', line: ACTIVE_LINE, targetConfig });
@@ -1995,11 +3809,11 @@
       const res = await syncTargetConfigToCloud(`Target Utama (${ACTIVE_LINE})`);
       document.getElementById('editTargetModal').classList.add('hidden');
       if (res && res.queued) {
-        C.showToast('Target utama tersimpan lokal & masuk antrean sinkronisasi — akan dikirim otomatis saat online.');
+        C.showToast(`Target mulai ${C.formatDisplayDate(effIso)} tersimpan lokal & masuk antrean sinkronisasi.`);
       } else if (res && res.localOnly) {
-        C.showToast('Target utama per section berhasil disimpan di cache lokal.');
+        C.showToast(`Target per section mulai ${C.formatDisplayDate(effIso)} disimpan di cache lokal.`);
       } else {
-        C.showToast(`Target utama Line ${ACTIVE_LINE} disimpan ke server & aktif di semua perangkat.`);
+        C.showToast(`Target Line ${ACTIVE_LINE} mulai ${C.formatDisplayDate(effIso)} tersimpan ke server (hari sebelumnya tidak berubah).`);
       }
     } catch (err) {
       document.getElementById('editTargetModal').classList.add('hidden');
@@ -2007,7 +3821,7 @@
     } finally {
       if (saveBtn) {
         saveBtn.disabled = false;
-        saveBtn.textContent = prevLabel || 'Simpan Target Utama';
+        saveBtn.textContent = prevLabel || 'Simpan Target';
       }
     }
   }
@@ -2095,9 +3909,14 @@
 
   /* ================= MODE CHOICE & CC SELECTION ================= */
   function openModeChoiceModal() {
+    const ccDesc = document.querySelector('#btnChooseCc .mode-choice-desc');
+    const hkwDesc = document.querySelector('#btnChooseHkw .mode-choice-desc');
     if (IS_WIRE_COLLECT) {
-      openAchievementInputModal('HKW');
-      return;
+      if (hkwDesc) hkwDesc.textContent = 'Hari Kerja Wajib — Target & Plan PPC otomatis mengikuti Target Proses aktif.';
+      if (ccDesc) ccDesc.textContent = 'Lembur khusus (Cash Carry) — target per group bisa diisi langsung saat input.';
+    } else {
+      if (hkwDesc) hkwDesc.textContent = 'Hari Kerja Wajib normal sesuai shift penempatan manpower pada line ini.';
+      if (ccDesc) ccDesc.textContent = 'Lembur khusus. Pilih peserta CC terlebih dahulu; sisa MP di line berstatus Libur.';
     }
     document.getElementById('modeChoiceModal').classList.remove('hidden');
   }
@@ -2172,20 +3991,39 @@
   }
 
   /* ================= INPUT ACHIEVEMENT MODAL (EXCEL CELLS + ENTER FLOW) ================= */
-  function openAchievementInputModal(modeType) {
+  function openAchievementInputModal(modeType, presetIsoDate) {
     inputModeType = modeType;
     closeModeChoiceModal();
     closeCcSelectModal();
 
     const modalDateEl = document.getElementById('modalDate');
+    if (presetIsoDate) {
+      modalDateEl.value = presetIsoDate;
+    }
     if (IS_WIRE_COLLECT) {
       if (!modalDateEl.value) modalDateEl.value = C.toISODate(new Date());
-      document.getElementById('achievementModalTitle').textContent = 'Input Output Wire Collect (Per Shift)';
-      document.getElementById('achievementModalSubtitle').textContent = 'Khusus Wire Collect: input Output per shift (Shift A & Shift B) tanpa WOS dan Downtime.';
+      const [wy, wm, wd] = modalDateEl.value.split('-').map(Number);
+      const curMeta = getWcPpMonth(wy, wm);
+      const savedMode = (curMeta.A && curMeta.A[wd] && curMeta.A[wd].mode) || (curMeta.B && curMeta.B[wd] && curMeta.B[wd].mode);
+      if (!modeType && savedMode) {
+        inputModeType = savedMode === 'CC' ? 'CC' : 'HKW';
+      }
+      const isCc = inputModeType === 'CC';
+      const btnHkw = document.getElementById('btnWcModeHkw');
+      const btnCc = document.getElementById('btnWcModeCc');
+      if (btnHkw) btnHkw.classList.toggle('active', !isCc);
+      if (btnCc) btnCc.classList.toggle('active', isCc);
+
+      document.getElementById('achievementModalTitle').textContent = isCc
+        ? 'Input Harian Wire Collect — CC (Lembur)'
+        : 'Input Harian Wire Collect — HKW';
+      document.getElementById('achievementModalSubtitle').textContent = isCc
+        ? 'Isi Output hari ini & sesuaikan Target CC langsung jika berbeda — MP Line & Absent otomatis dari Absensi.'
+        : 'Cukup isi Output hari ini — MP Line, Absent, Act MP, Target & CCT/MH terhitung otomatis dari Absensi.';
       document.getElementById('modalShiftWrap').classList.add('hidden');
       document.getElementById('btnEditCcWrap').classList.add('hidden');
     } else if (modeType === 'CC') {
-      modalDateEl.value = document.getElementById('ccDateInput').value || C.toISODate(new Date());
+      modalDateEl.value = presetIsoDate || document.getElementById('ccDateInput').value || C.toISODate(new Date());
       document.getElementById('achievementModalTitle').textContent = 'Input Achievement CC (Cash Carry / Lembur)';
       document.getElementById('achievementModalSubtitle').textContent = 'Peserta CC terpilih. Tekan Enter: Output → WOS → DT → baris berikutnya. Non-CC otomatis Libur.';
       document.getElementById('modalShiftWrap').classList.add('hidden');
@@ -2207,6 +4045,15 @@
     activeInputAnchor = { rowIdx: 0, colIdx: 0 };
     renderModalMpList();
     document.getElementById('inputModal').classList.remove('hidden');
+    if (IS_WIRE_COLLECT) {
+      setTimeout(() => {
+        const firstOut = document.querySelector('#modalMpContainer .wc-daily-output[data-wc-sh="A"]');
+        if (firstOut) {
+          firstOut.focus();
+          firstOut.select();
+        }
+      }, 20);
+    }
   }
 
   function closeInputModal() {
@@ -2236,7 +4083,8 @@
 
     const [y, m, d] = dateVal.split('-').map(Number);
     const attMap = C.loadMonthStore('attendance', ACTIVE_LINE, y, m, () => ({}));
-    const shiftLabel = inputModeType === 'CC' ? 'CC (Lembur)' : document.getElementById('modalShift').value;
+    const rawShiftVal = document.getElementById('modalShift').value;
+    const shiftLabel = inputModeType === 'CC' ? 'CC (Lembur)' : (rawShiftVal === 'ALL' ? 'All Shift' : rawShiftVal);
 
     document.getElementById('quickAttTitle').textContent = `Validasi Absensi — ${C.formatDisplayDate(dateVal)} (${shiftLabel})`;
     document.getElementById('quickAttInfoLabel').textContent = `${rawList.length} Manpower`;
@@ -2378,38 +4226,239 @@
     }
 
     if (!IS_WIRE_COLLECT && inputModeType === 'HKW' && !document.getElementById('modalShift').value) {
-      container.innerHTML = `<div class="empty-state" style="padding:36px;"><div class="empty-state-title">Pilih Shift Terlebih Dahulu</div><div class="empty-state-desc">Filter tabel utama masih All Shift. Silakan pilih Shift di atas untuk menampilkan daftar manpower.</div></div>`;
+      container.innerHTML = `<div class="empty-state" style="padding:36px;">
+        <div class="empty-state-title">Pilih Shift Terlebih Dahulu</div>
+        <div class="empty-state-desc">Filter tabel utama masih All Shift. Klik salah satu shift di bawah untuk langsung menampilkan daftar manpower.</div>
+        <div class="quick-shift-picker" role="group" aria-label="Pilih Shift Cepat">
+          <button type="button" class="quick-shift-btn" data-quick-shift="Shift A">A</button>
+          <button type="button" class="quick-shift-btn" data-quick-shift="Shift B">B</button>
+          <button type="button" class="quick-shift-btn" data-quick-shift="Non-shift">NS</button>
+          <button type="button" class="quick-shift-btn is-all" data-quick-shift="ALL">All Shift</button>
+        </div>
+      </div>`;
+      container.querySelectorAll('[data-quick-shift]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const sel = document.getElementById('modalShift');
+          if (sel) {
+            sel.value = btn.dataset.quickShift || '';
+            renderModalMpList();
+          }
+        });
+      });
       return;
     }
 
     const [y, m, d] = dateVal.split('-').map(Number);
 
     if (IS_WIRE_COLLECT) {
-      activeInputAnchor = { rowIdx: 0, colIdx: 0 };
-      const wcRows = WC_SHIFT_ROWS.map((row, ri) => {
-        const o = getMetricVal('OUTPUT', row, y, m, d);
+      const ppMonth = getWcPpMonth(y, m);
+      const achMonth = getMonthData(y, m);
+      const attCounts = getWcAttendanceCounts(y, m);
+      const dayCfg = getWcPpDefaults(dateVal);
+      const dr = computeWcPpDay(y, m, d, ppMonth, achMonth, attCounts);
+      const isCcMode = inputModeType === 'CC';
+      const btnHkw = document.getElementById('btnWcModeHkw');
+      const btnCc = document.getElementById('btnWcModeCc');
+      if (btnHkw) btnHkw.classList.toggle('active', !isCcMode);
+      if (btnCc) btnCc.classList.toggle('active', isCcMode);
+
+      const dtObj = new Date(y, m - 1, d);
+      const dayNames = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
+      const dateBadgeEl = document.getElementById('wcDailyDateBadge');
+      if (dateBadgeEl) {
+        dateBadgeEl.textContent = `${dayNames[dtObj.getDay()]} · ${dr.weekend ? 'Akhir Pekan' : 'Hari Kerja'} (${dr.dayHours} Jam) · ${isCcMode ? 'Mode CC' : 'Mode HKW'}`;
+      }
+
+      const defHkwGroupTarget = (dr.weekend && dayCfg.weekendTarget > 0) ? dayCfg.weekendGroupTarget : dayCfg.groupTarget;
+      const defCcGroupTarget = dayCfg.targetCc > 0 ? Math.round(dayCfg.targetCc / 2) : 0;
+
+      const buildCardHtml = (shKey, label) => {
+        const raw = (ppMonth[shKey] && ppMonth[shKey][d]) || {};
+        const calc = dr[shKey];
+        const outVal = calc.output !== null ? calc.output : '';
+        const ccTgtVal = raw.target !== undefined
+          ? raw.target
+          : (defCcGroupTarget > 0 ? defCcGroupTarget : '');
+
         return `
-          <tr class="mp-modal-row" data-name="${C.escapeHtml(row.name.toLowerCase())}" data-display-name="${C.escapeHtml(row.name)}" data-section="WIRE COLLECT" data-shift="${C.escapeHtml(row.shift)}" data-nik="${C.escapeHtml(row.nik)}" data-row-idx="${ri}">
-            <td class="excel-meta sticky-col-name" title="${C.escapeHtml(row.name)}">${C.escapeHtml(row.name)}</td>
-            <td class="${ri === 0 ? 'is-paste-anchor' : ''}" style="width:180px;"><input type="number" step="any" class="excel-input excel-nav inp-out" data-col="out" data-col-idx="0" data-row="${ri}" data-nik="${C.escapeHtml(row.nik)}" data-name="${C.escapeHtml(row.name)}" value="${o !== undefined ? o : ''}" placeholder="0"></td>
-          </tr>
+          <div class="wc-daily-card mp-modal-row" data-wc-sh="${shKey}" data-nik="${shKey === 'A' ? 'WC_SHIFT_A' : 'WC_SHIFT_B'}" data-display-name="Wire Collect Shift ${shKey}" data-name="wire collect shift ${shKey.toLowerCase()}" data-section="WIRE COLLECT" data-shift="Shift ${shKey}">
+            <div class="wc-daily-card-head">
+              <span class="wc-daily-card-title">${label}</span>
+              <span class="wc-daily-card-pct" id="wcDailyPct_${shKey}">-</span>
+            </div>
+
+            <div class="field-col">
+              <label class="field-label" for="wcDailyOutput_${shKey}">Output Hari Ini (${isCcMode ? 'CC' : 'HKW'})</label>
+              <input type="number" step="any" min="0" id="wcDailyOutput_${shKey}" class="wc-daily-primary-input wc-daily-output inp-out" data-wc-sh="${shKey}" data-nik="${shKey === 'A' ? 'WC_SHIFT_A' : 'WC_SHIFT_B'}" data-name="Wire Collect Shift ${shKey}" value="${outVal}" placeholder="0">
+            </div>
+
+            ${isCcMode ? `
+              <div class="field-col" style="margin-top:8px;">
+                <label class="field-label" for="wcDailyTarget_${shKey}">Target CC ${label} (Opsional)</label>
+                <input type="number" step="any" min="0" id="wcDailyTarget_${shKey}" class="ctrl-input inp-wc-target" data-wc-sh="${shKey}" value="${ccTgtVal}" placeholder="${defCcGroupTarget > 0 ? fmtWcPpNum(defCcGroupTarget, 0) : 'Isi target CC'}">
+              </div>
+            ` : ''}
+
+            <div class="wc-daily-stats">
+              <div class="wc-daily-stat"><span>Target</span><strong id="wcDailyStatTarget_${shKey}">-</strong></div>
+              <div class="wc-daily-stat"><span>MP Line</span><strong id="wcDailyStatMpLine_${shKey}">-</strong></div>
+              <div class="wc-daily-stat"><span>Absent</span><strong id="wcDailyStatAbsent_${shKey}">-</strong></div>
+              <div class="wc-daily-stat"><span>Act MP</span><strong id="wcDailyStatActMp_${shKey}">-</strong></div>
+              <div class="wc-daily-stat" style="grid-column:span 2;"><span>Productivity (CCT/MH)</span><strong id="wcDailyStatProd_${shKey}">-</strong></div>
+            </div>
+          </div>
         `;
-      }).join('');
+      };
+
+      const rawATgt = ppMonth.A && ppMonth.A[d] && ppMonth.A[d].target !== undefined ? Number(ppMonth.A[d].target) : null;
+      const rawBTgt = ppMonth.B && ppMonth.B[d] && ppMonth.B[d].target !== undefined ? Number(ppMonth.B[d].target) : null;
+      const initCcTotal = (rawATgt !== null || rawBTgt !== null)
+        ? ((rawATgt || 0) + (rawBTgt || 0))
+        : (dayCfg.targetCc > 0 ? dayCfg.targetCc : '');
 
       container.innerHTML = `
-        <table class="excel-table">
-          <thead>
-            <tr>
-              <th class="text-left sticky-col-name">Unit Shift Wire Collect</th>
-              <th style="width:180px;" data-paste-col="0" title="Klik kolom ini untuk memilih baris pertama sebagai awal paste">Output (Pcs)</th>
-            </tr>
-          </thead>
-          <tbody>${wcRows}</tbody>
-        </table>
+        <div class="wc-daily-wrap">
+          ${isCcMode ? `
+            <div style="display:flex;align-items:end;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px 12px;border:1px solid #c7d2fe;background:#eef2ff;border-radius:8px;margin-bottom:12px;">
+              <div class="field-col" style="flex:1;min-width:200px;">
+                <label class="field-label" for="wcDailyCcTotalTarget">Target CC Total (Bagi 50:50 ke Group A &amp; B)</label>
+                <input type="number" step="100" min="0" id="wcDailyCcTotalTarget" class="ctrl-input" value="${initCcTotal}" placeholder="Isi total target CC lalu otomatis dibagi 2...">
+              </div>
+              <span style="font-size:11.5px;color:#4338ca;font-weight:600;padding-bottom:7px;">Target bisa disesuaikan per group di kartu bawah</span>
+            </div>
+          ` : ''}
+          <div class="wc-daily-grid">
+            ${buildCardHtml('A', 'GROUP A (Shift A)')}
+            ${buildCardHtml('B', 'GROUP B (Shift B)')}
+          </div>
+          <div class="wc-daily-total-bar">
+            <span style="font-weight:700;color:var(--text-primary);">Total &amp; Summary (${isCcMode ? 'CC' : 'HKW'})</span>
+            <div class="wc-daily-total-metrics">
+              <span>Plan PPC: <strong id="wcDailyPlanPpc">-</strong></span>
+              <span>Target: <strong id="wcDailyTotTarget">-</strong></span>
+              <span>Output: <strong id="wcDailyTotOut">-</strong></span>
+              <span>Achieve: <strong id="wcDailyTotPct">-</strong></span>
+              <span>Act MP: <strong id="wcDailyTotActMp">-</strong></span>
+              <span>CCT/MH: <strong id="wcDailyTotProd">-</strong></span>
+            </div>
+          </div>
+        </div>
       `;
-      C.bindExcelNavigation(container);
-      filterModalMpList();
-      updateDailyAchAnchorLabel();
+
+      const readDraftShift = (shKey) => {
+        const prev = (ppMonth[shKey] && ppMonth[shKey][d]) || {};
+        const obj = { ...prev, mode: isCcMode ? 'CC' : 'HKW' };
+        const outEl = document.getElementById(`wcDailyOutput_${shKey}`);
+        const outRaw = outEl ? outEl.value.trim() : '';
+        if (outRaw === '') delete obj.output;
+        else obj.output = parseWcPpNumber(outRaw);
+
+        if (isCcMode) {
+          const tgtEl = document.getElementById(`wcDailyTarget_${shKey}`);
+          const tgtRaw = tgtEl ? tgtEl.value.trim() : '';
+          if (tgtRaw === '') delete obj.target;
+          else obj.target = parseWcPpNumber(tgtRaw);
+        } else if (prev.mode === 'CC') {
+          delete obj.target;
+        }
+        return obj;
+      };
+
+      const updateWcDailyPreview = () => {
+        const draftPp = { A: { [d]: readDraftShift('A') }, B: { [d]: readDraftShift('B') }, SUMMARY: ppMonth.SUMMARY || {} };
+        const draftAch = { OUTPUT: {} };
+        const res = computeWcPpDay(y, m, d, draftPp, draftAch, attCounts);
+        ['A', 'B'].forEach(shKey => {
+          const blk = res[shKey];
+          const pctEl = document.getElementById(`wcDailyPct_${shKey}`);
+          if (pctEl) {
+            pctEl.textContent = blk.pct !== null ? `${blk.pct}%` : '-';
+            pctEl.classList.remove('ach-green', 'ach-orange', 'ach-red');
+            const pCls = getWcPpPctClass(blk.pct);
+            if (pCls) pctEl.classList.add(pCls);
+          }
+          const tEl = document.getElementById(`wcDailyStatTarget_${shKey}`);
+          if (tEl) {
+            const shownTarget = blk.target !== null ? blk.target : (isCcMode ? defCcGroupTarget : defHkwGroupTarget);
+            tEl.textContent = shownTarget > 0 ? fmtWcPpNum(shownTarget, 0) : '-';
+          }
+          const mlEl = document.getElementById(`wcDailyStatMpLine_${shKey}`);
+          if (mlEl) {
+            const att = (attCounts[shKey] && attCounts[shKey][d]) || { rosterCount: 0 };
+            const mlShown = blk.mpLine !== null ? blk.mpLine : (att.rosterCount > 0 ? att.rosterCount : null);
+            mlEl.textContent = mlShown !== null ? fmtWcPpNum(mlShown, 0) : '-';
+          }
+          const abEl = document.getElementById(`wcDailyStatAbsent_${shKey}`);
+          if (abEl) {
+            const att = (attCounts[shKey] && attCounts[shKey][d]) || { absentCount: 0, hasAttData: false };
+            const abShown = blk.absent !== null ? blk.absent : (att.hasAttData ? att.absentCount : null);
+            abEl.textContent = abShown !== null ? fmtWcPpNum(abShown, 0) : '-';
+          }
+          const amEl = document.getElementById(`wcDailyStatActMp_${shKey}`);
+          if (amEl) amEl.textContent = blk.actMp !== null ? fmtWcPpNum(blk.actMp, 0) : '-';
+          const prEl = document.getElementById(`wcDailyStatProd_${shKey}`);
+          if (prEl) prEl.textContent = blk.prodTotal !== null ? `${fmtWcPpNum(blk.prodTotal, 0)} Cct/MH` : '-';
+        });
+
+        const totPpc = document.getElementById('wcDailyPlanPpc');
+        if (totPpc) totPpc.textContent = res.S.planPpc !== null ? fmtWcPpNum(res.S.planPpc, 0) : fmtWcPpNum(dayCfg.planPpc, 0);
+        const totTgt = document.getElementById('wcDailyTotTarget');
+        if (totTgt) totTgt.textContent = res.T.target !== null ? fmtWcPpNum(res.T.target, 0) : '-';
+        const totOut = document.getElementById('wcDailyTotOut');
+        if (totOut) totOut.textContent = res.T.output !== null ? fmtWcPpNum(res.T.output, 0) : '-';
+        const totPct = document.getElementById('wcDailyTotPct');
+        if (totPct) totPct.textContent = res.S.pct !== null ? `${res.S.pct}%` : '-';
+        const totActMp = document.getElementById('wcDailyTotActMp');
+        if (totActMp) totActMp.textContent = res.T.actMp !== null ? fmtWcPpNum(res.T.actMp, 0) : '-';
+        const totProd = document.getElementById('wcDailyTotProd');
+        if (totProd) totProd.textContent = res.T.prodTotal !== null ? `${fmtWcPpNum(res.T.prodTotal, 0)} Cct/MH` : '-';
+      };
+
+      const ccTotalEl = document.getElementById('wcDailyCcTotalTarget');
+      if (ccTotalEl) {
+        ccTotalEl.addEventListener('input', () => {
+          const raw = ccTotalEl.value.trim();
+          const tA = document.getElementById('wcDailyTarget_A');
+          const tB = document.getElementById('wcDailyTarget_B');
+          if (raw === '') {
+            if (tA) tA.value = '';
+            if (tB) tB.value = '';
+          } else {
+            const total = Math.max(0, Number(raw) || 0);
+            const half = Math.round(total / 2);
+            if (tA) tA.value = String(half);
+            if (tB) tB.value = String(total - half);
+          }
+          updateWcDailyPreview();
+        });
+      }
+
+      container.querySelectorAll('input[type="number"]').forEach(inp => {
+        inp.addEventListener('input', updateWcDailyPreview);
+      });
+
+      const outA = document.getElementById('wcDailyOutput_A');
+      const outB = document.getElementById('wcDailyOutput_B');
+      if (outA) {
+        outA.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            if (outB) { outB.focus(); outB.select(); }
+          }
+        });
+      }
+      if (outB) {
+        outB.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            saveModalAchievements();
+          }
+        });
+      }
+
+      updateWcDailyPreview();
+      const anchorEl = document.getElementById('achDailyAnchorLabel');
+      if (anchorEl) anchorEl.textContent = 'Tekan Enter: Group A → Group B → Simpan otomatis.';
       return;
     }
 
@@ -2567,8 +4616,10 @@
       el.textContent = 'Klik sel/kolom awal lalu tekan Ctrl+V langsung di kolomnya.';
       return;
     }
-    const metNames = IS_WIRE_COLLECT ? ['Output'] : ['Output', 'WOS', 'Downtime'];
-    const metLabel = metNames[Math.min(metNames.length - 1, Math.max(0, activeInputAnchor.colIdx || 0))] || 'Output';
+    const metNames = IS_WIRE_COLLECT
+      ? ['Target', 'Output HKW', 'Output CC', 'MP Line', 'Absent', 'MP CC', 'Total MH']
+      : ['Output', 'WOS', 'Downtime'];
+    const metLabel = metNames[Math.min(metNames.length - 1, Math.max(0, activeInputAnchor.colIdx || 0))] || metNames[0];
     const mpName = row.dataset.displayName || row.dataset.nik || '-';
     el.innerHTML = `Sel awal: <strong>${C.escapeHtml(mpName)} · ${C.escapeHtml(metLabel)}</strong> · Tekan Ctrl+V langsung di kolom ini.`;
   }
@@ -2617,8 +4668,52 @@
       const nik = outInp.dataset.nik;
       const name = outInp.dataset.name;
       const out = outInp.value.trim();
-      const wos = IS_WIRE_COLLECT ? '' : (wosInp ? wosInp.value.trim() : '');
-      const dt = IS_WIRE_COLLECT ? '' : (dtInp ? dtInp.value.trim() : '');
+
+      if (IS_WIRE_COLLECT) {
+        const shKey = row.dataset.wcSh || (nik === 'WC_SHIFT_A' ? 'A' : 'B');
+        const ppMonth = getWcPpMonth(y, m);
+        if (!ppMonth[shKey]) ppMonth[shKey] = {};
+        const prevObj = ppMonth[shKey][d] || {};
+        const nextObj = { ...prevObj };
+        const modeTag = inputModeType === 'CC' ? 'CC' : 'HKW';
+        const outVal = out === '' ? null : parseWcPpNumber(out);
+
+        if (outVal === null) {
+          delete nextObj.output;
+          delete nextObj.hkw;
+          delete nextObj.cc;
+          delete nextObj.mode;
+        } else {
+          nextObj.output = outVal;
+          nextObj.mode = modeTag;
+          if (modeTag === 'CC') {
+            nextObj.cc = outVal;
+            delete nextObj.hkw;
+          } else {
+            nextObj.hkw = outVal;
+            delete nextObj.cc;
+          }
+        }
+
+        if (modeTag === 'CC') {
+          const tgtEl = row.querySelector('.inp-wc-target');
+          const tgtRaw = tgtEl ? tgtEl.value.trim() : '';
+          const tgtVal = tgtRaw === '' ? null : parseWcPpNumber(tgtRaw);
+          if (tgtVal === null) delete nextObj.target;
+          else nextObj.target = tgtVal;
+        } else if (prevObj.mode === 'CC') {
+          delete nextObj.target;
+        }
+
+        if (Object.keys(nextObj).length === 0) delete ppMonth[shKey][d];
+        else ppMonth[shKey][d] = nextObj;
+        saveWcPpMonth(y, m);
+        syncWcShiftOutputToAchievementStore(y, m, d);
+        return;
+      }
+
+      const wos = wosInp ? wosInp.value.trim() : '';
+      const dt = dtInp ? dtInp.value.trim() : '';
 
       if (out !== '' || wos !== '' || dt !== '') {
         setDayValues(nik, y, m, d, out, wos, dt, false);
@@ -2626,11 +4721,11 @@
         records.push({
           nik,
           name: (mp && mp.name) || name || '',
-          shift: IS_WIRE_COLLECT ? (nik === 'WC_SHIFT_A' ? 'Shift A' : 'Shift B') : ((mp && mp.shift) || shiftLabel || ''),
-          section: IS_WIRE_COLLECT ? 'WIRE COLLECT' : ((mp && mp.section) || '-'),
+          shift: (mp && mp.shift) || shiftLabel || '',
+          section: (mp && mp.section) || '-',
           output: out !== '' ? Number(out) : 0,
-          wos: IS_WIRE_COLLECT ? 0 : (wos !== '' ? Number(wos) : 0),
-          downtime: IS_WIRE_COLLECT ? 0 : (dt !== '' ? Number(dt) : 0)
+          wos: wos !== '' ? Number(wos) : 0,
+          downtime: dt !== '' ? Number(dt) : 0
         });
       }
     });
@@ -2645,14 +4740,21 @@
     }
 
     saveMonthData(y, m);
-    postAchievementBatch(y, m, d, shiftLabel, records);
+    if (IS_WIRE_COLLECT) {
+      const wcRecs = buildWcPpCloudRecordsForDay(y, m, d);
+      if (wcRecs.length > 0) postAchievementBatch(y, m, d, 'PER_SHIFT', wcRecs);
+    } else {
+      postAchievementBatch(y, m, d, shiftLabel, records);
+    }
     notifyParent({
       type: 'achievementUpdated',
       sourceModule: 'ach',
       line: ACTIVE_LINE,
       year: y,
       month: m,
-      achievementStore: getMonthData(y, m)
+      achievementStore: IS_WIRE_COLLECT
+        ? { ...getMonthData(y, m), WC_PP_META: getWcPpMonth(y, m) }
+        : getMonthData(y, m)
     });
 
     if (y === currentYear && m === currentMonth) {
@@ -2664,11 +4766,13 @@
     closeInputModal();
     C.showToast(`Achievement tanggal ${C.formatDisplayDate(dateVal)} berhasil disimpan.`);
 
-    // Buka modal Export Gambar otomatis menggunakan tanggal yang baru disimpan & shift terpilih
-    const exportShift = (!IS_WIRE_COLLECT && inputModeType !== 'CC')
-      ? ((document.getElementById('modalShift') && document.getElementById('modalShift').value) || currentShift || 'ALL')
-      : (currentShift || 'ALL');
-    openExportImgModal({ dateStr: dateVal, shift: exportShift });
+    // Buka modal Export Gambar otomatis hanya untuk line non-Wire Collect
+    if (!IS_WIRE_COLLECT) {
+      const exportShift = (inputModeType !== 'CC')
+        ? ((document.getElementById('modalShift') && document.getElementById('modalShift').value) || currentShift || 'ALL')
+        : (currentShift || 'ALL');
+      openExportImgModal({ dateStr: dateVal, shift: exportShift });
+    }
   }
 
   /* ================= EXCEL RAW CLIPBOARD & AUTO-PARSE ENGINE ================= */
@@ -3331,8 +5435,20 @@
       return;
     }
 
-    const availableMetrics = IS_WIRE_COLLECT ? ['OUTPUT'] : ['OUTPUT', 'WOS', 'DOWNTIME'];
-    const metricInputClass = { OUTPUT: '.inp-out', WOS: '.inp-wos', DOWNTIME: '.inp-dt' };
+    const availableMetrics = IS_WIRE_COLLECT
+      ? ['WC_TARGET', 'OUTPUT', 'WC_CC', 'WC_MPLINE', 'WC_ABSENT', 'WC_MPCC', 'WC_MH']
+      : ['OUTPUT', 'WOS', 'DOWNTIME'];
+    const metricInputClass = {
+      WC_TARGET: '.inp-wc-target',
+      OUTPUT: '.inp-out',
+      WC_CC: '.inp-wc-cc',
+      WC_MPLINE: '.inp-wc-mpline',
+      WC_ABSENT: '.inp-wc-absent',
+      WC_MPCC: '.inp-wc-mpcc',
+      WC_MH: '.inp-wc-mh',
+      WOS: '.inp-wos',
+      DOWNTIME: '.inp-dt'
+    };
     const startColIdx = parsed.hasIdentifierCol ? 0 : Math.min(availableMetrics.length - 1, Math.max(0, activeInputAnchor.colIdx || 0));
 
     // Jika paste horizontal ke kanan melebihi sisa kolom metrik harian (mis. beberapa tanggal sekaligus atau Wire Collect >=2 kolom),
@@ -3725,6 +5841,10 @@
 
   /* ================= MULTI-DAY BULK EDIT (EXCEL TABLE) ================= */
   function openBulkEditModal() {
+    if (IS_WIRE_COLLECT) {
+      enterWcPpEditMode();
+      return;
+    }
     const today = new Date();
     const maxDay = new Date(currentYear, currentMonth, 0).getDate();
     const endDay = Math.min(maxDay, today.getDate());
@@ -3799,7 +5919,25 @@
       currentBulkMps = [];
       currentBulkMetrics = [];
       if (saveBtn) saveBtn.disabled = true;
-      wrap.innerHTML = `<div class="empty-state" style="padding:36px;"><div class="empty-state-title">Pilih Shift Terlebih Dahulu</div><div class="empty-state-desc">Filter tabel utama masih All Shift. Silakan pilih Shift di atas untuk menampilkan daftar manpower.</div></div>`;
+      wrap.innerHTML = `<div class="empty-state" style="padding:36px;">
+        <div class="empty-state-title">Pilih Shift Terlebih Dahulu</div>
+        <div class="empty-state-desc">Filter tabel utama masih All Shift. Klik salah satu shift di bawah untuk langsung menampilkan daftar manpower.</div>
+        <div class="quick-shift-picker" role="group" aria-label="Pilih Shift Cepat">
+          <button type="button" class="quick-shift-btn" data-quick-bulk-shift="Shift A">A</button>
+          <button type="button" class="quick-shift-btn" data-quick-bulk-shift="Shift B">B</button>
+          <button type="button" class="quick-shift-btn" data-quick-bulk-shift="Non-shift">NS</button>
+          <button type="button" class="quick-shift-btn is-all" data-quick-bulk-shift="ALL">All Shift</button>
+        </div>
+      </div>`;
+      wrap.querySelectorAll('[data-quick-bulk-shift]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const sel = document.getElementById('bulkShiftFilter');
+          if (sel) {
+            sel.value = btn.dataset.quickBulkShift || '';
+            renderBulkEditTable();
+          }
+        });
+      });
       updateBulkAchAnchorLabel();
       return;
     }
@@ -3908,6 +6046,30 @@
         data[metric][nik][d] = Number(raw);
         if (data.STATUS[nik]) delete data.STATUS[nik][d];
       }
+      if (IS_WIRE_COLLECT && metric === 'OUTPUT' && (nik === 'WC_SHIFT_A' || nik === 'WC_SHIFT_B')) {
+        const shKey = nik === 'WC_SHIFT_A' ? 'A' : 'B';
+        const ppMonth = getWcPpMonth(y, m);
+        if (!ppMonth[shKey]) ppMonth[shKey] = {};
+        if (!ppMonth[shKey][d]) ppMonth[shKey][d] = {};
+        if (raw === '') {
+          delete ppMonth[shKey][d].output;
+          delete ppMonth[shKey][d].hkw;
+          delete ppMonth[shKey][d].cc;
+          delete ppMonth[shKey][d].mode;
+          if (Object.keys(ppMonth[shKey][d]).length === 0) delete ppMonth[shKey][d];
+        } else {
+          const valNum = Number(raw);
+          ppMonth[shKey][d].output = valNum;
+          if (ppMonth[shKey][d].mode === 'CC') {
+            ppMonth[shKey][d].cc = valNum;
+            delete ppMonth[shKey][d].hkw;
+          } else {
+            ppMonth[shKey][d].hkw = valNum;
+            delete ppMonth[shKey][d].cc;
+          }
+        }
+        saveWcPpMonth(y, m);
+      }
       touchedMonths.add(`${y}_${m}`);
 
       const gk = `${iso}|${nik}`;
@@ -3962,6 +6124,75 @@
   function renderDashboardCharts() {
     const daysInMonth = new Date(currentYear, currentMonth, 0).getDate();
     const labels = Array.from({ length: daysInMonth }, (_, i) => `${i + 1}`);
+
+    if (IS_WIRE_COLLECT) {
+      const ppMonth = getWcPpMonth(currentYear, currentMonth);
+      const achMonth = getMonthData(currentYear, currentMonth);
+      const attCounts = getWcAttendanceCounts(currentYear, currentMonth);
+      const defaults = getWcPpDefaults();
+      const dayResults = [];
+      const dailyOut = [];
+      const dailyTarget = [];
+      const dailyProd = [];
+      let cntGreen = 0, cntOrange = 0, cntRed = 0;
+
+      for (let d = 1; d <= daysInMonth; d++) {
+        const dr = computeWcPpDay(currentYear, currentMonth, d, ppMonth, achMonth, attCounts, defaults);
+        dayResults.push(dr);
+        const grp = currentShift === 'Shift A' ? dr.A : (currentShift === 'Shift B' ? dr.B : dr.T);
+        dailyOut.push(grp.output || 0);
+        dailyTarget.push(grp.target || 0);
+        dailyProd.push(grp.prodTotalDec !== undefined && grp.prodTotalDec !== null ? grp.prodTotalDec : (grp.prodTotal || 0));
+        if (grp.pct !== null) {
+          if (grp.pct >= 91) cntGreen++;
+          else if (grp.pct >= 71) cntOrange++;
+          else cntRed++;
+        }
+      }
+
+      const monthSum = computeWcPpMonthSummary(dayResults);
+      const activeSum = currentShift === 'Shift A' ? monthSum.A : (currentShift === 'Shift B' ? monthSum.B : monthSum.T);
+      document.getElementById('kpiTotalOutput').textContent = (activeSum.output || 0).toLocaleString();
+      document.getElementById('kpiTotalWos').textContent = (activeSum.target || 0).toLocaleString();
+      document.getElementById('kpiEffRatio').textContent = activeSum.pct !== null ? `${activeSum.pct}%` : '0%';
+      document.getElementById('kpiTotalDowntime').textContent = activeSum.prodTotal !== null ? `${activeSum.prodTotal} Cct/MH` : '-';
+
+      C.renderGroupedBarChart(document.getElementById('chartOutputWos'), {
+        labels,
+        series: [
+          { label: 'Output Aktual', data: dailyOut, color: '#2563eb' },
+          { label: 'Target PP', data: dailyTarget, color: '#94a3b8' }
+        ]
+      });
+
+      C.renderDonutChart(document.getElementById('chartTargetDist'), {
+        items: [
+          { label: '≥ 91% Target (Hijau)', value: cntGreen, color: '#16a34a' },
+          { label: '71–90% Target (Oranye)', value: cntOrange, color: '#ea580c' },
+          { label: '≤ 70% Target (Merah)', value: cntRed, color: '#dc2626' }
+        ]
+      });
+
+      C.renderLineChart(document.getElementById('chartDowntime'), {
+        labels,
+        yUnit: ' Cct/MH',
+        series: [
+          { label: 'Productivity (Cct/MH)', data: dailyProd, color: '#0f766e', fill: '#5eead4' }
+        ]
+      });
+
+      const groupRanking = [
+        { label: `GROUP A (Shift A) — ${monthSum.A.pct !== null ? `${monthSum.A.pct}%` : '-'}`, value: monthSum.A.output || 0, color: '#2563eb' },
+        { label: `GROUP B (Shift B) — ${monthSum.B.pct !== null ? `${monthSum.B.pct}%` : '-'}`, value: monthSum.B.output || 0, color: '#4f46e5' }
+      ].sort((a, b) => b.value - a.value);
+
+      C.renderHorizontalBarChart(document.getElementById('chartTopPerformers'), {
+        items: groupRanking,
+        unit: ' pcs'
+      });
+      return;
+    }
+
     const mpList = getActiveManpower();
 
     let sumOut = 0, sumWos = 0, sumDt = 0;
@@ -3971,9 +6202,10 @@
     let cntGreen = 0, cntOrange = 0, cntRed = 0;
 
     mpList.forEach(mp => {
-      const eff = getEffectiveTargetForMp(mp);
       for (let d = 1; d <= daysInMonth; d++) {
         if (isDayLibur(mp, currentYear, currentMonth, d)) continue;
+        const dayIso = `${currentYear}-${C.pad2(currentMonth)}-${C.pad2(d)}`;
+        const eff = getEffectiveTargetForMp(mp, dayIso);
         const o = getMetricVal('OUTPUT', mp, currentYear, currentMonth, d);
         const w = getMetricVal('WOS', mp, currentYear, currentMonth, d);
         const dt = getMetricVal('DOWNTIME', mp, currentYear, currentMonth, d);
@@ -3995,18 +6227,16 @@
 
     const effRatio = sumWos > 0 ? Math.round((sumOut / sumWos) * 100) : 0;
     document.getElementById('kpiTotalOutput').textContent = sumOut.toLocaleString();
-    document.getElementById('kpiTotalWos').textContent = IS_WIRE_COLLECT ? '-' : sumWos.toLocaleString();
-    document.getElementById('kpiEffRatio').textContent = IS_WIRE_COLLECT ? 'Per Shift' : `${effRatio}%`;
-    document.getElementById('kpiTotalDowntime').textContent = IS_WIRE_COLLECT ? '-' : sumDt.toLocaleString();
+    document.getElementById('kpiTotalWos').textContent = sumWos.toLocaleString();
+    document.getElementById('kpiEffRatio').textContent = `${effRatio}%`;
+    document.getElementById('kpiTotalDowntime').textContent = sumDt.toLocaleString();
 
     C.renderGroupedBarChart(document.getElementById('chartOutputWos'), {
       labels,
-      series: IS_WIRE_COLLECT
-        ? [{ label: 'Output Wire Collect (Pcs)', data: dailyOut, color: '#2563eb' }]
-        : [
-            { label: 'Output (Pcs)', data: dailyOut, color: '#2563eb' },
-            { label: 'WOS (Qty)', data: dailyWos, color: '#6366f1' }
-          ]
+      series: [
+        { label: 'Output (Pcs)', data: dailyOut, color: '#2563eb' },
+        { label: 'WOS (Qty)', data: dailyWos, color: '#6366f1' }
+      ]
     });
 
     C.renderDonutChart(document.getElementById('chartTargetDist'), {
@@ -4019,10 +6249,8 @@
 
     C.renderLineChart(document.getElementById('chartDowntime'), {
       labels,
-      yUnit: IS_WIRE_COLLECT ? ' pcs' : 'm',
-      series: IS_WIRE_COLLECT
-        ? [{ label: 'Tren Output Harian', data: dailyOut, color: '#2563eb', fill: '#93c5fd' }]
-        : [{ label: 'Downtime', data: dailyDt, color: '#dc2626', fill: '#f43f5e' }]
+      yUnit: 'm',
+      series: [{ label: 'Downtime', data: dailyDt, color: '#dc2626', fill: '#f43f5e' }]
     });
 
     const ranking = mpList.map(mp => {
@@ -4042,8 +6270,8 @@
 
   /* ================= DOSSIER MP & INDIVIDUAL MODAL ================= */
   function collectMpAchievementRange(mp, startDate, endDate) {
-    let sOut = 0, sWos = 0, sDt = 0, workDays = 0;
-    const eff = getEffectiveTargetForMp(mp);
+    let sOut = 0, sWos = 0, sDt = 0, workDays = 0, sumEffTargetOut = 0;
+    const effLatest = getEffectiveTargetForMp(mp, endDate);
     const dailyLogs = [];
 
     const cur = new Date(startDate);
@@ -4056,7 +6284,9 @@
         const w = getMetricVal('WOS', mp, y, m, d);
         const dt = getMetricVal('DOWNTIME', mp, y, m, d);
         if (o !== undefined || w !== undefined || dt !== undefined) {
+          const dayEff = getEffectiveTargetForMp(mp, cur);
           workDays++;
+          sumEffTargetOut += dayEff.effOutput;
           if (o !== undefined) sOut += Number(o);
           if (w !== undefined) sWos += Number(w);
           if (dt !== undefined) sDt += Number(dt);
@@ -4066,8 +6296,8 @@
             output: o !== undefined ? Number(o) : 0,
             wos: w !== undefined ? Number(w) : 0,
             dt: dt !== undefined ? Number(dt) : 0,
-            outPct: (o !== undefined && eff.effOutput > 0) ? Math.round((Number(o) / eff.effOutput) * 100) : null,
-            wosPct: (w !== undefined && eff.effWos > 0) ? Math.round((Number(w) / eff.effWos) * 100) : null
+            outPct: (o !== undefined && dayEff.effOutput > 0) ? Math.round((Number(o) / dayEff.effOutput) * 100) : null,
+            wosPct: (w !== undefined && dayEff.effWos > 0) ? Math.round((Number(w) / dayEff.effWos) * 100) : null
           });
         }
       }
@@ -4075,8 +6305,8 @@
     }
 
     const ratio = sWos > 0 ? Math.round((sOut / sWos) * 100) : 0;
-    const targetPct = (workDays > 0 && eff.effOutput > 0) ? Math.round((sOut / (eff.effOutput * workDays)) * 100) : null;
-    return { sOut, sWos, sDt, workDays, ratio, targetPct, eff, dailyLogs };
+    const targetPct = sumEffTargetOut > 0 ? Math.round((sOut / sumEffTargetOut) * 100) : null;
+    return { sOut, sWos, sDt, workDays, ratio, targetPct, eff: effLatest, dailyLogs };
   }
 
   function renderDossierTable() {
@@ -4419,9 +6649,58 @@
 
   function exportGridCsv() {
     const daysInMonth = new Date(currentYear, currentMonth, 0).getDate();
-    const mpList = getActiveManpower();
     const csv = [];
-    const effectiveMetric = IS_WIRE_COLLECT ? 'OUTPUT' : currentMetric;
+
+    if (IS_WIRE_COLLECT) {
+      const ppMonth = getWcPpMonth(currentYear, currentMonth);
+      const achMonth = getMonthData(currentYear, currentMonth);
+      const attCounts = getWcAttendanceCounts(currentYear, currentMonth);
+      const defaults = getWcPpDefaults();
+      const dayResults = [];
+      for (let d = 1; d <= daysInMonth; d++) {
+        dayResults[d] = computeWcPpDay(currentYear, currentMonth, d, ppMonth, achMonth, attCounts, defaults);
+      }
+      const monthSum = computeWcPpMonthSummary(dayResults.slice(1));
+      const nowStr = C.formatDisplayDate(C.toISODate(new Date()));
+
+      csv.push(`"MONITORING PRODUKSI PP — WIRE COLLECT (${C.MONTH_LABELS[currentMonth - 1]} ${currentYear})"`);
+      csv.push(`"Update :","${nowStr}"`);
+      const header = ['SHIFTING', 'ITEMS', 'SUB ITEM'];
+      for (let d = 1; d <= daysInMonth; d++) header.push(String(d));
+      header.push('TOTAL / AVG');
+      csv.push(header.join(','));
+
+      let lastBlock = '';
+      let lastCatKey = '';
+      WC_PP_ROW_DEFS.forEach(row => {
+        const [blk, field] = row.key.split('.');
+        const showBlock = row.block !== lastBlock ? row.blockLabel : '';
+        const catKey = `${row.block}|${row.cat}`;
+        const showCat = catKey !== lastCatKey ? row.cat : '';
+        lastBlock = row.block;
+        lastCatKey = catKey;
+
+        const line = [`"${showBlock}"`, `"${showCat}"`, `"${row.sub}"`];
+        for (let d = 1; d <= daysInMonth; d++) {
+          const val = readWcPpCellValue(dayResults[d], row.key);
+          if (val === null || val === undefined) line.push('');
+          else if (row.isPct) line.push(`${val}%`);
+          else line.push(String(val));
+        }
+        const sVal = monthSum[blk] ? monthSum[blk][field] : null;
+        if (sVal === null || sVal === undefined) line.push('');
+        else if (row.isPct) line.push(`${sVal}%`);
+        else line.push(String(sVal));
+        csv.push(line.join(','));
+      });
+
+      const blob = new Blob([`\uFEFF${csv.join('\n')}`], { type: 'text/csv;charset=utf-8;' });
+      C.downloadBlob(blob, `MONITORING_PRODUKSI_PP_WIRE_COLLECT_${currentYear}_${C.pad2(currentMonth)}.csv`);
+      return;
+    }
+
+    const mpList = getActiveManpower();
+    const effectiveMetric = currentMetric;
 
     if (effectiveMetric === 'ALL') {
       const h = ['NO', 'NIK', 'NAMA MANPOWER', 'SECTION', 'SHIFT'];
@@ -4443,17 +6722,13 @@
         csv.push(row.join(','));
       });
     } else {
-      const h = IS_WIRE_COLLECT
-        ? ['NO', 'UNIT SHIFT', 'SHIFT']
-        : ['NO', 'NIK', 'NAMA MANPOWER', 'SECTION', 'SHIFT'];
+      const h = ['NO', 'NIK', 'NAMA MANPOWER', 'SECTION', 'SHIFT'];
       for (let d = 1; d <= daysInMonth; d++) h.push(`Tgl ${d}`);
-      h.push(IS_WIRE_COLLECT ? 'TOTAL OUTPUT' : 'TOTAL');
+      h.push('TOTAL');
       csv.push(h.join(','));
 
       mpList.forEach((mp, i) => {
-        const row = IS_WIRE_COLLECT
-          ? [i + 1, `"${mp.name}"`, `"${mp.shift}"`]
-          : [i + 1, `="${mp.nik}"`, `"${mp.name}"`, `"${mp.section || '-'}"`, `"${mp.shift}"`];
+        const row = [i + 1, `="${mp.nik}"`, `"${mp.name}"`, `"${mp.section || '-'}"`, `"${mp.shift}"`];
         let s = 0;
         for (let d = 1; d <= daysInMonth; d++) {
           const v = getMetricVal(effectiveMetric, mp, currentYear, currentMonth, d) || 0;
@@ -4492,11 +6767,22 @@
     const daysInCur = new Date(currentYear, currentMonth, 0).getDate();
     const isSameMonth = today.getFullYear() === currentYear && (today.getMonth() + 1) === currentMonth;
     const activeMps = IS_WIRE_COLLECT ? WC_SHIFT_ROWS : lineManpowerList;
+    const ppMonth = IS_WIRE_COLLECT ? getWcPpMonth(currentYear, currentMonth) : null;
 
-    const dayHasOutput = (d) => activeMps.some(mp => {
-      const v = getMetricVal('OUTPUT', mp, currentYear, currentMonth, d);
-      return v !== undefined && v !== '' && Number(v) > 0;
-    });
+    const dayHasOutput = (d) => {
+      if (IS_WIRE_COLLECT && ppMonth) {
+        const aRaw = ppMonth.A && ppMonth.A[d];
+        const bRaw = ppMonth.B && ppMonth.B[d];
+        if ((aRaw && ((aRaw.output !== undefined && Number(aRaw.output) > 0) || (aRaw.hkw !== undefined && Number(aRaw.hkw) > 0) || (aRaw.cc !== undefined && Number(aRaw.cc) > 0)))
+          || (bRaw && ((bRaw.output !== undefined && Number(bRaw.output) > 0) || (bRaw.hkw !== undefined && Number(bRaw.hkw) > 0) || (bRaw.cc !== undefined && Number(bRaw.cc) > 0)))) {
+          return true;
+        }
+      }
+      return activeMps.some(mp => {
+        const v = getMetricVal('OUTPUT', mp, currentYear, currentMonth, d);
+        return v !== undefined && v !== '' && Number(v) > 0;
+      });
+    };
 
     if (isSameMonth && dayHasOutput(today.getDate())) {
       return `${currentYear}-${C.pad2(currentMonth)}-${C.pad2(today.getDate())}`;
@@ -4614,7 +6900,8 @@
       const dtVal = hasDt ? Number(rawDt) : 0;
 
       const dayAttStatus = IS_WIRE_COLLECT ? 'H' : C.getAttendanceStatusForMp(ACTIVE_LINE, mp, y, m, d);
-      const tgt = getEffectiveTargetForMp(mp);
+      const dayIso = `${y}-${C.pad2(m)}-${C.pad2(d)}`;
+      const tgt = getEffectiveTargetForMp(mp, dayIso);
       const effOutput = tgt && tgt.effOutput > 0 ? tgt.effOutput : 0;
       const effWos = tgt && tgt.effWos > 0 ? tgt.effWos : 0;
 
@@ -4981,8 +7268,480 @@
     return panelH;
   }
 
+  function buildWcDailyOutputExportData(y, m, d, shiftFilter) {
+    const daysInMonth = new Date(y, m, 0).getDate();
+    const ppMonth = getWcPpMonth(y, m);
+    const achMonth = getMonthData(y, m);
+    const attCounts = getWcAttendanceCounts(y, m);
+    const defaults = getWcPpDefaults();
+
+    const dayResults = [];
+    for (let day = 1; day <= daysInMonth; day++) {
+      dayResults[day] = computeWcPpDay(y, m, day, ppMonth, achMonth, attCounts, defaults);
+    }
+    const monthSum = computeWcPpMonthSummary(dayResults.slice(1));
+    const dayCalc = dayResults[d] || computeWcPpDay(y, m, d, ppMonth, achMonth, attCounts, defaults);
+
+    const visibleRows = WC_PP_ROW_DEFS.filter(row => {
+      if (shiftFilter === 'Shift A') return row.block === 'A';
+      if (shiftFilter === 'Shift B') return row.block === 'B';
+      return true;
+    });
+
+    const focusKey = shiftFilter === 'Shift A' ? 'A' : (shiftFilter === 'Shift B' ? 'B' : 'T');
+    const focusDay = dayCalc[focusKey] || {};
+    const focusMonth = monthSum[focusKey] || {};
+    const modeLabel = shiftFilter === 'Shift A'
+      ? (dayCalc.A?.mode || 'HKW')
+      : (shiftFilter === 'Shift B' ? (dayCalc.B?.mode || 'HKW') : (dayCalc.dayMode || 'HKW'));
+
+    return {
+      y,
+      m,
+      d,
+      shiftFilter,
+      focusKey,
+      dayCalc,
+      monthSum,
+      visibleRows,
+      focusDay,
+      focusMonth,
+      modeLabel
+    };
+  }
+
+  function renderWcDailyOutputCanvas(canvas, state) {
+    if (!canvas || !state) return;
+    const [y, m, d] = (state.dateStr || '').split('-').map(Number);
+    const wc = state.wcData || buildWcDailyOutputExportData(y, m, d, state.shift || 'ALL');
+    const visibleRows = wc.visibleRows || [];
+    const dayCalc = wc.dayCalc;
+    const monthSum = wc.monthSum;
+    const focusDay = wc.focusDay || {};
+    const focusMonth = wc.focusMonth || {};
+
+    state.resolvedOrientation = 'vertical';
+    const canvasW = EXPORT_IMG_PORTRAIT_W; // 1080
+    const padX = 36;
+    const usableW = canvasW - padX * 2;
+    const fontSans = 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+    const fontMono = '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+    const dateLabel = (y && m && d) ? formatIndoLongDate(y, m, d) : '-';
+    const shiftLabel = state.shift === 'Shift A'
+      ? 'GROUP A (SHIFT A)'
+      : (state.shift === 'Shift B' ? 'GROUP B (SHIFT B)' : 'SEMUA GROUP (A + B + SUMMARY)');
+
+    const headerH = 228;
+    const kpiY = headerH + 20;
+    const kpiH = 118;
+    const tblY = kpiY + kpiH + 20;
+    const theadH = 52;
+    const rowH = visibleRows.length > 16 ? 44 : 52;
+    const actualTableH = theadH + Math.max(visibleRows.length, 1) * rowH;
+    const footerH = 92;
+    const totalH = tblY + actualTableH + footerH;
+
+    canvas.width = canvasW;
+    canvas.height = totalH;
+    state.canvasWidth = canvasW;
+    state.canvasHeight = totalH;
+    canvas.style.width = 'min(100%, 500px)';
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    // 1. Base background
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(0, 0, canvasW, totalH);
+
+    // 2. Top Header Banner
+    const hdrGrad = ctx.createLinearGradient(0, 0, canvasW, headerH);
+    hdrGrad.addColorStop(0, '#0f172a');
+    hdrGrad.addColorStop(1, '#1e293b');
+    ctx.fillStyle = hdrGrad;
+    ctx.fillRect(0, 0, canvasW, headerH);
+
+    const accGrad = ctx.createLinearGradient(0, 0, canvasW, 0);
+    accGrad.addColorStop(0, '#2563eb');
+    accGrad.addColorStop(0.5, '#10b981');
+    accGrad.addColorStop(1, '#8b5cf6');
+    ctx.fillStyle = accGrad;
+    ctx.fillRect(0, 0, canvasW, 9);
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(59, 130, 246, 0.11)';
+    ctx.beginPath();
+    ctx.arc(canvasW - 90, 56, 135, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(16, 185, 129, 0.09)';
+    ctx.beginPath();
+    ctx.arc(canvasW - 210, 175, 92, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // Header Eyebrow + Title + Date
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.font = `700 16px ${fontSans}`;
+    ctx.fillStyle = '#93c5fd';
+    ctx.fillText(`MONITORING PRODUKSI PP  •  LINE ${ACTIVE_LINE.toUpperCase()}`, padX, 34);
+
+    ctx.font = `800 38px ${fontSans}`;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText('Achievement Wire Collect Harian', padX, 64);
+
+    ctx.font = `600 21px ${fontSans}`;
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillText(dateLabel, padX, 118);
+
+    // Header Meta Badges Row
+    const badges = [
+      { text: shiftLabel, bg: 'rgba(37, 99, 235, 0.25)', border: 'rgba(147, 197, 253, 0.45)', fg: '#e0f2fe' },
+      { text: `MODE: ${wc.modeLabel}`, bg: wc.modeLabel === 'CC' ? 'rgba(139, 92, 246, 0.28)' : 'rgba(16, 185, 129, 0.25)', border: wc.modeLabel === 'CC' ? 'rgba(196, 181, 253, 0.5)' : 'rgba(110, 231, 183, 0.45)', fg: '#f8fafc' },
+      { text: `JAM KERJA: ${dayCalc.dayHours} JAM${dayCalc.weekend ? ' (WEEKEND)' : ''}`, bg: 'rgba(255, 255, 255, 0.10)', border: 'rgba(203, 213, 225, 0.28)', fg: '#e2e8f0' }
+    ];
+    let bx = padX;
+    const by = 164;
+    ctx.font = `700 14px ${fontSans}`;
+    badges.forEach(b => {
+      const tw = ctx.measureText(b.text).width;
+      const bw = tw + 26;
+      const bh = 34;
+      drawRoundedRectPath(ctx, bx, by, bw, bh, 8);
+      ctx.fillStyle = b.bg;
+      ctx.fill();
+      ctx.strokeStyle = b.border;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.fillStyle = b.fg;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(b.text, bx + 13, by + bh / 2);
+      bx += bw + 10;
+    });
+
+    // 3. 4 KPI Summary Cards
+    const pctVal = state.shift === 'ALL' ? (dayCalc.S?.pct ?? focusDay.pct) : focusDay.pct;
+    const pctTone = getStatusToneByPct(pctVal);
+    const pctColor = pctTone ? pctTone.text : '#475569';
+    const pctBar = pctVal === null || pctVal === undefined ? '#94a3b8' : (pctVal >= 91 ? '#16a34a' : (pctVal >= 71 ? '#f59e0b' : '#dc2626'));
+    const prodDayVal = (wc.focusKey === 'T' && dayCalc.T.prodTotalDec !== null) ? dayCalc.T.prodTotalDec : focusDay.prodTotal;
+    const prodMonthVal = focusMonth.prodTotal;
+
+    const kpis = [
+      {
+        label: 'OUTPUT HARIAN',
+        value: focusDay.output !== null && focusDay.output !== undefined ? fmtWcPpNum(focusDay.output, 0) : '-',
+        sub: focusDay.target !== null && focusDay.target !== undefined ? `Target: ${fmtWcPpNum(focusDay.target, 0)} Cct` : 'Target: -',
+        color: '#1d4ed8',
+        bar: '#2563eb'
+      },
+      {
+        label: state.shift === 'ALL' ? 'ACHIEVEMENT SUMMARY' : 'ACHIEVEMENT',
+        value: pctVal !== null && pctVal !== undefined ? `${pctVal}%` : '-',
+        sub: state.shift === 'ALL'
+          ? (dayCalc.S?.planPpc !== null && dayCalc.S?.planPpc !== undefined ? `Plan PPC: ${fmtWcPpNum(dayCalc.S.planPpc, 0)}` : `MTD: ${monthSum.S?.pct !== null && monthSum.S?.pct !== undefined ? `${monthSum.S.pct}%` : '-'}`)
+          : `Bulan ini: ${focusMonth.pct !== null && focusMonth.pct !== undefined ? `${focusMonth.pct}%` : '-'}`,
+        color: pctColor,
+        bar: pctBar
+      },
+      {
+        label: 'ACTUAL MP',
+        value: (focusDay.actMp !== null && focusDay.actMp !== undefined)
+          ? `${fmtWcPpNum(focusDay.actMp, 0)}${focusDay.mpLine !== null && focusDay.mpLine !== undefined ? ` / ${fmtWcPpNum(focusDay.mpLine, 0)}` : ''}`
+          : '-',
+        sub: `Absent: ${focusDay.absent !== null && focusDay.absent !== undefined ? `${fmtWcPpNum(focusDay.absent, 0)} MP` : '-'}`,
+        color: '#047857',
+        bar: '#10b981'
+      },
+      {
+        label: 'PRODUCTIVITY',
+        value: prodDayVal !== null && prodDayVal !== undefined ? `${fmtWcPpNum(prodDayVal, wc.focusKey === 'T' ? 1 : 0)}` : '-',
+        sub: `Cct/MH · Bln: ${prodMonthVal !== null && prodMonthVal !== undefined ? fmtWcPpNum(prodMonthVal, wc.focusKey === 'T' ? 1 : 0) : '-'}`,
+        color: '#6d28d9',
+        bar: '#7c3aed'
+      }
+    ];
+
+    const kpiGap = 14;
+    const kpiW = (usableW - kpiGap * 3) / 4;
+    kpis.forEach((k, idx) => {
+      const kx = padX + idx * (kpiW + kpiGap);
+      drawRoundedRectPath(ctx, kx, kpiY, kpiW, kpiH, 14);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      ctx.save();
+      drawRoundedRectPath(ctx, kx, kpiY, kpiW, kpiH, 14);
+      ctx.clip();
+      ctx.fillStyle = k.bar;
+      ctx.fillRect(kx, kpiY, kpiW, 5);
+      ctx.restore();
+
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.font = `700 13px ${fontSans}`;
+      ctx.fillStyle = '#64748b';
+      ctx.fillText(k.label, kx + 16, kpiY + 18);
+
+      ctx.font = `800 30px ${fontMono}`;
+      ctx.fillStyle = k.color;
+      ctx.fillText(k.value, kx + 16, kpiY + 42);
+
+      ctx.font = `600 13px ${fontSans}`;
+      ctx.fillStyle = '#475569';
+      ctx.fillText(k.sub, kx + 16, kpiY + 86);
+    });
+
+    // 4. Main Wire Collect PP Data Table (mirrors the Achievement table exact rows & backdrops)
+    const blockTheme = {
+      A: { labelBg: '#e8f2ff', labelFg: '#1e40af', labelAccent: '#93c5fd', rowBg: '#f5f9ff', calcBg: '#eaf3ff', sumBg: '#ecf4ff' },
+      B: { labelBg: '#e6f7ef', labelFg: '#065f46', labelAccent: '#6ee7b7', rowBg: '#f3fbf7', calcBg: '#e6f6ee', sumBg: '#e8f7f0' },
+      T: { labelBg: '#fef3c7', labelFg: '#92400e', labelAccent: '#fcd34d', rowBg: '#fffbeb', calcBg: '#fef5d4', sumBg: '#fef5d4' },
+      S: { labelBg: '#ede9fe', labelFg: '#5b21b6', labelAccent: '#c4b5fd', rowBg: '#f7f5ff', calcBg: '#efeafd', sumBg: '#efeafd' }
+    };
+
+    drawRoundedRectPath(ctx, padX, tblY, usableW, actualTableH, 16);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.save();
+    drawRoundedRectPath(ctx, padX, tblY, usableW, actualTableH, 16);
+    ctx.clip();
+
+    const wShift = 150;
+    const wItem = 236;
+    const wSub = 160;
+    const wDay = 236;
+    const wMtd = usableW - (wShift + wItem + wSub + wDay);
+
+    const cShift = { x: padX, w: wShift };
+    const cItem = { x: cShift.x + cShift.w, w: wItem };
+    const cSub = { x: cItem.x + cItem.w, w: wSub };
+    const cDay = { x: cSub.x + cSub.w, w: wDay };
+    const cMtd = { x: cDay.x + cDay.w, w: wMtd };
+
+    // Table Header
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(padX, tblY, usableW, theadH);
+
+    ctx.font = `800 14px ${fontSans}`;
+    ctx.fillStyle = '#f8fafc';
+    ctx.textBaseline = 'middle';
+    const thMidY = tblY + theadH / 2;
+
+    ctx.textAlign = 'center';
+    ctx.fillText('SHIFTING', cShift.x + cShift.w / 2, thMidY);
+    ctx.textAlign = 'left';
+    ctx.fillText('ITEMS', cItem.x + 14, thMidY);
+    ctx.fillText('SUB ITEM', cSub.x + 14, thMidY);
+    ctx.textAlign = 'right';
+    ctx.fillText(`HARI INI (TGL ${C.pad2(d)})`, cDay.x + cDay.w - 20, thMidY);
+    ctx.fillText(`TOTAL / AVG (${C.MONTH_SHORT[(m || 1) - 1].toUpperCase()})`, cMtd.x + cMtd.w - 20, thMidY);
+
+    // Compute dynamic block & category spans matching renderWcPpTable
+    const blockSpans = new Array(visibleRows.length).fill(0);
+    const catSpans = new Array(visibleRows.length).fill(0);
+    let idx = 0;
+    while (idx < visibleRows.length) {
+      let j = idx + 1;
+      while (j < visibleRows.length && visibleRows[j].block === visibleRows[idx].block) j++;
+      blockSpans[idx] = j - idx;
+      idx = j;
+    }
+    idx = 0;
+    while (idx < visibleRows.length) {
+      let j = idx + 1;
+      while (j < visibleRows.length && visibleRows[j].block === visibleRows[idx].block && visibleRows[j].cat === visibleRows[idx].cat) j++;
+      catSpans[idx] = j - idx;
+      idx = j;
+    }
+
+    const bodyStartY = tblY + theadH;
+
+    // Pass 1: Row backdrops, sub-item text, day & MTD values
+    visibleRows.forEach((row, rIdx) => {
+      const [blk, field] = row.key.split('.');
+      const theme = blockTheme[row.block] || blockTheme.A;
+      const ry = bodyStartY + rIdx * rowH;
+      const midY = ry + rowH / 2;
+      const isBoldRow = Boolean(row.isTotalBlock || row.isSummaryBlock || row.calc);
+
+      // Sub item + Day value backdrop
+      ctx.fillStyle = row.calc ? theme.calcBg : theme.rowBg;
+      ctx.fillRect(cSub.x, ry, cSub.w + cDay.w, rowH);
+
+      // MTD column subtle deeper tint
+      ctx.fillStyle = theme.sumBg;
+      ctx.fillRect(cMtd.x, ry, cMtd.w, rowH);
+
+      // Vertical column dividers
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.35)';
+      ctx.fillRect(cSub.x, ry, 1, rowH);
+      ctx.fillRect(cDay.x, ry, 1, rowH);
+      ctx.fillRect(cMtd.x, ry, 1, rowH);
+
+      // Horizontal row divider
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.35)';
+      ctx.fillRect(cSub.x, ry + rowH - 1, cSub.w + cDay.w + cMtd.w, 1);
+
+      // Sub Item label
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.font = `${isBoldRow ? '700' : '600'} 15px ${fontSans}`;
+      ctx.fillStyle = '#1e293b';
+      ctx.fillText(row.sub, cSub.x + 14, midY);
+
+      // Daily value (exact same value as table cell)
+      const dayVal = readWcPpCellValue(dayCalc, row.key);
+      const dayText = row.isPct
+        ? (dayVal !== null && dayVal !== undefined ? `${dayVal}%` : '-')
+        : (dayVal !== null && dayVal !== undefined ? fmtWcPpNum(dayVal, 0) : '-');
+
+      if (row.isPct && dayVal !== null && dayVal !== undefined) {
+        const tone = getStatusToneByPct(dayVal);
+        if (tone) {
+          drawRoundedRectPath(ctx, cDay.x + 16, ry + 6, cDay.w - 32, rowH - 12, 8);
+          ctx.fillStyle = tone.cellBg;
+          ctx.fill();
+          ctx.strokeStyle = tone.cellBorder;
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+          ctx.fillStyle = tone.text;
+        } else {
+          ctx.fillStyle = '#0f172a';
+        }
+        ctx.textAlign = 'center';
+        ctx.font = `800 18px ${fontMono}`;
+        ctx.fillText(dayText, cDay.x + cDay.w / 2, midY);
+      } else {
+        ctx.textAlign = 'right';
+        ctx.font = `${isBoldRow ? '800' : '700'} 17px ${fontMono}`;
+        ctx.fillStyle = (dayVal === null || dayVal === undefined) ? '#94a3b8' : '#0f172a';
+        ctx.fillText(dayText, cDay.x + cDay.w - 20, midY);
+      }
+
+      // Monthly Total / Avg value (exact same value as sticky TOTAL / AVG column)
+      const mVal = monthSum[blk] ? monthSum[blk][field] : null;
+      const mText = row.isPct
+        ? (mVal !== null && mVal !== undefined ? `${mVal}%` : '-')
+        : (mVal !== null && mVal !== undefined ? fmtWcPpNum(mVal, row.sumDecimals || 0) : '-');
+
+      if (row.isPct && mVal !== null && mVal !== undefined) {
+        const tone = getStatusToneByPct(mVal);
+        if (tone) {
+          drawRoundedRectPath(ctx, cMtd.x + 16, ry + 6, cMtd.w - 32, rowH - 12, 8);
+          ctx.fillStyle = tone.cellBg;
+          ctx.fill();
+          ctx.strokeStyle = tone.cellBorder;
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+          ctx.fillStyle = tone.text;
+        } else {
+          ctx.fillStyle = '#0f172a';
+        }
+        ctx.textAlign = 'center';
+        ctx.font = `800 17px ${fontMono}`;
+        ctx.fillText(mText, cMtd.x + cMtd.w / 2, midY);
+      } else {
+        ctx.textAlign = 'right';
+        ctx.font = `${isBoldRow ? '800' : '700'} 16px ${fontMono}`;
+        ctx.fillStyle = (mVal === null || mVal === undefined) ? '#94a3b8' : '#334155';
+        const suffix = (row.sumAvg && mVal !== null && mVal !== undefined) ? ' (avg)' : '';
+        ctx.fillText(`${mText}${suffix}`, cMtd.x + cMtd.w - 20, midY);
+      }
+    });
+
+    // Pass 2: Merged ITEMS column cells & SHIFTING block cells + crisp block/cat borders
+    visibleRows.forEach((row, rIdx) => {
+      const theme = blockTheme[row.block] || blockTheme.A;
+      const ry = bodyStartY + rIdx * rowH;
+
+      if (catSpans[rIdx] > 0) {
+        const spanH = catSpans[rIdx] * rowH;
+        ctx.fillStyle = theme.rowBg;
+        ctx.fillRect(cItem.x, ry, cItem.w, spanH);
+        ctx.fillStyle = 'rgba(148, 163, 184, 0.45)';
+        ctx.fillRect(cItem.x + cItem.w - 1, ry, 1, spanH);
+
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.font = `700 15px ${fontSans}`;
+        ctx.fillStyle = '#334155';
+        ctx.fillText(row.cat, cItem.x + 14, ry + spanH / 2);
+
+        if (blockSpans[rIdx] === 0) {
+          ctx.fillStyle = '#cbd5e1';
+          ctx.fillRect(cItem.x, ry, usableW - wShift, 1.5);
+        }
+      }
+
+      if (blockSpans[rIdx] > 0) {
+        const spanH = blockSpans[rIdx] * rowH;
+        ctx.fillStyle = theme.labelBg;
+        ctx.fillRect(cShift.x, ry, cShift.w, spanH);
+        ctx.fillStyle = theme.labelAccent;
+        ctx.fillRect(cShift.x + cShift.w - 3, ry, 3, spanH);
+
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.font = `800 16px ${fontSans}`;
+        ctx.fillStyle = theme.labelFg;
+        ctx.fillText(row.blockLabel, cShift.x + cShift.w / 2, ry + spanH / 2);
+
+        if (rIdx > 0) {
+          ctx.fillStyle = '#94a3b8';
+          ctx.fillRect(padX, ry, usableW, 2.5);
+        }
+      }
+    });
+
+    ctx.restore();
+
+    // 5. Footer Strip
+    const footBaseY = tblY + actualTableH + 22;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.font = `600 14px ${fontSans}`;
+
+    const legendItems = [
+      { color: '#16a34a', label: '≥91% (Tercapai)' },
+      { color: '#f59e0b', label: '71–90% (Perhatian)' },
+      { color: '#dc2626', label: '≤70% (Kurang)' }
+    ];
+    let lx = padX;
+    legendItems.forEach(item => {
+      ctx.beginPath();
+      ctx.arc(lx + 6, footBaseY + 12, 6, 0, Math.PI * 2);
+      ctx.fillStyle = item.color;
+      ctx.fill();
+      ctx.fillStyle = '#475569';
+      ctx.fillText(item.label, lx + 18, footBaseY + 12);
+      lx += ctx.measureText(item.label).width + 38;
+    });
+
+    ctx.font = `500 13px ${fontSans}`;
+    ctx.fillStyle = '#64748b';
+    ctx.fillText('Sumber: Data Tabel Achievement & Absensi Wire Collect', padX, footBaseY + 38);
+
+    const now = new Date();
+    const genStr = `Dicetak ${C.pad2(now.getDate())}/${C.pad2(now.getMonth() + 1)}/${now.getFullYear()} ${C.pad2(now.getHours())}:${C.pad2(now.getMinutes())}`;
+    ctx.textAlign = 'right';
+    ctx.fillText(genStr, canvasW - padX, footBaseY + 38);
+  }
+
   function renderDailyOutputCanvas(canvas, state) {
     if (!canvas || !state) return;
+    if (IS_WIRE_COLLECT) {
+      renderWcDailyOutputCanvas(canvas, state);
+      return;
+    }
     const [y, m, d] = (state.dateStr || '').split('-').map(Number);
     const rows = state.rows || [];
     const summary = state.summary || { totalMp: 0, activeMpCount: 0, totalOutput: 0, totalWos: 0, totalDowntime: 0, avgAttendancePct: null };
@@ -5417,7 +8176,7 @@
         tasks.push(fetchAchievementsFromGoogleSheets(y, m, true, false).catch(() => null));
       }
     }
-    if (!IS_WIRE_COLLECT && !syncedAttMonths.has(mk)) {
+    if (!syncedAttMonths.has(mk)) {
       tasks.push(syncGatekeeperAttendanceMonth(y, m).catch(() => null));
     }
     if (tasks.length > 0) {
@@ -5447,6 +8206,30 @@
     exportImgState.sortByOutput = sortChk ? Boolean(sortChk.checked) : false;
 
     const applyRender = () => {
+      if (IS_WIRE_COLLECT) {
+        const wcData = buildWcDailyOutputExportData(y, m, d, exportImgState.shift);
+        exportImgState.wcData = wcData;
+        exportImgState.rows = [];
+        exportImgState.summary = null;
+
+        renderDailyOutputCanvas(canvas, exportImgState);
+
+        if (hintEl) {
+          const f = wcData.focusDay || {};
+          const outStr = f.output !== null && f.output !== undefined ? fmtWcPpNum(f.output, 0) : '-';
+          const tgtStr = f.target !== null && f.target !== undefined ? fmtWcPpNum(f.target, 0) : '-';
+          const pctVal = exportImgState.shift === 'ALL' ? (wcData.dayCalc.S?.pct ?? f.pct) : f.pct;
+          const pctStr = pctVal !== null && pctVal !== undefined ? `${pctVal}%` : '-';
+          const mpStr = f.actMp !== null && f.actMp !== undefined
+            ? `${fmtWcPpNum(f.actMp, 0)}/${f.mpLine !== null && f.mpLine !== undefined ? fmtWcPpNum(f.mpLine, 0) : '-'}`
+            : '-';
+          const prodVal = (wcData.focusKey === 'T' && wcData.dayCalc.T.prodTotalDec !== null) ? wcData.dayCalc.T.prodTotalDec : f.prodTotal;
+          const prodStr = prodVal !== null && prodVal !== undefined ? fmtWcPpNum(prodVal, wcData.focusKey === 'T' ? 1 : 0) : '-';
+          hintEl.textContent = `Output ${outStr} / Target ${tgtStr} (${pctStr}) · Act MP ${mpStr} · Prod ${prodStr} Cct/MH · Mode ${wcData.modeLabel} · (${exportImgState.canvasWidth}×${exportImgState.canvasHeight} px)`;
+        }
+        return;
+      }
+
       const built = buildDailyOutputExportRows(
         y,
         m,
@@ -5473,7 +8256,7 @@
     applyRender();
 
     const mk = getMonthKey(y, m);
-    const needsFetch = (!IS_WIRE_COLLECT && !syncedAttMonths.has(mk)) || ((y !== currentYear || m !== currentMonth) && !exportImgLoadedMonths.has(mk));
+    const needsFetch = !syncedAttMonths.has(mk) || ((y !== currentYear || m !== currentMonth) && !exportImgLoadedMonths.has(mk));
     if (needsFetch) {
       if (hintEl) hintEl.textContent = 'Memuat data absensi & output bulan terpilih...';
       await ensureMonthDataForExport(y, m);
@@ -5560,6 +8343,7 @@
   /* ================= EVENTS & BOOTSTRAP ================= */
   function bindEvents() {
     document.querySelectorAll('.nav-tab').forEach(btn => {
+      if (!btn.dataset.view) return;
       btn.addEventListener('click', () => switchView(btn.dataset.view));
     });
 
@@ -5668,10 +8452,16 @@
     document.getElementById('btnSaveTargetMain').addEventListener('click', saveEditTargetMain);
     document.getElementById('btnSaveTargetMatrix').addEventListener('click', saveEditTargetMatrix);
 
+    const effFromEl = document.getElementById('targetEffectiveFrom');
+    if (effFromEl) effFromEl.addEventListener('change', renderEditTargetTable);
+
     // Mode choice
     document.getElementById('btnCloseModeChoice').addEventListener('click', closeModeChoiceModal);
     document.getElementById('btnChooseHkw').addEventListener('click', () => openAchievementInputModal('HKW'));
-    document.getElementById('btnChooseCc').addEventListener('click', () => openCcSelectModal(false));
+    document.getElementById('btnChooseCc').addEventListener('click', () => {
+      if (IS_WIRE_COLLECT) openAchievementInputModal('CC');
+      else openCcSelectModal(false);
+    });
 
     // CC Select modal
     document.getElementById('btnCloseCcSelect').addEventListener('click', closeCcSelectModal);
@@ -5724,6 +8514,20 @@
     document.getElementById('modalDate').addEventListener('change', renderModalMpList);
     document.getElementById('modalShift').addEventListener('change', renderModalMpList);
     document.getElementById('modalSearch').addEventListener('input', filterModalMpList);
+    const btnWcModeHkw = document.getElementById('btnWcModeHkw');
+    const btnWcModeCc = document.getElementById('btnWcModeCc');
+    if (btnWcModeHkw) {
+      btnWcModeHkw.addEventListener('click', () => {
+        inputModeType = 'HKW';
+        renderModalMpList();
+      });
+    }
+    if (btnWcModeCc) {
+      btnWcModeCc.addEventListener('click', () => {
+        inputModeType = 'CC';
+        renderModalMpList();
+      });
+    }
     document.getElementById('btnBackToEditCc').addEventListener('click', () => {
       closeInputModal();
       openCcSelectModal(true);
@@ -6191,6 +8995,78 @@
     });
     document.getElementById('btnSaveQuickAtt').addEventListener('click', saveQuickAttendanceGate);
 
+    if (IS_WIRE_COLLECT) {
+      const btnOpenWcDef = document.getElementById('btnOpenWcPpDefaults');
+      if (btnOpenWcDef) btnOpenWcDef.addEventListener('click', () => openWcPpDefaultsModal());
+      const btnResetWcAtt = document.getElementById('btnResetWcAutoAtt');
+      if (btnResetWcAtt) btnResetWcAtt.addEventListener('click', resetWcAutoAttendanceOverrides);
+      const btnCloseWcDef = document.getElementById('btnCloseWcPpDefaults');
+      if (btnCloseWcDef) btnCloseWcDef.addEventListener('click', closeWcPpDefaultsModal);
+      const btnCancelWcDef = document.getElementById('btnCancelWcPpDefaults');
+      if (btnCancelWcDef) btnCancelWcDef.addEventListener('click', closeWcPpDefaultsModal);
+      const btnSaveWcDef = document.getElementById('btnSaveWcPpDefaults');
+      if (btnSaveWcDef) btnSaveWcDef.addEventListener('click', () => saveWcPpDefaultsFromModal());
+      const wcTgtInp = document.getElementById('wcDefWeekdayTarget');
+      const wcCcInp = document.getElementById('wcDefTargetCc');
+      if (wcTgtInp) wcTgtInp.addEventListener('input', updateWcDefaultsSplitPreview);
+      if (wcCcInp) wcCcInp.addEventListener('input', updateWcDefaultsSplitPreview);
+
+      const targetBodyEl = document.getElementById('targetMainReadonlyBody');
+      if (targetBodyEl && !IS_LEADER) {
+        targetBodyEl.addEventListener('click', async (e) => {
+          const editBtn = e.target.closest('.btn-wc-ver-edit');
+          if (editBtn) {
+            const effIso = editBtn.dataset.eff || '';
+            const versions = (C && typeof C.listWcTargetVersions === 'function') ? C.listWcTargetVersions(targetConfig) : [];
+            const found = versions.find(v => (v.effectiveFrom || '') === effIso) || getWcPpDefaults(effIso);
+            openWcPpDefaultsModal(effIso || C.toISODate(new Date()), found);
+            return;
+          }
+          const delBtn = e.target.closest('.btn-wc-ver-del');
+          if (delBtn) {
+            const effIso = delBtn.dataset.eff;
+            if (!effIso) return;
+            if (C && typeof C.deleteWcTargetVersion === 'function') {
+              C.deleteWcTargetVersion(targetConfig, effIso);
+              saveTargetConfig();
+              renderTargetViews();
+              renderTable();
+              if (activeView === 'charts') renderDashboardCharts();
+              try {
+                await syncTargetConfigToCloud(`Hapus Target WC (${effIso})`);
+                notifyParent({ type: 'targetConfigUpdated', sourceModule: 'ach', line: ACTIVE_LINE, targetConfig });
+              } catch (_err) { /* ignore offline */ }
+              C.showToast(`Aturan target mulai ${C.formatDisplayDate(effIso)} dihapus.`);
+            }
+          }
+        });
+      }
+
+      const wcDefModal = document.getElementById('wcPpDefaultsModal');
+      if (wcDefModal) {
+        wcDefModal.addEventListener('click', (e) => {
+          if (e.target === wcDefModal) closeWcPpDefaultsModal();
+        });
+      }
+      const btnExitEdit = document.getElementById('btnWcPpExitEdit');
+      if (btnExitEdit) btnExitEdit.addEventListener('click', exitWcPpEditMode);
+      const btnImportCsv = document.getElementById('btnWcPpImportCsv');
+      const csvInput = document.getElementById('wcPpCsvFileInput');
+      if (btnImportCsv && csvInput) {
+        btnImportCsv.addEventListener('click', () => {
+          csvInput.value = '';
+          csvInput.click();
+        });
+        csvInput.addEventListener('change', () => {
+          const file = csvInput.files && csvInput.files[0];
+          if (!file) return;
+          const reader = new FileReader();
+          reader.onload = () => importWcPpFromCsvText(String(reader.result || ''));
+          reader.readAsText(file);
+        });
+      }
+    }
+
     bindTableHoverPopovers();
 
     let messageRenderTimer = null;
@@ -6289,6 +9165,10 @@
         if (msg.year && msg.month && msg.achievementStore) {
           C.saveMonthStore(STORE_PREFIX, ACTIVE_LINE, msg.year, msg.month, msg.achievementStore);
           delete monthDataCache[getMonthKey(msg.year, msg.month)];
+          if (msg.achievementStore.WC_PP_META) {
+            C.saveMonthStore(WC_PP_STORE_PREFIX, ACTIVE_LINE, msg.year, msg.month, msg.achievementStore.WC_PP_META);
+            delete wcPpMonthCache[getMonthKey(msg.year, msg.month)];
+          }
         }
         if (msg.targetConfig) {
           applyCloudTargetConfig(msg.targetConfig, true);
@@ -6296,10 +9176,24 @@
         scheduleMessageRender({ sections: true, targets: true, mpModal: true });
       } else if (msg.type === 'targetConfigUpdated' && msg.targetConfig) {
         applyCloudTargetConfig(msg.targetConfig, true);
+      } else if (msg.type === 'cloudSyncStarted') {
+        loadedCloudMonths.clear();
+        if (!parentSyncToken) {
+          parentSyncToken = true;
+          beginLoadStage('master', 25);
+        }
+        renderTable();
+      } else if (msg.type === 'cloudSyncFinished') {
+        if (parentSyncToken) {
+          parentSyncToken = false;
+          endLoadStage();
+        }
       } else if (msg.type === 'forceRefreshedFromCloud') {
         if (messageRenderTimer) { clearTimeout(messageRenderTimer); messageRenderTimer = null; }
         monthDataCache = {};
+        wcPpMonthCache = {};
         syncedAttMonths.clear();
+        loadedCloudMonths.clear();
         if (msg.targetConfig) {
           applyCloudTargetConfig(msg.targetConfig, true);
         } else {
@@ -6320,6 +9214,10 @@
           }
           if (msg.achievementStore) {
             C.saveMonthStore(STORE_PREFIX, ACTIVE_LINE, msg.year, msg.month, msg.achievementStore);
+            loadedCloudMonths.add(getMonthKey(msg.year, msg.month));
+            if (msg.achievementStore.WC_PP_META) {
+              C.saveMonthStore(WC_PP_STORE_PREFIX, ACTIVE_LINE, msg.year, msg.month, msg.achievementStore.WC_PP_META);
+            }
           }
           if (msg.year !== currentYear || msg.month !== currentMonth) {
             currentYear = Number(msg.year);
@@ -6333,14 +9231,20 @@
             if (de) de.value = `${currentYear}-${C.pad2(currentMonth)}-${C.pad2(daysInNew)}`;
           }
         }
+        loadedCloudMonths.add(getMonthKey(currentYear, currentMonth));
         masterManpowerPool = C.getMasterPool();
         lineManpowerList = C.loadAchievementLineRoster(ACTIVE_LINE);
         populateSectionDropdowns();
         pendingGridEntrance = true;
-        renderTable();
-        renderTargetViews();
-        if (activeView === 'charts') renderDashboardCharts();
-        if (activeView === 'dossier') renderDossierTable();
+        if (parentSyncToken) {
+          parentSyncToken = false;
+          endLoadStage();
+        } else {
+          renderTable();
+          renderTargetViews();
+          if (activeView === 'charts') renderDashboardCharts();
+          if (activeView === 'dossier') renderDossierTable();
+        }
         const bulkModal = document.getElementById('bulkEditModal');
         if (bulkModal && !bulkModal.classList.contains('hidden')) renderBulkEditTable();
         const inputModal = document.getElementById('inputModal');
@@ -6378,8 +9282,12 @@
       btn.classList.add('is-spinning');
       if (labelEl) labelEl.textContent = 'Menarik...';
     }
+    loadedCloudMonths.clear();
+    beginLoadStage('master', 25);
+    renderTable();
     try {
       monthDataCache = {};
+      wcPpMonthCache = {};
       syncedAttMonths.clear();
       const res = await C.forceRefreshLineFromGsheets(ACTIVE_LINE, currentYear, currentMonth, { module: 'ach' });
       if (res && res.targetConfig) {
@@ -6398,6 +9306,7 @@
       if (res && res.year && res.month) {
         syncedAttMonths.add(getMonthKey(res.year, res.month));
       }
+      loadedCloudMonths.add(getMonthKey(currentYear, currentMonth));
       populateSectionDropdowns();
       pendingGridEntrance = true;
       renderTable();
@@ -6417,6 +9326,7 @@
         btn.classList.remove('is-spinning');
         if (labelEl) labelEl.textContent = prevText;
       }
+      endLoadStage();
     }
   }
 
@@ -6424,6 +9334,7 @@
     masterManpowerPool = C.getMasterPool();
     lineManpowerList = C.loadAchievementLineRoster(ACTIVE_LINE);
     monthDataCache = {};
+    wcPpMonthCache = {};
     populateSectionDropdowns();
     renderTable();
     renderTargetViews();
@@ -6466,8 +9377,6 @@
     bindEvents();
     notifyParent({ type: 'monthChanged', module: 'ach', year: currentYear, month: currentMonth });
     C.mountSyncBanner(ACTIVE_LINE, reloadFromUnifiedStorage);
-    renderTable();
-    renderTargetViews();
     if (typeof C.subscribeLineTargetCloud === 'function') {
       C.subscribeLineTargetCloud(ACTIVE_LINE, (res) => {
         if (res && res.targetConfig) {
@@ -6476,6 +9385,8 @@
       });
     }
     syncFromGoogleSheetsMaster(false);
+    renderTable();
+    renderTargetViews();
   }
 
   if (document.readyState === 'loading') {

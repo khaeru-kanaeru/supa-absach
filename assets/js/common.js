@@ -1386,12 +1386,67 @@
   }
 
   /* ================= SUPABASE DATA QUERY & MUTATION HELPERS ================= */
-  async function gsheetGet(target, params, _fallbackUrl, _options) {
+  function withTimeout(promise, ms, timeoutMessage) {
+    const timeoutMs = Math.max(1500, Number(ms) || 14000);
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        const err = new Error(timeoutMessage || `Permintaan cloud timeout (${Math.round(timeoutMs / 1000)} dtk).`);
+        err.isTimeout = true;
+        reject(err);
+      }, timeoutMs);
+      Promise.resolve(promise).then(
+        (val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      );
+    });
+  }
+
+  const _gsheetGetInFlight = new Map();
+
+  async function gsheetGet(target, params, _fallbackUrl, options) {
     const sb = getSupabaseSync();
     if (!sb || typeof sb.executeQuery !== 'function') {
       throw new Error('Klien Supabase belum termuat.');
     }
-    return sb.executeQuery(target, params || {});
+    const p = params || {};
+    const timeoutMs = Number(options && options.timeoutMs) || 30000;
+    const action = String(p.action || target || '').trim();
+    const shouldDedupe = !(options && options.force) && (action === 'getAttendance' || action === 'getAchievements');
+    const dedupeKey = shouldDedupe
+      ? `${action}|${canonicalLineName(p.line || '') || p.line || ''}|${p.year || ''}|${p.month || ''}`
+      : '';
+
+    if (dedupeKey && _gsheetGetInFlight.has(dedupeKey)) {
+      return _gsheetGetInFlight.get(dedupeKey);
+    }
+
+    const job = withTimeout(
+      sb.executeQuery(target, p),
+      timeoutMs,
+      `Koneksi pengambilan data (${action}) timeout.`
+    ).finally(() => {
+      if (dedupeKey && _gsheetGetInFlight.get(dedupeKey) === job) {
+        _gsheetGetInFlight.delete(dedupeKey);
+      }
+    });
+
+    if (dedupeKey) {
+      _gsheetGetInFlight.set(dedupeKey, job);
+    }
+    return job;
   }
 
   /* ================= LOCAL OUTBOX / RETRY QUEUE (pending_sync_queue) ================= */
@@ -1582,35 +1637,35 @@
       if (typeof sb.executeMutation !== 'function') {
         return { ok: false, error: 'executeMutation Supabase belum tersedia.' };
       }
-      const res = await sb.executeMutation(item.target, p);
+      const res = await withTimeout(sb.executeMutation(item.target, p), 12000, 'Timeout kirim antrean sinkronisasi.');
       return { ok: true, data: res || {} };
     }
     if (item.kind === 'saveLineTarget') {
       if (typeof sb.saveLineTarget !== 'function') {
         return { ok: false, error: 'saveLineTarget Supabase belum tersedia.' };
       }
-      const res = await sb.saveLineTarget(p.line, p.targetConfig, { updatedBy: p.updatedBy || 'Monitoring Line' });
+      const res = await withTimeout(sb.saveLineTarget(p.line, p.targetConfig, { updatedBy: p.updatedBy || 'Monitoring Line' }), 12000);
       return { ok: true, data: res || {} };
     }
     if (item.kind === 'upsertLineExclusion') {
       if (typeof sb.upsertLineExclusion !== 'function') {
         return { ok: false, error: 'upsertLineExclusion Supabase belum tersedia.' };
       }
-      const res = await sb.upsertLineExclusion(p.line, p.scope, p.mpObj);
+      const res = await withTimeout(sb.upsertLineExclusion(p.line, p.scope, p.mpObj), 12000);
       return { ok: true, data: res || {} };
     }
     if (item.kind === 'removeLineExclusion') {
       if (typeof sb.removeLineExclusion !== 'function') {
         return { ok: false, error: 'removeLineExclusion Supabase belum tersedia.' };
       }
-      const res = await sb.removeLineExclusion(p.line, p.scope, p.mpObj);
+      const res = await withTimeout(sb.removeLineExclusion(p.line, p.scope, p.mpObj), 12000);
       return { ok: true, data: res || {} };
     }
     if (item.kind === 'updateSingleManpower') {
       if (typeof sb.updateSingleManpowerAndSync !== 'function') {
         return { ok: false, error: 'updateSingleManpowerAndSync Supabase belum tersedia.' };
       }
-      const res = await sb.updateSingleManpowerAndSync(p.mp, p.pool || getMasterPool(), p.nikHistory || {});
+      const res = await withTimeout(sb.updateSingleManpowerAndSync(p.mp, p.pool || getMasterPool(), p.nikHistory || {}), 12000);
       return { ok: true, data: res || {} };
     }
     return { ok: true, data: {} };
@@ -1881,15 +1936,21 @@
     return { year: null, month: null };
   }
 
-  async function fetchMasterManpowerFromGsheets(_options) {
+  async function fetchMasterManpowerFromGsheets(options) {
     const sb = getSupabaseSync();
     if (!sb || typeof sb.fetchMasterManpower !== 'function') {
       throw new Error('Klien Supabase belum termuat.');
     }
-    const [rawList] = await Promise.all([
-      sb.fetchMasterManpower(),
-      syncLineExclusionsFromCloud().catch(() => null)
-    ]);
+    const opts = options || {};
+    const fetchOpts = { forceGsheet: Boolean(opts.forceGsheet || opts.force) };
+    const [rawList] = await withTimeout(
+      Promise.all([
+        sb.fetchMasterManpower(fetchOpts),
+        syncLineExclusionsFromCloud().catch(() => null)
+      ]),
+      25000,
+      'Pengambilan Master MP timeout.'
+    );
     const cleaned = (Array.isArray(rawList) ? rawList : []).map(normalizeMpRecord).filter(m => m.nik);
     if (cleaned.length > 0) {
       return saveMasterPool(cleaned);
@@ -2023,6 +2084,27 @@
       });
     }
 
+    const rawWcMeta = res && res.achievements && res.achievements.WC_PP_META;
+    if (rawWcMeta && typeof rawWcMeta === 'object') {
+      const cleanMeta = { A: {}, B: {}, SUMMARY: {} };
+      let metaCount = 0;
+      ['A', 'B', 'SUMMARY'].forEach(bucket => {
+        const src = rawWcMeta[bucket];
+        if (!src || typeof src !== 'object') return;
+        Object.keys(src).forEach(dayKey => {
+          const obj = src[dayKey];
+          if (obj && typeof obj === 'object' && Object.keys(obj).length > 0) {
+            cleanMeta[bucket][dayKey] = { ...obj };
+            metaCount++;
+          }
+        });
+      });
+      if (metaCount > 0) {
+        parsed.WC_PP_META = cleanMeta;
+        if (totalEntries === 0) totalEntries = metaCount;
+      }
+    }
+
     return {
       parsed,
       activeNiks: Array.from(activeNikSet),
@@ -2074,6 +2156,10 @@
         next[metric][nik] = { ...(next[metric][nik] || {}), ...parsed[metric][rawNik] };
       });
     });
+    if (parsed && parsed.WC_PP_META && typeof parsed.WC_PP_META === 'object') {
+      next.WC_PP_META = parsed.WC_PP_META;
+      saveMonthStore('wc_pp_meta', canon, year, month, parsed.WC_PP_META);
+    }
     applyPendingQueueToAchievementStore(canon, year, month, next);
     saveMonthStore('achievements', canon, year, month, next);
     return next;
@@ -2106,6 +2192,16 @@
         Object.assign(cur[metric][nik], parsed[metric][rawNik]);
       });
     });
+    if (parsed.WC_PP_META && typeof parsed.WC_PP_META === 'object') {
+      const curMeta = loadMonthStore('wc_pp_meta', canon, year, month, () => ({ A: {}, B: {}, SUMMARY: {} }));
+      ['A', 'B', 'SUMMARY'].forEach(k => {
+        if (!parsed.WC_PP_META[k]) return;
+        if (!curMeta[k]) curMeta[k] = {};
+        Object.assign(curMeta[k], parsed.WC_PP_META[k]);
+      });
+      cur.WC_PP_META = curMeta;
+      saveMonthStore('wc_pp_meta', canon, year, month, curMeta);
+    }
     saveMonthStore('achievements', canon, year, month, cur);
   }
 
@@ -2547,6 +2643,57 @@
     return norm;
   }
 
+  function isMpActiveOnDate(mp, yOrIso, mOpt, dOpt) {
+    if (!mp || !mp.joinDate) return true;
+    const joinDt = parseFlexibleDate(mp.joinDate);
+    if (!joinDt) return true;
+    let dayDt = null;
+    if (yOrIso instanceof Date) {
+      dayDt = new Date(yOrIso.getFullYear(), yOrIso.getMonth(), yOrIso.getDate());
+    } else if (typeof yOrIso === 'string') {
+      const parsed = parseFlexibleDate(yOrIso);
+      if (parsed) dayDt = new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate());
+    } else if (yOrIso && mOpt && dOpt) {
+      dayDt = new Date(Number(yOrIso), Number(mOpt) - 1, Number(dOpt));
+    }
+    if (!dayDt || Number.isNaN(dayDt.getTime())) return true;
+    const joinMid = new Date(joinDt.getFullYear(), joinDt.getMonth(), joinDt.getDate());
+    return dayDt.getTime() >= joinMid.getTime();
+  }
+
+  function loadWireCollectSectionRoster() {
+    const canon = 'WIRE COLLECT';
+    const excludedAbs = getExcludedMpKeys(canon, 'abs');
+    const absRoster = loadLineRoster(canon);
+    const master = getMasterPool();
+    const byKey = new Map();
+
+    const addMp = (mp) => {
+      if (!mp || !mp.nik) return;
+      if (excludedAbs.size > 0 && isMpExcludedFromModule(excludedAbs, mp)) return;
+      const info = getIdentityInfo(mp);
+      const key = info.mpId || normalizeNikKey(mp.nik) || mp.nik;
+      if (!byKey.has(key)) {
+        byKey.set(key, normalizeMpRecord(mp));
+      }
+    };
+
+    if (Array.isArray(absRoster)) {
+      absRoster.forEach(addMp);
+    }
+    if (Array.isArray(master)) {
+      master.forEach(mp => {
+        if (!mp) return;
+        const lineMatch = resolveMpCanonicalLine(mp) === canon;
+        const secUpper = String(mp.section || '').toUpperCase();
+        if (lineMatch || secUpper.includes('WIRE COLLECT')) {
+          addMp(mp);
+        }
+      });
+    }
+    return Array.from(byKey.values());
+  }
+
   /**
    * Reconciles a line's roster authoritatively against the latest Master Pool + any live GSheets NIKs
    * that actually have Attendance/Achievement data in this line:
@@ -2799,6 +2946,8 @@
    * Force Refresh cepat langsung dari Google Sheets untuk 1 Line pada bulan yang sedang difilter saja,
    * lalu menimpa (overwrite) cache di session login.
    */
+  let _lastExclusionsSyncAt = 0;
+
   async function forceRefreshLineFromGsheets(lineName, targetYear, targetMonth, options) {
     const canon = canonicalLineName(lineName) || lineName;
     if (!canon) throw new Error('Nama line tidak valid.');
@@ -2809,14 +2958,15 @@
     const cachedActive = getActiveGsheetMonth(canon);
     const reqY = Number(targetYear) || (cachedActive && cachedActive.year) || now.getFullYear();
     const reqM = Number(targetMonth) || (cachedActive && cachedActive.month) || (now.getMonth() + 1);
-    const forceOpts = { force: true };
+    const readOpts = { timeoutMs: 30000 };
+    const masterOpts = { forceGsheet: Boolean(opts.forceGsheet) };
 
     const existingMaster = getMasterPool();
     const needMaster = Boolean(opts.includeMaster) || !Array.isArray(existingMaster) || existingMaster.length === 0;
 
     const tasks = [];
     const masterIdx = needMaster ? tasks.push(
-      fetchMasterManpowerFromGsheets(forceOpts).catch(err => {
+      fetchMasterManpowerFromGsheets(masterOpts).catch(err => {
         if (err && err.htmlError) throw err;
         return existingMaster;
       })
@@ -2826,11 +2976,11 @@
     const needAch = scope === 'both' || scope === 'ach';
 
     const absIdx = needAbs ? tasks.push(
-      gsheetGet('abs', { action: 'getAttendance', year: reqY, month: reqM, line: canon }, DEFAULT_GSHEET_ABS_URL, forceOpts)
+      gsheetGet('abs', { action: 'getAttendance', year: reqY, month: reqM, line: canon }, DEFAULT_GSHEET_ABS_URL, readOpts)
     ) - 1 : -1;
 
     const achIdx = needAch ? tasks.push(
-      gsheetGet('ach', { action: 'getAchievements', year: reqY, month: reqM, line: canon }, DEFAULT_GSHEET_ACH_URL, forceOpts)
+      gsheetGet('ach', { action: 'getAchievements', year: reqY, month: reqM, line: canon }, DEFAULT_GSHEET_ACH_URL, readOpts)
     ) - 1 : -1;
 
     const sb = getSupabaseSync();
@@ -2838,11 +2988,20 @@
       ? sb.fetchLineTarget(canon).catch(() => null)
       : Promise.resolve(null);
 
-    const [results, cloudTarget] = await Promise.all([
-      Promise.all(tasks),
-      targetTask,
-      syncLineExclusionsFromCloud().catch(() => null)
-    ]);
+    const shouldSyncExcl = (Date.now() - _lastExclusionsSyncAt) > 15000;
+    const exclTask = shouldSyncExcl
+      ? syncLineExclusionsFromCloud().then((r) => { _lastExclusionsSyncAt = Date.now(); return r; }).catch(() => null)
+      : Promise.resolve(null);
+
+    const [results, cloudTarget] = await withTimeout(
+      Promise.all([
+        Promise.all(tasks),
+        targetTask,
+        exclTask
+      ]),
+      35000,
+      `Force Refresh Line ${canon} timeout.`
+    );
     const masterList = masterIdx >= 0 && Array.isArray(results[masterIdx]) ? results[masterIdx] : existingMaster;
     const absRes = absIdx >= 0 ? results[absIdx] : null;
     const achRes = achIdx >= 0 ? results[achIdx] : null;
@@ -3687,11 +3846,15 @@
 
     if (hasApiBackend()) {
       try {
-        const r = await fetch(appUrl('api/sync-broadcast'), {
+        const fetchOpts = {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ ...eventObj, masterPool: masterSnapshot })
-        });
+        };
+        if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+          fetchOpts.signal = AbortSignal.timeout(4000);
+        }
+        const r = await fetch(appUrl('api/sync-broadcast'), fetchOpts);
         if (r && (r.status === 404 || r.status === 405)) {
           _apiBackendAvailable = false;
         }
@@ -4338,10 +4501,210 @@
     });
   }
 
+  function normalizeTargetIsoDate(refDate) {
+    if (!refDate) return toISODate(new Date());
+    if (refDate instanceof Date && !Number.isNaN(refDate.getTime())) return toISODate(refDate);
+    const s = String(refDate).trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+    const d = parseFlexibleDate(s);
+    return d ? toISODate(d) : toISODate(new Date());
+  }
+
+  function resolveSectionTargetForDate(cfg, section, refDate) {
+    const safeCfg = cfg && typeof cfg === 'object' ? cfg : { main: {}, matrix: {} };
+    const mainMap = safeCfg.main || {};
+    const targetIso = normalizeTargetIsoDate(refDate);
+    const secStr = String(section || '-').trim();
+    const esc = secStr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`^__SE_(\\d{4}-\\d{2}-\\d{2})__${esc}$`);
+    const matches = [];
+    Object.keys(mainMap).forEach(k => {
+      const m = k.match(re);
+      if (m) matches.push({ date: m[1], val: mainMap[k] });
+    });
+    if (matches.length > 0) {
+      matches.sort((a, b) => a.date.localeCompare(b.date));
+      let chosen = null;
+      for (let i = 0; i < matches.length; i++) {
+        if (matches[i].date <= targetIso) chosen = matches[i];
+      }
+      if (!chosen) chosen = matches[0];
+      if (chosen && chosen.val) {
+        return { output: Number(chosen.val.output || 0), wos: Number(chosen.val.wos || 0), effectiveFrom: chosen.date };
+      }
+    }
+    const base = mainMap[secStr] || { output: 0, wos: 0 };
+    return { output: Number(base.output || 0), wos: Number(base.wos || 0), effectiveFrom: null };
+  }
+
+  function upsertSectionTargetVersion(cfg, section, nextOut, nextWos, effectiveIso) {
+    const safeCfg = cfg && typeof cfg === 'object' ? cfg : { main: {}, matrix: {} };
+    if (!safeCfg.main) safeCfg.main = {};
+    const effIso = normalizeTargetIsoDate(effectiveIso);
+    const sec = String(section || '-').trim().slice(0, 44);
+    if (!sec || sec === '-' || sec.startsWith('__')) return safeCfg;
+
+    const existingVersions = Object.keys(safeCfg.main).filter(k => k.startsWith('__SE_') && k.endsWith(`__${sec}`));
+    const curVal = safeCfg.main[sec];
+    if (existingVersions.length === 0 && effIso > '2000-01-01' && curVal && (Number(curVal.output) > 0 || Number(curVal.wos) > 0)) {
+      const baseKey = `__SE_2000-01-01__${sec}`.slice(0, 64);
+      safeCfg.main[baseKey] = { output: Number(curVal.output || 0), wos: Number(curVal.wos || 0) };
+    }
+    const verKey = `__SE_${effIso}__${sec}`.slice(0, 64);
+    safeCfg.main[verKey] = { output: Number(nextOut || 0), wos: Number(nextWos || 0) };
+    if (effIso <= toISODate(new Date())) {
+      safeCfg.main[sec] = { output: Number(nextOut || 0), wos: Number(nextWos || 0) };
+    }
+    return safeCfg;
+  }
+
+  function listWcTargetVersions(cfg) {
+    const safeCfg = cfg && typeof cfg === 'object' ? cfg : { main: {}, matrix: {} };
+    const mainMap = safeCfg.main || {};
+    const matMap = safeCfg.matrix || {};
+    const defMain = mainMap.__WC_PP_DEFAULTS__ || null;
+    const defMat = matMap.__WC_PP_DEFAULTS__ || null;
+    const legacy = (safeCfg.wcPpDefaults && typeof safeCfg.wcPpDefaults === 'object') ? safeCfg.wcPpDefaults : {};
+
+    const legacyGroupWd = Number(defMain && defMain.output > 0 ? defMain.output : legacy.weekdayTarget) || 45000;
+    const legacyGroupWe = Number(defMain && defMain.wos > 0 ? defMain.wos : legacy.weekendTarget) || 0;
+    const legacyWdH = Number(defMat && defMat.lt1m > 0 ? defMat.lt1m : legacy.weekdayHours) || 8;
+    const legacyWeH = Number(defMat && defMat['1_3m'] > 0 ? defMat['1_3m'] : legacy.weekendHours) || 7;
+
+    const versions = [];
+    Object.keys(mainMap).forEach(k => {
+      const m = k.match(/^__WC_EFF_(\d{4}-\d{2}-\d{2})__$/);
+      if (!m) return;
+      const iso = m[1];
+      const effMain = mainMap[k] || {};
+      const effMat = matMap[k] || {};
+      const ppcMain = mainMap[`__WC_PPC_${iso}__`] || {};
+      const targetWc = Number(effMain.output) > 0 ? Number(effMain.output) : (legacyGroupWd * 2);
+      const targetCc = Number(effMain.wos) >= 0 ? Number(effMain.wos) : 0;
+      const planPpc = Number(ppcMain.output) > 0 ? Number(ppcMain.output) : targetWc;
+      const weekendTarget = Number(ppcMain.wos) > 0 ? Number(ppcMain.wos) : 0;
+      const wdHours = Number(effMat.lt1m) > 0 ? Number(effMat.lt1m) : legacyWdH;
+      const weHours = Number(effMat['1_3m']) > 0 ? Number(effMat['1_3m']) : legacyWeH;
+      versions.push({
+        effectiveFrom: iso,
+        planPpc,
+        targetWireCollect: targetWc,
+        groupTarget: Math.round(targetWc / 2),
+        targetCc,
+        weekendTarget,
+        weekendGroupTarget: weekendTarget > 0 ? Math.round(weekendTarget / 2) : Math.round(targetWc / 2),
+        weekdayHours: wdHours,
+        weekendHours: weHours
+      });
+    });
+
+    if (versions.length === 0) {
+      const totalWc = legacyGroupWd * 2;
+      const totalWe = legacyGroupWe > 0 ? legacyGroupWe * 2 : 0;
+      versions.push({
+        effectiveFrom: '2000-01-01',
+        planPpc: totalWc,
+        targetWireCollect: totalWc,
+        groupTarget: Math.round(totalWc / 2),
+        targetCc: 0,
+        weekendTarget: totalWe,
+        weekendGroupTarget: totalWe > 0 ? Math.round(totalWe / 2) : Math.round(totalWc / 2),
+        weekdayHours: legacyWdH,
+        weekendHours: legacyWeH,
+        isBaselineFallback: true
+      });
+    }
+
+    versions.sort((a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom));
+    return versions;
+  }
+
+  function resolveWcTargetForDate(cfg, refDate) {
+    const versions = listWcTargetVersions(cfg);
+    const iso = normalizeTargetIsoDate(refDate);
+    let chosen = versions[0];
+    for (let i = 0; i < versions.length; i++) {
+      if (versions[i].effectiveFrom <= iso) chosen = versions[i];
+    }
+    return chosen;
+  }
+
+  function upsertWcTargetVersion(cfg, entry) {
+    const safeCfg = cfg && typeof cfg === 'object' ? cfg : { main: {}, matrix: {} };
+    if (!safeCfg.main) safeCfg.main = {};
+    if (!safeCfg.matrix) safeCfg.matrix = {};
+    const effIso = normalizeTargetIsoDate(entry && entry.effectiveFrom);
+
+    // Snapshot baseline at 2000-01-01 if adding a forward-dated version and no explicit versions exist yet
+    const hasExplicit = Object.keys(safeCfg.main).some(k => /^__WC_EFF_\d{4}-\d{2}-\d{2}__$/.test(k));
+    if (!hasExplicit && effIso > '2000-01-01') {
+      const baseline = resolveWcTargetForDate(safeCfg, '2000-01-01');
+      safeCfg.main['__WC_EFF_2000-01-01__'] = { output: baseline.targetWireCollect, wos: baseline.targetCc || 0 };
+      safeCfg.matrix['__WC_EFF_2000-01-01__'] = { lt1m: baseline.weekdayHours, '1_3m': baseline.weekendHours };
+      safeCfg.main['__WC_PPC_2000-01-01__'] = { output: baseline.planPpc, wos: baseline.weekendTarget || 0 };
+    }
+
+    const targetWc = Math.max(0, Number(entry && entry.targetWireCollect) || 0);
+    const planPpc = Number(entry && entry.planPpc) > 0 ? Number(entry.planPpc) : targetWc;
+    const targetCc = Math.max(0, Number(entry && entry.targetCc) || 0);
+    const weekendTarget = Math.max(0, Number(entry && entry.weekendTarget) || 0);
+    const wdHours = Number(entry && entry.weekdayHours) > 0 ? Number(entry.weekdayHours) : 8;
+    const weHours = Number(entry && entry.weekendHours) > 0 ? Number(entry.weekendHours) : 7;
+
+    safeCfg.main[`__WC_EFF_${effIso}__`] = { output: targetWc, wos: targetCc };
+    safeCfg.matrix[`__WC_EFF_${effIso}__`] = { lt1m: wdHours, '1_3m': weHours };
+    safeCfg.main[`__WC_PPC_${effIso}__`] = { output: planPpc, wos: weekendTarget };
+
+    // Sync active today defaults to __WC_PP_DEFAULTS__
+    const activeToday = resolveWcTargetForDate(safeCfg, new Date());
+    safeCfg.main.__WC_PP_DEFAULTS__ = {
+      output: activeToday.groupTarget,
+      wos: activeToday.weekendTarget > 0 ? activeToday.weekendGroupTarget : activeToday.groupTarget
+    };
+    safeCfg.matrix.__WC_PP_DEFAULTS__ = {
+      lt1m: activeToday.weekdayHours,
+      '1_3m': activeToday.weekendHours
+    };
+    safeCfg.wcPpDefaults = {
+      weekdayTarget: activeToday.groupTarget,
+      weekendTarget: activeToday.weekendTarget > 0 ? activeToday.weekendGroupTarget : activeToday.groupTarget,
+      weekdayHours: activeToday.weekdayHours,
+      weekendHours: activeToday.weekendHours,
+      planPpc: activeToday.planPpc,
+      targetWireCollect: activeToday.targetWireCollect,
+      targetCc: activeToday.targetCc
+    };
+    return safeCfg;
+  }
+
+  function deleteWcTargetVersion(cfg, effectiveFrom) {
+    if (!cfg || typeof cfg !== 'object') return cfg;
+    const iso = normalizeTargetIsoDate(effectiveFrom);
+    if (cfg.main) {
+      delete cfg.main[`__WC_EFF_${iso}__`];
+      delete cfg.main[`__WC_PPC_${iso}__`];
+    }
+    if (cfg.matrix) {
+      delete cfg.matrix[`__WC_EFF_${iso}__`];
+    }
+    const activeToday = resolveWcTargetForDate(cfg, new Date());
+    if (!cfg.main) cfg.main = {};
+    if (!cfg.matrix) cfg.matrix = {};
+    cfg.main.__WC_PP_DEFAULTS__ = {
+      output: activeToday.groupTarget,
+      wos: activeToday.weekendTarget > 0 ? activeToday.weekendGroupTarget : activeToday.groupTarget
+    };
+    cfg.matrix.__WC_PP_DEFAULTS__ = {
+      lt1m: activeToday.weekdayHours,
+      '1_3m': activeToday.weekendHours
+    };
+    return cfg;
+  }
+
   function computeEffectiveTargetForMp(line, mp, refDate) {
     const cfg = loadLineTargetConfig(line);
     const sec = mp.section || '-';
-    const base = cfg.main[sec] || { output: 0, wos: 0 };
+    const base = resolveSectionTargetForDate(cfg, sec, refDate);
     const mat = cfg.matrix[sec] || {};
     const tenure = calculateTenure(mp.joinDate, refDate);
     const bucket = TENURE_BUCKETS.find(b => b.key === tenure.bucketKey);
@@ -4414,13 +4777,13 @@
     const allNiks = getAllNiksForMp(mp);
     const targetCfg = loadLineTargetConfig(canon);
     const secKey = mp.section || '-';
-    const baseTgt = targetCfg.main[secKey] || { output: 0, wos: 0 };
     const matTgt = targetCfg.matrix[secKey] || {};
-    const baseOut = Number(baseTgt.output || 0);
-    const baseWos = Number(baseTgt.wos || 0);
     const joinStart = parseFlexibleDate(mp.joinDate);
 
     function getEffTargetForDate(refDateObj) {
+      const resolvedBase = resolveSectionTargetForDate(targetCfg, secKey, refDateObj);
+      const baseOut = Number(resolvedBase.output || 0);
+      const baseWos = Number(resolvedBase.wos || 0);
       if (baseOut <= 0 && baseWos <= 0) {
         return { effOutput: 0, effWos: 0 };
       }
@@ -4894,6 +5257,8 @@
     saveMasterPool,
     loadLineRoster,
     saveLineRoster,
+    loadWireCollectSectionRoster,
+    isMpActiveOnDate,
     loadAchievementLineRoster,
     saveAchievementLineRoster,
     getExcludedMpKeys,
@@ -4940,6 +5305,12 @@
     fetchLineTargetFromCloud,
     subscribeLineTargetCloud,
     syncAllLineTargetsFromCloud,
+    resolveSectionTargetForDate,
+    upsertSectionTargetVersion,
+    listWcTargetVersions,
+    resolveWcTargetForDate,
+    upsertWcTargetVersion,
+    deleteWcTargetVersion,
     computeEffectiveTargetForMp,
     buildUnifiedMpChronology,
     monthKey,

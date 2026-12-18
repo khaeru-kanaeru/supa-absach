@@ -95,22 +95,25 @@
           </div>
           <div class="brand-titles">
             <h1 class="brand-title">Distribusi MP (Master Database)</h1>
-            <p class="brand-sub" id="gsheetSyncMeta">Master MP (Google Sheets) &amp; Database Operasional Supabase</p>
+            <p class="brand-sub" id="gsheetSyncMeta">Master MP (GSheets) &amp; Database Supabase</p>
           </div>
         </div>
 
-        <nav class="nav-tabs" aria-label="Menu Distribusi MP">
-          <button type="button" class="nav-tab active" data-tab="master" id="tabBtnMaster">Daftar Master MP <span class="master-tab-orphan-count hidden" id="masterTabOrphanCount" title="MP dikeluarkan &amp; belum memiliki line lain"></span></button>
-          <button type="button" class="nav-tab" data-tab="audit" id="tabBtnAudit">Audit Log <span class="audit-tab-count hidden" id="auditTabPendingCount"></span></button>
-        </nav>
+        <div class="header-center">
+          <nav class="nav-tabs" aria-label="Menu Distribusi MP">
+            <button type="button" class="nav-tab active" data-tab="master" id="tabBtnMaster">Daftar Master MP <span class="master-tab-orphan-count hidden" id="masterTabOrphanCount" title="MP dikeluarkan &amp; belum memiliki line lain"></span></button>
+            <button type="button" class="nav-tab" data-tab="audit" id="tabBtnAudit">Audit Log <span class="audit-tab-count hidden" id="auditTabPendingCount"></span></button>
+          </nav>
+        </div>
 
         <div class="header-right">
-          ${showHomeBtn ? `<a href="${C.appUrl('index.html')}" class="btn">${C.ICONS.home}<span>Portal</span></a>` : ''}
-          <button type="button" class="btn" id="btnPullGsheets" title="Tarik ulang Master MP dari Google Sheets &amp; sinkronkan data 8 Line dari Supabase">${C.ICONS.refresh}<span>Tarik MP (GSheets)</span></button>
-          <button type="button" class="btn btn-success" id="btnSyncAllLines" title="Push &amp; Validasi Roster ke Semua Line">${C.ICONS.refresh}<span>Push Line</span></button>
-          <button type="button" class="btn" id="btnBatchInputMp" title="Batch Input MP (Copy-Paste / Upload Excel Template Google Sheets)">${C.ICONS.excel}<span>Batch Input MP</span></button>
-          <button type="button" class="btn" id="btnMigrateGsheetToSupabase" title="Migrasi data Master MP, Absensi, &amp; Achievements dari Google Sheets ke Supabase">${C.ICONS.save}<span>Migrasi GSheet → Supabase</span></button>
-          <button type="button" class="btn btn-primary" id="btnAddMp" title="Tambah Manpower Baru">${C.ICONS.plus}<span>Tambah MP</span></button>
+          ${showHomeBtn ? `<a href="${C.appUrl('index.html')}" class="btn btn-sm" title="Kembali ke Portal Utama">${C.ICONS.home}<span>Portal</span></a><span class="header-divider"></span>` : ''}
+          <button type="button" class="btn btn-sm" id="btnPullGsheets" title="Tarik ulang Master MP dari Google Sheets &amp; sinkronkan data 8 Line dari Supabase">${C.ICONS.refresh}<span>Tarik MP</span></button>
+          <button type="button" class="btn btn-sm btn-success" id="btnSyncAllLines" title="Push &amp; Validasi Roster ke Semua Line">${C.ICONS.refresh}<span>Push Line</span></button>
+          <button type="button" class="btn btn-sm" id="btnBatchInputMp" title="Batch Input MP (Copy-Paste / Upload Excel Template Google Sheets)">${C.ICONS.excel}<span>Batch MP</span></button>
+          <button type="button" class="btn btn-sm" id="btnMigrateGsheetToSupabase" title="Migrasi data Master MP, Absensi, &amp; Achievements dari Google Sheets ke Supabase">${C.ICONS.save}<span>Migrasi Cloud</span></button>
+          <span class="header-divider"></span>
+          <button type="button" class="btn btn-sm btn-primary" id="btnAddMp" title="Tambah Manpower Baru">${C.ICONS.plus}<span>Tambah MP</span></button>
         </div>
       </header>
 

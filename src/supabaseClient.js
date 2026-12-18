@@ -115,6 +115,151 @@ function validateGoogleScriptBackupUrl(rawUrl) {
   }
 }
 
+function fetchWithTimeout(input, init, timeoutMs = 20000) {
+  if (typeof fetch !== 'function') {
+    return Promise.reject(new Error('fetch API tidak tersedia.'));
+  }
+  const ms = Math.max(1000, Number(timeoutMs) || 20000);
+  const opts = init ? { ...init } : {};
+  const extSignal = opts.signal;
+
+  if (typeof AbortController === 'undefined') {
+    return fetch(input, opts);
+  }
+
+  const controller = new AbortController();
+  let timedOut = false;
+  let onExtAbort = null;
+
+  if (extSignal) {
+    if (extSignal.aborted) {
+      controller.abort();
+    } else {
+      onExtAbort = () => controller.abort();
+      extSignal.addEventListener('abort', onExtAbort, { once: true });
+    }
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try { controller.abort(); } catch (_e) { /* ignore */ }
+  }, ms);
+
+  opts.signal = controller.signal;
+
+  return fetch(input, opts).catch((err) => {
+    if (timedOut) {
+      const timeoutErr = new Error(`Koneksi timeout setelah ${Math.round(ms / 1000)} detik.`);
+      timeoutErr.isTimeout = true;
+      throw timeoutErr;
+    }
+    throw err;
+  }).finally(() => {
+    clearTimeout(timer);
+    if (extSignal && onExtAbort) {
+      try { extSignal.removeEventListener('abort', onExtAbort); } catch (_e) { /* ignore */ }
+    }
+  });
+}
+
+let _preferServerReadProxyUntil = 0;
+let _serverReadProxyUnavailableUntil = 0;
+
+function canUseServerReadProxy() {
+  if (typeof fetch !== 'function') return false;
+  if (typeof window === 'undefined' || !window.location) return false;
+  const proto = String(window.location.protocol || '');
+  if (proto !== 'http:' && proto !== 'https:') return false;
+  return Date.now() >= _serverReadProxyUnavailableUntil;
+}
+
+async function fetchViaServerReadProxy(params, timeoutMs = 20000) {
+  if (!canUseServerReadProxy()) {
+    const unavailableErr = new Error('Server read proxy tidak tersedia.');
+    unavailableErr.proxyUnavailable = true;
+    throw unavailableErr;
+  }
+  const usp = new URLSearchParams();
+  Object.keys(params || {}).forEach((k) => {
+    if (params[k] !== undefined && params[k] !== null && params[k] !== '') {
+      usp.set(k, String(params[k]));
+    }
+  });
+  const proxyUrl = `${getProxyBasePrefix()}/api/supabase-read?${usp.toString()}`;
+  const res = await fetchWithTimeout(proxyUrl, { method: 'GET', cache: 'no-store' }, timeoutMs);
+  const text = await res.text();
+  const trimmed = String(text || '').replace(/^\uFEFF/, '').trimStart();
+  if (res.status === 404 || res.status === 405 || trimmed.startsWith('<')) {
+    _serverReadProxyUnavailableUntil = Date.now() + 10 * 60 * 1000;
+    const err = new Error('Endpoint /api/supabase-read tidak tersedia di host ini.');
+    err.proxyUnavailable = true;
+    throw err;
+  }
+  let json = null;
+  try {
+    json = trimmed ? JSON.parse(trimmed) : null;
+  } catch (_e) {
+    throw new Error(`Respons proxy Supabase tidak valid (HTTP ${res.status}).`);
+  }
+  if (!res.ok || !json || json.ok === false) {
+    throw new Error((json && json.error) || `Proxy Supabase mengembalikan HTTP ${res.status}`);
+  }
+  return json;
+}
+
+function raceWithTimeout(promise, ms, label) {
+  let timer = null;
+  return new Promise((resolve, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`Koneksi ${label || 'Supabase'} timeout setelah ${Math.round(ms / 1000)} detik.`);
+      err.isTimeout = true;
+      reject(err);
+    }, ms);
+    Promise.resolve(promise).then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function executeReadWithFallback(proxyParams, directFn, label) {
+  const proxyAllowed = canUseServerReadProxy();
+  const preferProxy = proxyAllowed && Date.now() < _preferServerReadProxyUntil;
+
+  if (preferProxy) {
+    try {
+      return await fetchViaServerReadProxy(proxyParams, 22000);
+    } catch (proxyErr) {
+      if (!proxyErr || !proxyErr.proxyUnavailable) {
+        // Temporary proxy hiccup -> fall through to direct
+      }
+    }
+  }
+
+  // Try direct Supabase first; if server proxy is available, fail over rapidly (6s) when browser ISP stalls
+  const firstDirectTimeout = proxyAllowed ? 6000 : 20000;
+  try {
+    return await raceWithTimeout(directFn(), firstDirectTimeout, label);
+  } catch (directErr) {
+    if (proxyAllowed) {
+      try {
+        const proxyData = await fetchViaServerReadProxy(proxyParams, 22000);
+        _preferServerReadProxyUntil = Date.now() + 10 * 60 * 1000;
+        return proxyData;
+      } catch (_proxyErr) {
+        // If proxy failed or unavailable, attempt one final direct retry with generous timeout
+      }
+    }
+    return await raceWithTimeout(directFn(), 22000, label);
+  }
+}
+
 async function sendGsheetBackupWrite(targetKind, bodyPayload) {
   if (typeof fetch !== 'function' || !bodyPayload || typeof bodyPayload !== 'object') {
     return { ok: false, skipped: true };
@@ -125,12 +270,12 @@ async function sendGsheetBackupWrite(targetKind, bodyPayload) {
   const proxyUrl = `${getProxyBasePrefix()}/api/gsheet-proxy`;
 
   try {
-    const res = await fetch(proxyUrl, {
+    const res = await fetchWithTimeout(proxyUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: serialized,
       keepalive: canKeepalive
-    });
+    }, 10000);
     const text = await res.text();
     const trimmed = String(text || '').replace(/^\uFEFF/, '').trimStart();
     if (res.ok && trimmed && !trimmed.startsWith('<')) {
@@ -163,12 +308,12 @@ async function sendGsheetBackupWrite(targetKind, bodyPayload) {
     delete cleanBody.targetUrl;
     const directPayload = JSON.stringify(cleanBody);
 
-    const directRes = await fetch(directUrl, {
+    const directRes = await fetchWithTimeout(directUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       body: directPayload,
       keepalive: directPayload.length < 60000
-    });
+    }, 10000);
     return { ok: directRes.ok, via: 'direct' };
   } catch (_directErr) {
     return { ok: false, via: 'direct' };
@@ -200,6 +345,7 @@ function getSupabaseClient() {
       storageKey: 'sb-monitoring-nopersist'
     },
     global: {
+      fetch: (input, init) => fetchWithTimeout(input, init, 20000),
       headers: {
         'x-client-info': 'production-monitoring-web'
       }
@@ -215,16 +361,61 @@ function getSupabaseClient() {
 }
 
 /**
- * Fetches all matching rows across PostgREST 1,000-row page limits using deterministic pagination.
- * `buildQuery(from, to)` must return a Supabase query builder with `.range(from, to)` applied.
+ * Fetches all matching rows across PostgREST 1,000-row page limits using deterministic pagination
+ * with automatic per-page retry and parallel tail-page fetching when total count is available.
+ * `buildQuery(from, to, isFirstPage)` must return a Supabase query builder with `.range(from, to)` applied.
  */
 async function fetchAllPagedRows(buildQuery, pageSize = 1000) {
-  const allRows = [];
-  let from = 0;
-  const maxPages = 100; // safety guard up to 100,000 rows
-  for (let page = 0; page < maxPages; page++) {
+  const runPage = async (from, to, isFirstPage) => {
+    let lastError = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await buildQuery(from, to, isFirstPage);
+        if (!res || !res.error) return res || { data: [], error: null, count: null };
+        lastError = res.error;
+      } catch (err) {
+        lastError = err;
+      }
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 350));
+      }
+    }
+    return { data: null, error: lastError, count: null };
+  };
+
+  const first = await runPage(0, pageSize - 1, true);
+  if (first.error) {
+    return { data: null, error: first.error };
+  }
+  const firstBatch = Array.isArray(first.data) ? first.data : [];
+  const allRows = firstBatch.slice();
+  if (firstBatch.length < pageSize) {
+    return { data: allRows, error: null };
+  }
+
+  // If count is known from page 0, fetch remaining pages in small parallel batches of 3
+  if (Number.isFinite(first.count) && first.count > pageSize) {
+    const cappedTotal = Math.min(first.count, 100000);
+    const ranges = [];
+    for (let from = pageSize; from < cappedTotal; from += pageSize) {
+      ranges.push([from, Math.min(from + pageSize - 1, cappedTotal - 1)]);
+    }
+    for (let i = 0; i < ranges.length; i += 3) {
+      const slice = ranges.slice(i, i + 3);
+      const results = await Promise.all(slice.map(([f, t]) => runPage(f, t, false)));
+      for (const r of results) {
+        if (r.error) return { data: null, error: r.error };
+        if (Array.isArray(r.data) && r.data.length > 0) allRows.push(...r.data);
+      }
+    }
+    return { data: allRows, error: null };
+  }
+
+  let from = pageSize;
+  const maxPages = 100;
+  for (let page = 1; page < maxPages; page++) {
     const to = from + pageSize - 1;
-    const { data, error } = await buildQuery(from, to);
+    const { data, error } = await runPage(from, to, false);
     if (error) {
       return { data: null, error };
     }
@@ -379,9 +570,15 @@ function extractGsheetManpowerArray(rawPayload) {
   return [];
 }
 
+let _gsheetMasterPullInFlight = null;
+let _lastGsheetMasterSyncAt = 0;
+let _lastLocalMasterWriteAt = 0;
+let _masterFetchInFlight = null;
+
 async function pullMasterManpowerFromGoogleSheets() {
   if (typeof fetch !== 'function') return [];
-  const cb = Date.now();
+  if (_gsheetMasterPullInFlight) return _gsheetMasterPullInFlight;
+
   const tryParseJsonText = (rawText) => {
     const trimmed = String(rawText || '').replace(/^\uFEFF/, '').trimStart();
     if (!trimmed || trimmed.startsWith('<')) return null;
@@ -392,45 +589,56 @@ async function pullMasterManpowerFromGoogleSheets() {
     }
   };
 
-  try {
-    const res = await fetch(`${getProxyBasePrefix()}/api/gsheet-proxy?action=getManpower&_cb=${cb}`, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      cache: 'no-store'
-    });
-    if (res.ok) {
-      const json = tryParseJsonText(await res.text());
-      if (json && json.ok !== false) {
-        const arr = extractGsheetManpowerArray(json);
-        if (arr.length > 0) return arr.map(mapDbRowToManpower).filter(Boolean);
+  _gsheetMasterPullInFlight = (async () => {
+    const cb = Date.now();
+    try {
+      const res = await fetchWithTimeout(`${getProxyBasePrefix()}/api/gsheet-proxy?action=getManpower&_cb=${cb}`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        cache: 'no-store'
+      }, 9000);
+      if (res.ok) {
+        const json = tryParseJsonText(await res.text());
+        if (json && json.ok !== false) {
+          const arr = extractGsheetManpowerArray(json);
+          if (arr.length > 0) {
+            _lastGsheetMasterSyncAt = Date.now();
+            return arr.map(mapDbRowToManpower).filter(Boolean);
+          }
+        }
       }
+    } catch (_e) {
+      // fallback below
     }
-  } catch (_e) {
-    // fallback below
-  }
 
-  // Fallback direct HTTPS call (e.g. when running on static hosting / GitHub Pages without Node proxy)
-  try {
-    const cfg = getRuntimeConfig();
-    if (!cfg.masterScriptUrl) return [];
-    const parsedUrl = new URL(cfg.masterScriptUrl);
-    if (parsedUrl.protocol !== 'https:' || !/^script\.google(usercontent)?\.com$/i.test(parsedUrl.hostname)) {
+    // Fallback direct HTTPS call (e.g. when running on static hosting / GitHub Pages without Node proxy)
+    try {
+      const cfg = getRuntimeConfig();
+      if (!cfg.masterScriptUrl) return [];
+      const parsedUrl = new URL(cfg.masterScriptUrl);
+      if (parsedUrl.protocol !== 'https:' || !/^script\.google(usercontent)?\.com$/i.test(parsedUrl.hostname)) {
+        return [];
+      }
+      parsedUrl.searchParams.set('action', 'getManpower');
+      parsedUrl.searchParams.set('_cb', String(cb));
+      const directRes = await fetchWithTimeout(parsedUrl.toString(), { method: 'GET', cache: 'no-store' }, 9000);
+      if (!directRes.ok) return [];
+      const directJson = tryParseJsonText(await directRes.text());
+      if (!directJson) return [];
+      const arr = extractGsheetManpowerArray(directJson);
+      if (arr.length > 0) {
+        _lastGsheetMasterSyncAt = Date.now();
+      }
+      return arr.map(mapDbRowToManpower).filter(Boolean);
+    } catch (_e) {
       return [];
     }
-    parsedUrl.searchParams.set('action', 'getManpower');
-    parsedUrl.searchParams.set('_cb', String(cb));
-    const directRes = await fetch(parsedUrl.toString(), { method: 'GET', cache: 'no-store' });
-    if (!directRes.ok) return [];
-    const directJson = tryParseJsonText(await directRes.text());
-    if (!directJson) return [];
-    const arr = extractGsheetManpowerArray(directJson);
-    return arr.map(mapDbRowToManpower).filter(Boolean);
-  } catch (_e) {
-    return [];
-  }
-}
+  })().finally(() => {
+    _gsheetMasterPullInFlight = null;
+  });
 
-let _lastLocalMasterWriteAt = 0;
+  return _gsheetMasterPullInFlight;
+}
 
 async function syncManpowerListToSupabaseSilently(mpList) {
   try {
@@ -456,51 +664,98 @@ async function syncManpowerListToSupabaseSilently(mpList) {
   }
 }
 
+function scheduleBackgroundGsheetMasterRefresh() {
+  if (_gsheetMasterPullInFlight) return;
+  if (Date.now() - _lastGsheetMasterSyncAt < 120000) return;
+  if (Date.now() - _lastLocalMasterWriteAt < 15000) return;
+  void pullMasterManpowerFromGoogleSheets()
+    .then((gsheetMps) => {
+      if (Array.isArray(gsheetMps) && gsheetMps.length > 0) {
+        return syncManpowerListToSupabaseSilently(gsheetMps);
+      }
+      return null;
+    })
+    .catch(() => null);
+}
+
 async function fetchMasterManpower(options) {
   const opts = options || {};
-  const withinLocalWriteCooldown = !opts.forceGsheet && (Date.now() - _lastLocalMasterWriteAt < 15000);
+  const forceGsheet = Boolean(opts.forceGsheet || opts.force);
+  if (!forceGsheet && _masterFetchInFlight) {
+    return _masterFetchInFlight;
+  }
 
-  // Read Supabase manpower table (paginated across PostgREST 1,000-row limit)
-  const supabase = getSupabaseClient();
-  let sbMps = [];
-  if (supabase) {
-    try {
-      const { tables } = getRuntimeConfig();
-      const { data, error } = await fetchAllPagedRows((from, to) =>
-        supabase
-          .from(tables.manpower)
-          .select('*')
-          .order('line', { ascending: true })
-          .order('shift', { ascending: true })
-          .order('name', { ascending: true })
-          .order('nik', { ascending: true })
-          .range(from, to)
-      );
-      if (!error && Array.isArray(data)) {
-        sbMps = data.map(mapDbRowToManpower).filter(Boolean);
+  const runFetch = async () => {
+    const withinLocalWriteCooldown = !forceGsheet && (Date.now() - _lastLocalMasterWriteAt < 15000);
+
+    // Read Supabase manpower table first (paginated across PostgREST 1,000-row limit, with server proxy fallback)
+    const supabase = getSupabaseClient();
+    let sbMps = [];
+    if (supabase) {
+      try {
+        const { tables } = getRuntimeConfig();
+        const result = await executeReadWithFallback(
+          { action: 'manpower' },
+          async () => {
+            const { data, error } = await fetchAllPagedRows((from, to, isFirst) =>
+              supabase
+                .from(tables.manpower)
+                .select('*', isFirst ? { count: 'exact' } : undefined)
+                .order('line', { ascending: true })
+                .order('shift', { ascending: true })
+                .order('name', { ascending: true })
+                .order('nik', { ascending: true })
+                .range(from, to)
+            );
+            if (error) throw formatSupabaseError(error, 'fetchMasterManpower');
+            return { rows: data || [] };
+          },
+          'Master MP'
+        );
+        if (result && Array.isArray(result.rows)) {
+          sbMps = result.rows.map(mapDbRowToManpower).filter(Boolean);
+        }
+      } catch (_e) {
+        sbMps = [];
       }
-    } catch (_e) {
-      sbMps = [];
     }
+
+    // Fast path: when Supabase already has Master MP and caller didn't explicitly force a blocking GSheet pull,
+    // return Supabase rows immediately (~200ms) and refresh GSheets in background so UI never stalls at 92%!
+    if (!forceGsheet && sbMps.length > 0) {
+      if (!withinLocalWriteCooldown) {
+        scheduleBackgroundGsheetMasterRefresh();
+      }
+      return sbMps;
+    }
+
+    // Right after a local write (e.g. Distribusi MP or Jadikan Indirect), prefer fresh Supabase state
+    if (withinLocalWriteCooldown && sbMps.length > 0) {
+      return sbMps;
+    }
+
+    // Explicit forceGsheet OR empty Supabase table: pull from Google Sheets (9s timeout) -> mirror into Supabase
+    const gsheetMps = await pullMasterManpowerFromGoogleSheets();
+    if (gsheetMps.length > 0) {
+      await syncManpowerListToSupabaseSilently(gsheetMps);
+      return gsheetMps;
+    }
+
+    if (sbMps.length > 0) {
+      return sbMps;
+    }
+
+    return [];
+  };
+
+  if (!forceGsheet) {
+    _masterFetchInFlight = runFetch().finally(() => {
+      _masterFetchInFlight = null;
+    });
+    return _masterFetchInFlight;
   }
 
-  // Right after a local write (e.g. Distribusi MP or Jadikan Indirect), prefer fresh Supabase state
-  if (withinLocalWriteCooldown && sbMps.length > 0) {
-    return sbMps;
-  }
-
-  // Primary source for Master Manpower Database: Google Sheets -> mirror into Supabase
-  const gsheetMps = await pullMasterManpowerFromGoogleSheets();
-  if (gsheetMps.length > 0) {
-    await syncManpowerListToSupabaseSilently(gsheetMps);
-    return gsheetMps;
-  }
-
-  if (sbMps.length > 0) {
-    return sbMps;
-  }
-
-  return [];
+  return runFetch();
 }
 
 async function overwriteMasterManpower(records, nikHistoryMap) {
@@ -868,25 +1123,52 @@ function mapAttendanceRowsToUiPayload(canonLine, year, month, rows) {
   };
 }
 
+const _latestYmInFlight = new Map();
+const _attendanceMonthInFlight = new Map();
+const _achievementsMonthInFlight = new Map();
+
 async function resolveLatestYearMonthForTable(tableName, canonLine) {
   const supabase = getSupabaseClient();
   if (!supabase) throw createUnconfiguredError();
 
-  const { data, error } = await supabase
-    .from(tableName)
-    .select('year, month')
-    .eq('line', canonLine)
-    .order('year', { ascending: false })
-    .order('month', { ascending: false })
-    .limit(1);
+  const dedupeKey = `${tableName}|${canonLine}`;
+  if (_latestYmInFlight.has(dedupeKey)) {
+    return _latestYmInFlight.get(dedupeKey);
+  }
 
-  if (error) {
-    throw formatSupabaseError(error, `resolveLatestYearMonth:${tableName}`);
-  }
-  if (Array.isArray(data) && data.length > 0 && data[0].year && data[0].month) {
-    return { year: Number(data[0].year), month: Number(data[0].month) };
-  }
-  return null;
+  const job = executeReadWithFallback(
+    { action: 'latest_ym', table: tableName, line: canonLine },
+    async () => {
+      const { data, error } = await supabase
+        .from(tableName)
+        .select('year, month')
+        .eq('line', canonLine)
+        .order('year', { ascending: false })
+        .order('month', { ascending: false })
+        .limit(1);
+
+      if (error) {
+        throw formatSupabaseError(error, `resolveLatestYearMonth:${tableName}`);
+      }
+      if (Array.isArray(data) && data.length > 0 && data[0].year && data[0].month) {
+        return { year: Number(data[0].year), month: Number(data[0].month) };
+      }
+      return { year: null, month: null };
+    },
+    `latest_ym:${tableName}`
+  ).then((res) => {
+    if (res && res.year && res.month) {
+      return { year: Number(res.year), month: Number(res.month) };
+    }
+    return null;
+  }).finally(() => {
+    if (_latestYmInFlight.get(dedupeKey) === job) {
+      _latestYmInFlight.delete(dedupeKey);
+    }
+  });
+
+  _latestYmInFlight.set(dedupeKey, job);
+  return job;
 }
 
 async function fetchAttendanceMonth(line, year, month) {
@@ -908,22 +1190,40 @@ async function fetchAttendanceMonth(line, year, month) {
     targetM = latest.month;
   }
 
-  const { data, error } = await fetchAllPagedRows((from, to) =>
-    supabase
-      .from(tables.attendance)
-      .select('id, nik, day, status, name, section, shift, mode')
-      .eq('line', canon)
-      .eq('year', targetY)
-      .eq('month', targetM)
-      .order('id', { ascending: true })
-      .range(from, to)
-  );
-
-  if (error) {
-    throw formatSupabaseError(error, 'fetchAttendanceMonth');
+  const dedupeKey = `${canon}|${targetY}|${targetM}`;
+  if (_attendanceMonthInFlight.has(dedupeKey)) {
+    return _attendanceMonthInFlight.get(dedupeKey);
   }
 
-  return mapAttendanceRowsToUiPayload(canon, targetY, targetM, data || []);
+  const job = executeReadWithFallback(
+    { action: 'attendance', line: canon, year: targetY, month: targetM },
+    async () => {
+      const { data, error } = await fetchAllPagedRows((from, to, isFirst) =>
+        supabase
+          .from(tables.attendance)
+          .select('nik, day, status', isFirst ? { count: 'exact' } : undefined)
+          .eq('line', canon)
+          .eq('year', targetY)
+          .eq('month', targetM)
+          .order('nik', { ascending: true })
+          .order('day', { ascending: true })
+          .range(from, to)
+      );
+      if (error) {
+        throw formatSupabaseError(error, 'fetchAttendanceMonth');
+      }
+      return { rows: data || [] };
+    },
+    `Absensi ${canon} ${targetY}-${pad2(targetM)}`
+  ).then((res) => mapAttendanceRowsToUiPayload(canon, targetY, targetM, (res && res.rows) || []))
+    .finally(() => {
+      if (_attendanceMonthInFlight.get(dedupeKey) === job) {
+        _attendanceMonthInFlight.delete(dedupeKey);
+      }
+    });
+
+  _attendanceMonthInFlight.set(dedupeKey, job);
+  return job;
 }
 
 async function saveBatchAttendance(payload) {
@@ -1054,11 +1354,48 @@ function mapAchievementRowsToUiPayload(canonLine, year, month, rows) {
   const WOS = {};
   const DOWNTIME = {};
   const STATUS = {};
+  const WC_PP_META = { A: {}, B: {}, SUMMARY: {} };
+  let hasWcPpMeta = false;
 
   (rows || []).forEach((row) => {
     const nik = String(row.nik || '').trim();
     const day = Number(row.day);
     if (!nik || !day) return;
+
+    const rawMode = typeof row.mode === 'string' ? row.mode.trim() : '';
+    if (canonLine === 'WIRE COLLECT' && rawMode.startsWith('WCPP:')) {
+      try {
+        const parsedMeta = JSON.parse(rawMode.slice(5));
+        if (parsedMeta && typeof parsedMeta === 'object') {
+          const shKey = nik === 'WC_SHIFT_A' ? 'A' : (nik === 'WC_SHIFT_B' ? 'B' : '');
+          if (shKey) {
+            const obj = {};
+            if (parsedMeta.t !== undefined) obj.target = Number(parsedMeta.t);
+            if (parsedMeta.o !== undefined) obj.output = Number(parsedMeta.o);
+            if (parsedMeta.m !== undefined) obj.mode = String(parsedMeta.m).toUpperCase();
+            if (parsedMeta.h !== undefined) obj.hkw = Number(parsedMeta.h);
+            if (parsedMeta.c !== undefined) obj.cc = Number(parsedMeta.c);
+            if (parsedMeta.ml !== undefined) obj.mpLine = Number(parsedMeta.ml);
+            if (parsedMeta.ab !== undefined) obj.absent = Number(parsedMeta.ab);
+            if (parsedMeta.am !== undefined) obj.actMp = Number(parsedMeta.am);
+            if (parsedMeta.mc !== undefined) obj.mpCc = Number(parsedMeta.mc);
+            if (parsedMeta.mh !== undefined) obj.totalMh = Number(parsedMeta.mh);
+            if (Object.keys(obj).length > 0) {
+              WC_PP_META[shKey][day] = obj;
+              hasWcPpMeta = true;
+            }
+          }
+          if (parsedMeta.p !== undefined || parsedMeta.ct !== undefined || parsedMeta.m !== undefined) {
+            const sumObj = WC_PP_META.SUMMARY[day] || {};
+            if (parsedMeta.p !== undefined) sumObj.planPpc = Number(parsedMeta.p);
+            if (parsedMeta.ct !== undefined) sumObj.ccTarget = Number(parsedMeta.ct);
+            if (parsedMeta.m !== undefined && !sumObj.mode) sumObj.mode = String(parsedMeta.m).toUpperCase();
+            WC_PP_META.SUMMARY[day] = sumObj;
+            hasWcPpMeta = true;
+          }
+        }
+      } catch (_e) { /* ignore malformed mode JSON */ }
+    }
 
     const status = String(row.status || '').trim().toUpperCase();
     if (status === 'LIBUR') {
@@ -1081,6 +1418,16 @@ function mapAchievementRowsToUiPayload(canonLine, year, month, rows) {
     }
   });
 
+  const achievements = {
+    OUTPUT,
+    WOS,
+    DOWNTIME,
+    STATUS
+  };
+  if (hasWcPpMeta) {
+    achievements.WC_PP_META = WC_PP_META;
+  }
+
   return {
     ok: true,
     success: true,
@@ -1088,12 +1435,7 @@ function mapAchievementRowsToUiPayload(canonLine, year, month, rows) {
     year: year ? Number(year) : null,
     month: month ? Number(month) : null,
     sheet: (year && month) ? `ACHIEVEMENT_${year}_${pad2(month)}` : null,
-    achievements: {
-      OUTPUT,
-      WOS,
-      DOWNTIME,
-      STATUS
-    }
+    achievements
   };
 }
 
@@ -1116,22 +1458,44 @@ async function fetchAchievementsMonth(line, year, month) {
     targetM = latest.month;
   }
 
-  const { data, error } = await fetchAllPagedRows((from, to) =>
-    supabase
-      .from(tables.achievements)
-      .select('id, nik, day, output, wos, downtime, status, name, section, shift, mode')
-      .eq('line', canon)
-      .eq('year', targetY)
-      .eq('month', targetM)
-      .order('id', { ascending: true })
-      .range(from, to)
-  );
-
-  if (error) {
-    throw formatSupabaseError(error, 'fetchAchievementsMonth');
+  const dedupeKey = `${canon}|${targetY}|${targetM}`;
+  if (_achievementsMonthInFlight.has(dedupeKey)) {
+    return _achievementsMonthInFlight.get(dedupeKey);
   }
 
-  return mapAchievementRowsToUiPayload(canon, targetY, targetM, data || []);
+  const selectCols = canon === 'WIRE COLLECT'
+    ? 'nik, day, output, wos, downtime, status, mode'
+    : 'nik, day, output, wos, downtime, status';
+
+  const job = executeReadWithFallback(
+    { action: 'achievements', line: canon, year: targetY, month: targetM },
+    async () => {
+      const { data, error } = await fetchAllPagedRows((from, to, isFirst) =>
+        supabase
+          .from(tables.achievements)
+          .select(selectCols, isFirst ? { count: 'exact' } : undefined)
+          .eq('line', canon)
+          .eq('year', targetY)
+          .eq('month', targetM)
+          .order('nik', { ascending: true })
+          .order('day', { ascending: true })
+          .range(from, to)
+      );
+      if (error) {
+        throw formatSupabaseError(error, 'fetchAchievementsMonth');
+      }
+      return { rows: data || [] };
+    },
+    `Achievement ${canon} ${targetY}-${pad2(targetM)}`
+  ).then((res) => mapAchievementRowsToUiPayload(canon, targetY, targetM, (res && res.rows) || []))
+    .finally(() => {
+      if (_achievementsMonthInFlight.get(dedupeKey) === job) {
+        _achievementsMonthInFlight.delete(dedupeKey);
+      }
+    });
+
+  _achievementsMonthInFlight.set(dedupeKey, job);
+  return job;
 }
 
 async function saveBatchAchievements(payload) {
@@ -1164,9 +1528,10 @@ async function saveBatchAchievements(payload) {
     const hasOut = item?.output !== undefined && item?.output !== null && item?.output !== '';
     const hasWos = item?.wos !== undefined && item?.wos !== null && item?.wos !== '';
     const hasDt = item?.downtime !== undefined && item?.downtime !== null && item?.downtime !== '';
+    const hasWcMode = typeof item?.mode === 'string' && item.mode.trim().startsWith('WCPP:');
     const rowKey = `${canon}|${nik}|${year}|${month}|${day}`;
 
-    if (!status && !hasOut && !hasWos && !hasDt) {
+    if (!status && !hasOut && !hasWos && !hasDt && !hasWcMode) {
       toUpsertMap.delete(rowKey);
       if (!toDeleteByDay.has(day)) toDeleteByDay.set(day, new Set());
       toDeleteByDay.get(day).add(nik);
@@ -1180,7 +1545,7 @@ async function saveBatchAchievements(payload) {
       month,
       day,
       work_date: workDate,
-      output: hasOut ? Number(item.output) || 0 : 0,
+      output: hasOut ? Number(item.output) || 0 : (hasWcMode ? null : 0),
       wos: hasWos ? Number(item.wos) || 0 : 0,
       downtime: hasDt ? Number(item.downtime) || 0 : 0,
       status,
@@ -1266,7 +1631,7 @@ async function saveBatchAchievements(payload) {
 function sanitizeMainMap(rawMain) {
   const out = {};
   if (!rawMain || typeof rawMain !== 'object' || Array.isArray(rawMain)) return out;
-  const keys = Object.keys(rawMain).slice(0, 100);
+  const keys = Object.keys(rawMain).slice(0, 300);
   for (const k of keys) {
     const sec = String(k || '').trim().slice(0, 64);
     if (!sec || sec === '-') continue;
@@ -1285,7 +1650,7 @@ function sanitizeMainMap(rawMain) {
 function sanitizeMatrixMap(rawMatrix) {
   const out = {};
   if (!rawMatrix || typeof rawMatrix !== 'object' || Array.isArray(rawMatrix)) return out;
-  const keys = Object.keys(rawMatrix).slice(0, 100);
+  const keys = Object.keys(rawMatrix).slice(0, 300);
   for (const k of keys) {
     const sec = String(k || '').trim().slice(0, 64);
     if (!sec || sec === '-') continue;
@@ -1366,17 +1731,23 @@ async function fetchLineTarget(line) {
   if (!supabase) return null;
   const { tables } = getRuntimeConfig();
 
-  const { data, error } = await supabase
-    .from(tables.lineTargets)
-    .select('*')
-    .eq('line', canon)
-    .order('section', { ascending: true });
+  const res = await executeReadWithFallback(
+    { action: 'line_targets', line: canon },
+    async () => {
+      const { data, error } = await supabase
+        .from(tables.lineTargets)
+        .select('*')
+        .eq('line', canon)
+        .order('section', { ascending: true });
+      if (error) {
+        throw formatSupabaseError(error, `fetchLineTarget:${canon}`);
+      }
+      return { rows: data || [] };
+    },
+    `Target ${canon}`
+  );
 
-  if (error) {
-    throw formatSupabaseError(error, `fetchLineTarget:${canon}`);
-  }
-
-  return mapLineTargetRowsToConfig(canon, data || []);
+  return mapLineTargetRowsToConfig(canon, (res && res.rows) || []);
 }
 
 async function fetchAllLineTargets() {
@@ -1500,7 +1871,7 @@ async function executeQuery(_target, params) {
   const action = String(p.action || '').trim();
 
   if (action === 'getManpower') {
-    const data = await fetchMasterManpower();
+    const data = await fetchMasterManpower({ forceGsheet: Boolean(p.forceGsheet || p.force) });
     return { ok: true, status: 'success', data };
   }
 

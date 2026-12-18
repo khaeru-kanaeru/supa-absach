@@ -105,7 +105,7 @@
     return undefined;
   }
 
-  function hasAnyDataInAchStore(store) {
+  function hasAnyDataInAchStore(store, line, year, month) {
     if (!store || typeof store !== 'object') return false;
     const keys = ['OUTPUT', 'WOS', 'DOWNTIME', 'STATUS'];
     for (let i = 0; i < keys.length; i++) {
@@ -117,6 +117,10 @@
           if (row && typeof row === 'object' && Object.keys(row).length > 0) return true;
         }
       }
+    }
+    if (line === 'WIRE COLLECT' && year && month) {
+      const wcMeta = C.loadMonthStore('wc_pp_meta', 'WIRE COLLECT', year, month, () => ({ A: {}, B: {} }));
+      if (Object.keys(wcMeta.A || {}).length > 0 || Object.keys(wcMeta.B || {}).length > 0) return true;
     }
     return false;
   }
@@ -152,16 +156,61 @@
         };
       });
 
+    const wcSectionRoster = isWC && typeof C.loadWireCollectSectionRoster === 'function'
+      ? (C.loadWireCollectSectionRoster() || []).map(mp => {
+        const allNiks = typeof C.getAllNiksForMp === 'function' ? C.getAllNiksForMp(mp) : [mp.nik];
+        const primaryNik = String(mp.nik || '');
+        return {
+          ...mp,
+          shiftKey: normShiftBucket(mp.shift),
+          primaryNik,
+          altNiks: allNiks.filter(k => k && k !== primaryNik)
+        };
+      })
+      : [];
+
     const attMap = C.loadMonthStore('attendance', canonLine, year, month, () => ({}));
     const ach = C.loadMonthStore('achievements', canonLine, year, month, () => ({ OUTPUT: {}, WOS: {}, DOWNTIME: {}, STATUS: {} }));
+    const wcMeta = isWC ? C.loadMonthStore('wc_pp_meta', canonLine, year, month, () => ({ A: {}, B: {}, SUMMARY: {} })) : null;
     const targetCfg = C.loadLineTargetConfig(canonLine) || { main: {}, matrix: {} };
 
-    function getEffOutputTarget(mp, dateObj) {
+    function getEffOutputTarget(mp, dateObj, dayNum) {
+      if (isWC) {
+        const shKey = mp.shiftKey === 'B' ? 'B' : 'A';
+        const rec = wcMeta && wcMeta[shKey] && (wcMeta[shKey][dayNum] || wcMeta[shKey][String(dayNum)]);
+        const manualVal = rec && (rec.target !== undefined ? rec.target : rec.TARGET);
+        if (manualVal !== undefined && manualVal !== '' && Number.isFinite(Number(manualVal)) && Number(manualVal) > 0) {
+          return Math.round(Number(manualVal));
+        }
+        const iso = `${year}-${pad2(month)}-${pad2(dayNum)}`;
+        const resolved = typeof C.resolveWcTargetForDate === 'function'
+          ? C.resolveWcTargetForDate(targetCfg, iso)
+          : null;
+        if (resolved) {
+          if (rec && rec.mode === 'CC') {
+            const ccTotal = Number(resolved.targetCc || 0);
+            if (ccTotal <= 0) return 0;
+            const halfCc = Math.round(ccTotal / 2);
+            return shKey === 'A' ? halfCc : Math.max(0, ccTotal - halfCc);
+          }
+          const dow = dateObj.getDay();
+          const isWknd = dow === 0 || dow === 6;
+          if (isWknd && Number(resolved.weekendGroupTarget || 0) > 0) {
+            return Math.round(Number(resolved.weekendGroupTarget));
+          }
+          const gA = Number(resolved.groupTarget || 0);
+          const tot = Number(resolved.targetWireCollect || (gA * 2));
+          return Math.round(shKey === 'A' ? gA : Math.max(0, tot - gA));
+        }
+        return 0;
+      }
+
       const sec = mp.section || '-';
-      const base = (targetCfg.main && targetCfg.main[sec]) || { output: 0, wos: 0 };
+      const base = (typeof C.resolveSectionTargetForDate === 'function')
+        ? C.resolveSectionTargetForDate(targetCfg, sec, dateObj)
+        : ((targetCfg.main && targetCfg.main[sec]) || { output: 0, wos: 0 });
       const baseOut = Number(base.output || 0);
       if (baseOut <= 0) return 0;
-      if (isWC) return Math.round(baseOut);
       const tenure = C.calculateTenure(mp.joinDate, dateObj);
       const mat = (targetCfg.matrix && targetCfg.matrix[sec]) || {};
       const bucket = (C.TENURE_BUCKETS || []).find(b => b.key === tenure.bucketKey);
@@ -194,7 +243,22 @@
       let outNs = 0, tgtNs = 0, dtNs = 0, wosNs = 0, mpCountNs = 0;
       const mpDetails = [];
 
+      if (isWC && wcSectionRoster.length > 0) {
+        wcSectionRoster.forEach(wmp => {
+          if (typeof C.isMpActiveOnDate === 'function' && !C.isMpActiveOnDate(wmp, year, month, d)) return;
+          const ac = normalizeAttCode(resolveDayVal(attMap, wmp.primaryNik, wmp.altNiks, d));
+          if (ac === 'H') {
+            if (wmp.shiftKey === 'A') mpCountA++;
+            else if (wmp.shiftKey === 'B') mpCountB++;
+            else mpCountNs++;
+          }
+        });
+      }
+
       roster.forEach(mp => {
+        if (!isWC && typeof C.isMpActiveOnDate === 'function' && !C.isMpActiveOnDate(mp, year, month, d)) {
+          return;
+        }
         const rawAtt = isWC ? 'H' : resolveDayVal(attMap, mp.primaryNik, mp.altNiks, d);
         const attCode = normalizeAttCode(rawAtt);
         const achStatus = resolveDayVal(ach.STATUS, mp.primaryNik, mp.altNiks, d) || '';
@@ -214,7 +278,7 @@
         const actualDt = hasDt ? Number(rawDt) : 0;
 
         const isActiveMp = isWC ? hasRecord : (!isLibur && (attCode === 'H' || hasRecord));
-        const effTgt = isActiveMp ? getEffOutputTarget(mp, dt) : 0;
+        const effTgt = isActiveMp ? getEffOutputTarget(mp, dt, d) : 0;
 
         if (mp.shiftKey === 'NS' && hasRecord) nsActivityCount++;
 
@@ -223,19 +287,19 @@
           tgtA += effTgt;
           dtA += actualDt;
           wosA += actualWos;
-          if (isActiveMp) mpCountA++;
+          if (!isWC && isActiveMp) mpCountA++;
         } else if (mp.shiftKey === 'B') {
           outB += actualOut;
           tgtB += effTgt;
           dtB += actualDt;
           wosB += actualWos;
-          if (isActiveMp) mpCountB++;
+          if (!isWC && isActiveMp) mpCountB++;
         } else {
           outNs += actualOut;
           tgtNs += effTgt;
           dtNs += actualDt;
           wosNs += actualWos;
-          if (isActiveMp) mpCountNs++;
+          if (!isWC && isActiveMp) mpCountNs++;
         }
 
         if (isActiveMp || hasRecord) {
@@ -814,8 +878,64 @@
       showChart: true,
       selectedDay: null,
       loading: false,
+      loadingPct: 0,
+      loadingText: '',
       fetchedMonths: new Set()
     };
+
+    let ldTrickleTimer = null;
+    let ldWatchdogTimer = null;
+
+    function syncLdLoadingDom() {
+      const pct = Math.max(10, Math.min(100, Math.round(state.loadingPct || 35)));
+      const fill = container.querySelector('#ldLoadFill');
+      const pctEl = container.querySelector('#ldLoadPct');
+      const txtEl = container.querySelector('#ldLoadText');
+      if (fill) fill.style.width = `${pct}%`;
+      if (pctEl) pctEl.textContent = `${pct}%`;
+      if (txtEl && state.loadingText) txtEl.textContent = state.loadingText;
+    }
+
+    function startLdLoading(text, pct) {
+      state.loading = true;
+      state.loadingPct = Math.max(state.loadingPct || 0, Number(pct || 35));
+      state.loadingText = text || `Memuat data Manpower & Output ${C.MONTH_LABELS[state.month - 1]} ${state.year}...`;
+      if (ldWatchdogTimer) clearTimeout(ldWatchdogTimer);
+      ldWatchdogTimer = setTimeout(() => {
+        ldWatchdogTimer = null;
+        if (!state.loading) return;
+        stopLdLoading();
+        render();
+        C.showToast('Koneksi dashboard timeout — klik Refresh untuk mencoba ulang.');
+      }, 32000);
+      if (!ldTrickleTimer) {
+        ldTrickleTimer = setInterval(() => {
+          if (!state.loading) {
+            clearInterval(ldTrickleTimer);
+            ldTrickleTimer = null;
+            return;
+          }
+          if (state.loadingPct < 92) {
+            state.loadingPct = Math.min(92, state.loadingPct + 4);
+            syncLdLoadingDom();
+          }
+        }, 350);
+      }
+    }
+
+    function stopLdLoading() {
+      if (ldWatchdogTimer) {
+        clearTimeout(ldWatchdogTimer);
+        ldWatchdogTimer = null;
+      }
+      state.loading = false;
+      state.loadingPct = 0;
+      state.loadingText = '';
+      if (ldTrickleTimer) {
+        clearInterval(ldTrickleTimer);
+        ldTrickleTimer = null;
+      }
+    }
 
     function getMonthKey(y, m) {
       return `${state.line}|${y}|${m}`;
@@ -825,17 +945,19 @@
       const mk = getMonthKey(y, m);
       if (!force) {
         const ach = C.loadMonthStore('achievements', state.line, y, m, () => ({ OUTPUT: {}, WOS: {}, DOWNTIME: {}, STATUS: {} }));
-        if (hasAnyDataInAchStore(ach) || state.fetchedMonths.has(mk)) return;
+        const att = C.loadMonthStore('attendance', state.line, y, m, () => ({}));
+        const hasAtt = att && typeof att === 'object' && Object.keys(att).length > 0;
+        if ((hasAnyDataInAchStore(ach, state.line, y, m) && hasAtt) || state.fetchedMonths.has(mk)) return;
       }
       state.fetchedMonths.add(mk);
-      state.loading = true;
+      startLdLoading(`Memuat data Output & Absensi ${C.MONTH_LABELS[m - 1]} ${y}...`, 38);
       render();
       try {
         await C.forceRefreshLineFromGsheets(state.line, y, m, { module: 'both' });
       } catch (_err) {
-        // Keep local cache gracefully if offline
+        state.fetchedMonths.delete(mk);
       } finally {
-        state.loading = false;
+        stopLdLoading();
         render();
       }
     }
@@ -1014,6 +1136,58 @@
               </div>
             </header>
 
+            ${state.loading ? `
+              <div class="ld-loading-banner" role="status" aria-live="polite">
+                <div class="grid-sync-left">
+                  <span class="grid-load-spinner" aria-hidden="true"></span>
+                  <span id="ldLoadText">${C.escapeHtml(state.loadingText || `Memuat data Output & Absensi ${data.monthLabel} ${data.year}...`)}</span>
+                </div>
+                <div class="grid-sync-right">
+                  <div class="grid-sync-mini-track">
+                    <div class="grid-sync-mini-fill" id="ldLoadFill" style="width:${Math.max(10, Math.min(99, Math.round(state.loadingPct || 38)))}%;"></div>
+                  </div>
+                  <span class="grid-sync-pct mono" id="ldLoadPct">${Math.max(10, Math.min(99, Math.round(state.loadingPct || 38)))}%</span>
+                </div>
+              </div>
+            ` : ''}
+
+            ${(state.loading && t.activeDays === 0) ? `
+              <section class="ld-loading-panel" aria-hidden="true">
+                <div class="ld-skel-kpis">
+                  ${Array.from({ length: 5 }).map(() => `
+                    <div class="ld-skel-card">
+                      <span class="grid-skel-bar" style="width:55%;"></span>
+                      <span class="grid-skel-bar" style="width:72%;height:20px;"></span>
+                      <span class="grid-skel-bar" style="width:85%;"></span>
+                    </div>
+                  `).join('')}
+                </div>
+                <div class="grid-skeleton-wrap">
+                  <table class="grid-skeleton-table">
+                    <thead>
+                      <tr>
+                        <th style="width:110px;">Tanggal</th>
+                        <th>Shift A Output</th>
+                        <th>Shift B Output</th>
+                        <th>Gabungan</th>
+                        <th>Achievement %</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${Array.from({ length: 6 }).map((_, rIdx) => `
+                        <tr>
+                          <td><span class="grid-skel-bar" style="width:70%;"></span></td>
+                          <td><span class="grid-skel-bar" style="width:${50 + (rIdx % 3) * 12}%;"></span></td>
+                          <td><span class="grid-skel-bar" style="width:${58 + (rIdx % 2) * 14}%;"></span></td>
+                          <td><span class="grid-skel-bar" style="width:62%;"></span></td>
+                          <td><span class="grid-skel-bar" style="width:45%;"></span></td>
+                        </tr>
+                      `).join('')}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            ` : `
             <!-- MONTH-TO-DATE SNAPSHOT -->
             <section class="ld-section" aria-label="Month-to-Date Snapshot">
               <div class="ld-section-head">
@@ -1155,6 +1329,7 @@
                 })}
               </div>
             </section>
+            `}
           </div>
         </div>
       `;
@@ -1252,12 +1427,21 @@
     }
 
     render();
+    ensureMonthLoadedFromCloud(state.year, state.month, false);
 
     return {
       refresh(nextOpts) {
         if (nextOpts && nextOpts.year && nextOpts.month) {
           state.year = Number(nextOpts.year);
           state.month = Number(nextOpts.month);
+        }
+        render();
+      },
+      setLoading(flag) {
+        if (flag) {
+          startLdLoading(`Menarik data terbaru ${state.line}...`, 35);
+        } else {
+          stopLdLoading();
         }
         render();
       },

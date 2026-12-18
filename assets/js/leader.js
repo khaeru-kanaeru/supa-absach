@@ -27,10 +27,41 @@
   const viewByModule = { abs: 'grid', ach: 'grid' };
   let loadedLineCode = '';
   let overviewLayout = 'cards'; // 'cards' | 'table'
+  let leaderResumeController = null;
 
   const cachedActiveMonth = C.getActiveGsheetMonth() || { year: new Date().getFullYear(), month: new Date().getMonth() + 1 };
   let summaryYear = cachedActiveMonth.year;
   let summaryMonth = cachedActiveMonth.month;
+
+  function isLeaderResumeActive() {
+    return activeModule !== 'overview' && (viewByModule[activeModule] || 'grid') === 'resume';
+  }
+
+  function activateLeaderResume() {
+    const pane = document.getElementById('leaderPaneResume');
+    if (!pane || !window.ResumeReportModule || typeof window.ResumeReportModule.mountPage !== 'function') return;
+    if (!leaderResumeController) {
+      try {
+        leaderResumeController = window.ResumeReportModule.mountPage(pane, {
+          isModal: false,
+          embeddedInLine: true,
+          lockedLine: activeLine
+        });
+      } catch (err) {
+        console.error('Gagal memuat ResumeReportModule di Leader:', err);
+      }
+    } else if (typeof leaderResumeController.setLine === 'function') {
+      leaderResumeController.setLine(activeLine);
+    } else if (typeof leaderResumeController.refresh === 'function') {
+      leaderResumeController.refresh();
+    }
+  }
+
+  function deactivateLeaderResume() {
+    if (leaderResumeController && typeof leaderResumeController.onDeactivated === 'function') {
+      leaderResumeController.onDeactivated();
+    }
+  }
 
   function postToFrame(mod, payload) {
     const frame = document.getElementById(mod === 'ach' ? 'leaderFrameAch' : 'leaderFrameAbs');
@@ -310,13 +341,15 @@
     if (stack) stack.classList.toggle('hidden', isOverview);
 
     if (isOverview) {
+      deactivateLeaderResume();
       renderOverview();
     } else {
       const tabTarget = document.getElementById('tabBtnTarget');
       if (tabTarget) tabTarget.classList.toggle('hidden', activeModule !== 'ach');
 
       const curView = viewByModule[activeModule] || 'grid';
-      const viewMap = { grid: 'Grid', charts: 'Charts', dossier: 'Dossier', target: 'Target' };
+      const isResumeView = curView === 'resume';
+      const viewMap = { grid: 'Grid', charts: 'Charts', dossier: 'Dossier', resume: 'Resume', target: 'Target' };
       Object.keys(viewMap).forEach(v => {
         const btn = document.getElementById(`tabBtn${viewMap[v]}`);
         if (btn) btn.classList.toggle('active', v === curView);
@@ -327,8 +360,16 @@
 
       const fAbs = document.getElementById('leaderFrameAbs');
       const fAch = document.getElementById('leaderFrameAch');
-      if (fAbs) fAbs.classList.toggle('active', activeModule === 'abs');
-      if (fAch) fAch.classList.toggle('active', activeModule === 'ach');
+      const pResume = document.getElementById('leaderPaneResume');
+      if (fAbs) fAbs.classList.toggle('active', activeModule === 'abs' && !isResumeView);
+      if (fAch) fAch.classList.toggle('active', activeModule === 'ach' && !isResumeView);
+      if (pResume) pResume.classList.toggle('active', isResumeView);
+
+      if (isResumeView) {
+        activateLeaderResume();
+      } else {
+        deactivateLeaderResume();
+      }
     }
 
     try {
@@ -368,17 +409,18 @@
 
         <div class="header-right">
           <span class="badge-viewonly" title="Akses Leader bersifat lihat saja tanpa hak input/edit/sinkronisasi">View Only</span>
-          ${showHomeBtn ? `<a href="${C.appUrl('index.html')}" class="btn btn-sm">${C.ICONS.home}<span>Portal</span></a>` : ''}
+          ${showHomeBtn ? `<span class="header-divider"></span><a href="${C.appUrl('index.html')}" class="btn btn-sm">${C.ICONS.home}<span>Portal</span></a>` : ''}
         </div>
       </header>
 
       <!-- Quick 1-Click Line Bar + View Tabs (Active on Absensi & Achievements) -->
-      <div class="leader-subbar hidden" id="leaderSubbar">
+      <div class="leader-subbar hidden" id="leaderSubbar" style="padding:4px 18px;">
         <div class="leader-line-strip" id="leaderLineStrip" role="tablist" aria-label="Pilih Line Produksi"></div>
         <nav class="nav-tabs" aria-label="Tampilan">
           <button type="button" class="nav-tab active" data-view="grid" id="tabBtnGrid">Sheet Grid</button>
           <button type="button" class="nav-tab" data-view="charts" id="tabBtnCharts">Insights &amp; Grafik</button>
           <button type="button" class="nav-tab" data-view="dossier" id="tabBtnDossier">Dossier MP</button>
+          <button type="button" class="nav-tab" data-view="resume" id="tabBtnResume">Resume</button>
           <button type="button" class="nav-tab hidden" data-view="target" id="tabBtnTarget">Target Proses</button>
         </nav>
       </div>
@@ -418,6 +460,7 @@
       <div class="workspace-stack hidden" id="leaderWorkspaceStack">
         <iframe id="leaderFrameAbs" class="workspace-pane" title="Leader Absensi Frame"></iframe>
         <iframe id="leaderFrameAch" class="workspace-pane" title="Leader Achievements Frame"></iframe>
+        <div id="leaderPaneResume" class="workspace-pane resume-workspace-pane" aria-label="Resume Laporan Line"></div>
       </div>
     `;
 
@@ -468,7 +511,9 @@
         if (!view || activeModule === 'overview') return;
         viewByModule[activeModule] = view;
         updateView();
-        postToFrame(activeModule, { type: 'setView', view });
+        if (view !== 'resume') {
+          postToFrame(activeModule, { type: 'setView', view });
+        }
       });
     });
 

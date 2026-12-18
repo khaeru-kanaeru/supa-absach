@@ -27,6 +27,10 @@
     { nik: 'WC_SHIFT_B', mpId: 'WC_SHIFT_B', name: 'Wire Collect Shift B', section: 'WIRE COLLECT', shift: 'Shift B', line: 'WIRE COLLECT', proses: 'DIRECT' }
   ];
 
+  const IMAGE_ICON_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>';
+  const FONT_SANS = '"Inter", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+  const FONT_MONO = '"JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, monospace';
+
   function pad2(n) {
     return String(n).padStart(2, '0');
   }
@@ -133,6 +137,19 @@
   function getRosterForLine(line) {
     const canon = C.canonicalLineName(line) || line;
     const direct = C.loadLineRoster(canon);
+    if (canon === 'WIRE COLLECT' && typeof C.loadWireCollectSectionRoster === 'function') {
+      const secPool = C.loadWireCollectSectionRoster() || [];
+      const seen = new Set();
+      const merged = [];
+      [...(Array.isArray(direct) ? direct : []), ...secPool].forEach(mp => {
+        if (!mp) return;
+        const k = String(mp.nik || '').trim().toUpperCase();
+        if (!k || seen.has(k)) return;
+        seen.add(k);
+        merged.push(mp);
+      });
+      return merged;
+    }
     if (Array.isArray(direct) && direct.length > 0) return direct;
     const master = C.getMasterPool();
     return master.filter(mp => C.resolveMpCanonicalLine(mp) === canon);
@@ -253,7 +270,8 @@
     function getTargetForMpOnDate(line, mp, dateObj) {
       const cat = mp.category || normalizeCategory(mp);
       const tenure = C.calculateTenure(mp.joinDate, dateObj);
-      if (cat === 'Indirect') {
+      // Aturan Achievements: Indirect dan Supporting otomatis dianulir (non-target)
+      if (cat === 'Indirect' || cat === 'Supporting') {
         return {
           baseCct: 0,
           baseWos: 0,
@@ -265,7 +283,9 @@
       }
       const cfg = targetCache.get(line) || { main: {}, matrix: {} };
       const sec = mp.section || '-';
-      const base = (cfg.main && cfg.main[sec]) || { output: 0, wos: 0 };
+      const base = (typeof C.resolveSectionTargetForDate === 'function')
+        ? C.resolveSectionTargetForDate(cfg, sec, dateObj)
+        : ((cfg.main && cfg.main[sec]) || { output: 0, wos: 0 });
       const mat = (cfg.matrix && cfg.matrix[sec]) || {};
       const bucket = (C.TENURE_BUCKETS || []).find(b => b.key === tenure.bucketKey);
       const ratioPct = mat[tenure.bucketKey] !== undefined
@@ -305,6 +325,32 @@
     }
 
     function getMpDaySnapshot(line, mp, y, m, d, dateObj) {
+      if (typeof C.isMpActiveOnDate === 'function' && !C.isMpActiveOnDate(mp, y, m, d)) {
+        const tgt = getTargetForMpOnDate(line, mp, dateObj);
+        return {
+          isPreJoin: true,
+          attCode: '',
+          isPresent: false,
+          isAbsent: false,
+          isLibur: false,
+          hasCct: false,
+          hasWos: false,
+          hasDt: false,
+          hasOutputRecord: false,
+          actualCct: 0,
+          actualWos: 0,
+          downtime: 0,
+          baseCct: 0,
+          baseWos: 0,
+          ratioPct: 0,
+          tenure: tgt.tenure,
+          effTargetCct: 0,
+          effTargetWos: 0,
+          cctPct: null,
+          wosPct: null,
+          note: `Belum bergabung (Join: ${mp.joinDate || '-'})`
+        };
+      }
       const attMap = getAttStore(line, y, m);
       const ach = getAchStore(line, y, m);
       const rawAtt = resolveDayVal(attMap, mp.primaryNik, mp.altNiks, d);
@@ -327,17 +373,18 @@
 
       const tgt = getTargetForMpOnDate(line, mp, dateObj);
       const isPresent = attCode === 'H';
-      const isEligibleOutput = !isLibur && (isPresent || hasOutputRecord) && mp.category !== 'Indirect';
+      // Hanya MP Direct yang dihitung target & realisasi Achievements
+      const isEligibleOutput = !isLibur && (isPresent || hasOutputRecord) && mp.category === 'Direct';
 
-      // Fallback rule: if Hadir (H) and no output record, still apply effective target (actual = 0)
       const effTargetCct = isEligibleOutput ? tgt.tenureCct : 0;
       const effTargetWos = isEligibleOutput ? tgt.tenureWos : 0;
 
-      const cctPct = effTargetCct > 0 ? (actualCct / effTargetCct) * 100 : (hasCct && actualCct > 0 ? 100 : null);
-      const wosPct = effTargetWos > 0 ? (actualWos / effTargetWos) * 100 : (hasWos && actualWos > 0 ? 100 : null);
+      const cctPct = effTargetCct > 0 ? (actualCct / effTargetCct) * 100 : (isEligibleOutput && hasCct && actualCct > 0 ? 100 : null);
+      const wosPct = effTargetWos > 0 ? (actualWos / effTargetWos) * 100 : (isEligibleOutput && hasWos && actualWos > 0 ? 100 : null);
       const note = getAttendanceNote(line, mp, y, m, d, attCode);
 
       return {
+        isPreJoin: false,
         attCode,
         isPresent,
         isAbsent: Boolean(STATUS_META[attCode] && STATUS_META[attCode].isAbsent),
@@ -359,6 +406,57 @@
         wosPct,
         note
       };
+    }
+
+    function getMpPositiveOutputInDates(line, mp, dates, metricMode) {
+      if (!mp || mp.category !== 'Direct') return 0;
+      const mode = metricMode || 'ANY';
+      let sum = 0;
+      for (let i = 0; i < dates.length; i++) {
+        const dt = dates[i];
+        const y = dt.getFullYear();
+        const m = dt.getMonth() + 1;
+        const d = dt.getDate();
+        if (typeof C.isMpActiveOnDate === 'function' && !C.isMpActiveOnDate(mp, y, m, d)) continue;
+        const attMap = getAttStore(line, y, m);
+        const ach = getAchStore(line, y, m);
+        const attCode = normalizeAttCode(resolveDayVal(attMap, mp.primaryNik, mp.altNiks, d));
+        const achStatus = resolveDayVal(ach.STATUS, mp.primaryNik, mp.altNiks, d) || '';
+        if (achStatus === 'LIBUR' || attCode === 'LIBUR' || attCode === 'OFF' || attCode === 'L') continue;
+        if (mode === 'CCT' || mode === 'ANY') {
+          const rc = resolveDayVal(ach.OUTPUT, mp.primaryNik, mp.altNiks, d);
+          if (rc !== undefined && rc !== '' && Number.isFinite(Number(rc)) && Number(rc) > 0) sum += Number(rc);
+        }
+        if (mode === 'WOS' || mode === 'ANY') {
+          const rw = resolveDayVal(ach.WOS, mp.primaryNik, mp.altNiks, d);
+          if (rw !== undefined && rw !== '' && Number.isFinite(Number(rw)) && Number(rw) > 0) sum += Number(rw);
+        }
+      }
+      return sum;
+    }
+
+    function getMpPositiveOutputInMonth(line, mp, y, m, metricMode) {
+      if (!mp || mp.category !== 'Direct') return 0;
+      const mode = metricMode || 'ANY';
+      const attMap = getAttStore(line, y, m);
+      const ach = getAchStore(line, y, m);
+      const daysInMonth = new Date(y, m, 0).getDate();
+      let sum = 0;
+      for (let d = 1; d <= daysInMonth; d++) {
+        if (typeof C.isMpActiveOnDate === 'function' && !C.isMpActiveOnDate(mp, y, m, d)) continue;
+        const attCode = normalizeAttCode(resolveDayVal(attMap, mp.primaryNik, mp.altNiks, d));
+        const achStatus = resolveDayVal(ach.STATUS, mp.primaryNik, mp.altNiks, d) || '';
+        if (achStatus === 'LIBUR' || attCode === 'LIBUR' || attCode === 'OFF' || attCode === 'L') continue;
+        if (mode === 'CCT' || mode === 'ANY') {
+          const rc = resolveDayVal(ach.OUTPUT, mp.primaryNik, mp.altNiks, d);
+          if (rc !== undefined && rc !== '' && Number.isFinite(Number(rc)) && Number(rc) > 0) sum += Number(rc);
+        }
+        if (mode === 'WOS' || mode === 'ANY') {
+          const rw = resolveDayVal(ach.WOS, mp.primaryNik, mp.altNiks, d);
+          if (rw !== undefined && rw !== '' && Number.isFinite(Number(rw)) && Number(rw) > 0) sum += Number(rw);
+        }
+      }
+      return sum;
     }
 
     function getFilteredEntries(shiftFilter, catFilter, modeType) {
@@ -398,6 +496,56 @@
       return sum;
     }
 
+    function getWcShiftUnitTargetForDay(y, m, d, shKey) {
+      const ach = getAchStore('WIRE COLLECT', y, m);
+      const meta = C.loadMonthStore('wc_pp_meta', 'WIRE COLLECT', y, m, () => ({ A: {}, B: {}, SUMMARY: {} }));
+      const unitNik = shKey === 'A' ? 'WC_SHIFT_A' : 'WC_SHIFT_B';
+      const rec = meta && meta[shKey] && (meta[shKey][d] || meta[shKey][String(d)]);
+      const manualVal = rec && (rec.target !== undefined ? rec.target : rec.TARGET);
+      if (manualVal !== undefined && manualVal !== '' && Number.isFinite(Number(manualVal)) && Number(manualVal) > 0) {
+        return Number(manualVal);
+      }
+      const rawOut = resolveDayVal(ach.OUTPUT, unitNik, null, d);
+      const hasOut = rawOut !== undefined && rawOut !== '' && Number.isFinite(Number(rawOut)) && Number(rawOut) > 0;
+      const hasRecOut = rec && ((Number(rec.output || 0) > 0) || (Number(rec.hkw || 0) > 0) || (Number(rec.cc || 0) > 0));
+      if (!hasOut && !hasRecOut) return 0;
+
+      const cfg = targetCache.get('WIRE COLLECT') || C.loadLineTargetConfig('WIRE COLLECT');
+      const iso = `${y}-${pad2(m)}-${pad2(d)}`;
+      const resolved = typeof C.resolveWcTargetForDate === 'function'
+        ? C.resolveWcTargetForDate(cfg, iso)
+        : null;
+      if (!resolved) return 0;
+      if (rec && rec.mode === 'CC') {
+        const ccTotal = Number(resolved.targetCc || 0);
+        if (ccTotal <= 0) return 0;
+        const halfCc = Math.round(ccTotal / 2);
+        return shKey === 'A' ? halfCc : Math.max(0, ccTotal - halfCc);
+      }
+      const dt = new Date(y, m - 1, d);
+      const isWeekend = dt.getDay() === 0 || dt.getDay() === 6;
+      if (isWeekend && Number(resolved.weekendGroupTarget || 0) > 0) {
+        return Number(resolved.weekendGroupTarget);
+      }
+      const gA = Number(resolved.groupTarget || 0);
+      const tot = Number(resolved.targetWireCollect || (gA * 2));
+      return shKey === 'A' ? gA : Math.max(0, tot - gA);
+    }
+
+    function getWcShiftTargetForDay(y, m, d, shiftFilter) {
+      if (!targetLines.includes('WIRE COLLECT')) return 0;
+      let sum = 0;
+      if (!shiftFilter || shiftFilter === 'ALL') {
+        sum += getWcShiftUnitTargetForDay(y, m, d, 'A');
+        sum += getWcShiftUnitTargetForDay(y, m, d, 'B');
+      } else if (shiftFilter === 'A_NS' || shiftFilter === 'Shift A') {
+        sum += getWcShiftUnitTargetForDay(y, m, d, 'A');
+      } else if (shiftFilter === 'B_NS' || shiftFilter === 'Shift B') {
+        sum += getWcShiftUnitTargetForDay(y, m, d, 'B');
+      }
+      return sum;
+    }
+
     return {
       targetLines,
       rosterByLine,
@@ -405,8 +553,12 @@
       getAchStore,
       getTargetForMpOnDate,
       getMpDaySnapshot,
+      getMpPositiveOutputInDates,
+      getMpPositiveOutputInMonth,
       getFilteredEntries,
-      getWcShiftActualForDay
+      getWcShiftActualForDay,
+      getWcShiftUnitTargetForDay,
+      getWcShiftTargetForDay
     };
   }
 
@@ -453,7 +605,8 @@
     const m = dt.getMonth() + 1;
     const d = dt.getDate();
     const outType = state.dailyOutputType || 'CCT';
-    const entries = ctx.getFilteredEntries(state.dailyShift, state.dailyCategory, 'daily');
+    // Absensi & dasar roster mengambil seluruh MP sesuai filter (Direct, Supporting, Indirect)
+    const entries = ctx.getFilteredEntries(state.dailyShift, state.dailyCategory || 'ALL', 'daily');
 
     let totalTargetCct = 0;
     let totalActualCct = 0;
@@ -469,6 +622,7 @@
     let eligibleAlpa = 0;
     let presentForCapacity = 0;
 
+    const excludedAchStats = { indirect: 0, supporting: 0, zeroDirect: 0, total: 0 };
     const categoryCounts = { Direct: 0, Supporting: 0, Indirect: 0 };
     const statusBuckets = {
       H: [],
@@ -482,19 +636,39 @@
     const stationMap = new Map();
     const rosterRows = [];
 
+    // Pre-evaluasi keaktifan output bulan berjalan per MP (untuk anulir Direct yg outputnya 0 terus)
+    const monthActiveAnyMap = new Map();
+    const monthActiveTypeMap = new Map();
     entries.forEach(({ line, isWC, mp }) => {
+      const k = `${line}|${mp.primaryNik}`;
+      if (isWC || mp.category !== 'Direct') {
+        monthActiveAnyMap.set(k, false);
+        monthActiveTypeMap.set(k, false);
+      } else {
+        const posAny = ctx.getMpPositiveOutputInMonth(line, mp, y, m, 'ANY') > 0;
+        const posActive = ctx.getMpPositiveOutputInMonth(line, mp, y, m, outType) > 0;
+        monthActiveAnyMap.set(k, posAny);
+        monthActiveTypeMap.set(k, posActive);
+      }
+    });
+
+    entries.forEach(({ line, isWC, mp }) => {
+      if (typeof C.isMpActiveOnDate === 'function' && !C.isMpActiveOnDate(mp, y, m, d)) return;
       totalMp++;
       categoryCounts[mp.category] = (categoryCounts[mp.category] || 0) + 1;
       if (mp.isNs) nsExcludedCount++;
 
       const snap = ctx.getMpDaySnapshot(line, mp, y, m, d, dt);
       const st = snap.attCode;
+      const mpKey = `${line}|${mp.primaryNik}`;
 
+      // 1. ABSENSI — Selalu mencatat SEMUA MP (Direct, Supporting, Indirect, termasuk 0 output)
       if (statusBuckets[st]) {
         statusBuckets[st].push({
           nik: mp.nik,
           name: mp.name,
           line,
+          category: mp.category,
           section: mp.section || '-',
           shift: mp.shiftBucket,
           isNs: mp.isNs,
@@ -514,7 +688,7 @@
         }
       }
 
-      if (st === 'H' && mp.category !== 'Indirect') {
+      if (st === 'H' && mp.category === 'Direct') {
         presentForCapacity++;
       }
 
@@ -523,6 +697,7 @@
           nik: mp.nik,
           name: mp.name,
           line,
+          category: mp.category,
           section: mp.section || '-',
           shift: mp.shiftBucket,
           isNs: mp.isNs,
@@ -532,20 +707,50 @@
         });
       }
 
+      // 2. ACHIEVEMENTS — Otomatis anulir Indirect, Supporting, & Direct yg outputnya 0 terus
+      let achExcludeReason = '';
       if (!isWC) {
-        totalTargetCct += snap.effTargetCct;
-        totalActualCct += snap.actualCct;
-        totalTargetWos += snap.effTargetWos;
-        totalActualWos += snap.actualWos;
+        if (mp.category === 'Indirect') {
+          achExcludeReason = 'indirect';
+          excludedAchStats.indirect++;
+          excludedAchStats.total++;
+        } else if (mp.category === 'Supporting') {
+          achExcludeReason = 'supporting';
+          excludedAchStats.supporting++;
+          excludedAchStats.total++;
+        } else if (!monthActiveTypeMap.get(mpKey) && !monthActiveAnyMap.get(mpKey)) {
+          achExcludeReason = 'direct_zero';
+          excludedAchStats.zeroDirect++;
+          excludedAchStats.total++;
+        }
+      } else {
+        achExcludeReason = 'wc_summary_unit';
+      }
+
+      const isAchIncluded = !isWC && achExcludeReason === '';
+      const rowEffCctTgt = isAchIncluded ? snap.effTargetCct : 0;
+      const rowEffCctAct = isAchIncluded ? snap.actualCct : 0;
+      const rowEffWosTgt = isAchIncluded ? snap.effTargetWos : 0;
+      const rowEffWosAct = isAchIncluded ? snap.actualWos : 0;
+      const rowBaseCct = isAchIncluded ? snap.baseCct : 0;
+      const rowBaseWos = isAchIncluded ? snap.baseWos : 0;
+      const rowCctPct = isAchIncluded ? snap.cctPct : null;
+      const rowWosPct = isAchIncluded ? snap.wosPct : null;
+
+      if (isAchIncluded) {
+        totalTargetCct += rowEffCctTgt;
+        totalActualCct += rowEffCctAct;
+        totalTargetWos += rowEffWosTgt;
+        totalActualWos += rowEffWosAct;
         totalDowntime += snap.downtime;
       }
 
-      const activeTarget = outType === 'WOS' ? snap.effTargetWos : snap.effTargetCct;
-      const activeBase = outType === 'WOS' ? snap.baseWos : snap.baseCct;
-      const activeActual = outType === 'WOS' ? snap.actualWos : snap.actualCct;
-      const activePct = outType === 'WOS' ? snap.wosPct : snap.cctPct;
+      const activeTarget = outType === 'WOS' ? rowEffWosTgt : rowEffCctTgt;
+      const activeBase = outType === 'WOS' ? rowBaseWos : rowBaseCct;
+      const activeActual = outType === 'WOS' ? rowEffWosAct : rowEffCctAct;
+      const activePct = outType === 'WOS' ? rowWosPct : rowCctPct;
 
-      if (!isWC && mp.category !== 'Indirect' && (activeTarget > 0 || activeActual > 0)) {
+      if (isAchIncluded && (activeTarget > 0 || activeActual > 0)) {
         const stKey = mp.section && mp.section !== '-' ? mp.section : line;
         if (!stationMap.has(stKey)) {
           stationMap.set(stKey, { station: stKey, target: 0, actual: 0, mpCount: 0, downtime: 0 });
@@ -560,6 +765,8 @@
       rosterRows.push({
         line,
         isWC,
+        isAchIncluded,
+        achExcludeReason,
         nik: mp.nik || '-',
         name: mp.name || '-',
         category: mp.category,
@@ -568,20 +775,20 @@
         isNs: mp.isNs,
         joinDate: mp.joinDate || '',
         tenure: snap.tenure,
-        ratioPct: snap.ratioPct,
-        baseCct: snap.baseCct,
-        baseWos: snap.baseWos,
-        effTargetCct: snap.effTargetCct,
-        effTargetWos: snap.effTargetWos,
-        actualCct: snap.actualCct,
-        actualWos: snap.actualWos,
-        cctPct: snap.cctPct,
-        wosPct: snap.wosPct,
+        ratioPct: isAchIncluded ? snap.ratioPct : 0,
+        baseCct: rowBaseCct,
+        baseWos: rowBaseWos,
+        effTargetCct: rowEffCctTgt,
+        effTargetWos: rowEffWosTgt,
+        actualCct: rowEffCctAct,
+        actualWos: rowEffWosAct,
+        cctPct: rowCctPct,
+        wosPct: rowWosPct,
         activeBase,
         activeTarget,
         activeActual,
         activePct,
-        downtime: snap.downtime,
+        downtime: isAchIncluded ? snap.downtime : 0,
         attCode: st || '-',
         isPresent: snap.isPresent,
         isAbsent: snap.isAbsent,
@@ -589,10 +796,31 @@
       });
     });
 
-    // Include Wire Collect per-shift output if applicable
-    if (ctx.targetLines.includes('WIRE COLLECT') && state.dailyCategory !== 'Indirect') {
+    // Include Wire Collect per-shift output & target if applicable
+    if (ctx.targetLines.includes('WIRE COLLECT')) {
       const wcOut = ctx.getWcShiftActualForDay(y, m, d, state.dailyShift);
+      const wcTgt = ctx.getWcShiftTargetForDay(y, m, d, state.dailyShift);
       totalActualCct += wcOut;
+      totalTargetCct += wcTgt;
+      if (outType === 'CCT') {
+        const achWc = ctx.getAchStore('WIRE COLLECT', y, m);
+        WC_SHIFT_UNITS.forEach(u => {
+          if (!matchesDailyShift({ shift: u.shift }, state.dailyShift)) return;
+          const shKey = u.nik === 'WC_SHIFT_A' ? 'A' : 'B';
+          const uOut = Number(resolveDayVal(achWc.OUTPUT, u.nik, null, d) || 0);
+          const uTgt = ctx.getWcShiftUnitTargetForDay(y, m, d, shKey);
+          if (uOut > 0 || uTgt > 0) {
+            const stKey = u.name;
+            if (!stationMap.has(stKey)) {
+              stationMap.set(stKey, { station: stKey, target: 0, actual: 0, mpCount: 0, downtime: 0 });
+            }
+            const sObj = stationMap.get(stKey);
+            sObj.target += uTgt;
+            sObj.actual += uOut;
+            sObj.mpCount += 1;
+          }
+        });
+      }
     }
 
     const activeTargetTotal = outType === 'WOS' ? totalTargetWos : totalTargetCct;
@@ -642,9 +870,9 @@
       healthColor = '#d97706';
     }
 
-    // Top 3 MVP Operators (Direct / Supporting only, with actual > 0)
+    // Top 3 MVP Operators (Direct aktif saja dengan actual > 0)
     const mvps = rosterRows
-      .filter(r => (r.category === 'Direct' || r.category === 'Supporting') && r.activeActual > 0)
+      .filter(r => r.isAchIncluded && r.activeActual > 0)
       .sort((a, b) => {
         const pa = a.activePct !== null ? a.activePct : -1;
         const pb = b.activePct !== null ? b.activePct : -1;
@@ -674,7 +902,7 @@
     const totalAvailMins = Math.max(480, presentForCapacity * 480);
     const remainingCapPct = Math.max(0, Math.min(100, ((totalAvailMins - totalDowntime) / totalAvailMins) * 100));
 
-    // Monthly Daily Recap Table (Day 1 to end of active month): CCT vs WOS side-by-side
+    // Monthly Daily Recap Table (Day 1 to end of active month): CCT vs WOS side-by-side (Direct aktif only)
     const daysInMonth = new Date(y, m, 0).getDate();
     const dailyRecapMonth = [];
     let monthSumCctTgt = 0;
@@ -690,15 +918,18 @@
       let dWosAct = 0;
 
       entries.forEach(({ line, isWC, mp }) => {
-        if (isWC) return;
+        if (isWC || mp.category !== 'Direct') return;
+        const mpKey = `${line}|${mp.primaryNik}`;
+        if (!monthActiveAnyMap.get(mpKey)) return;
         const snap = ctx.getMpDaySnapshot(line, mp, y, m, day, dayDt);
         dCctTgt += snap.effTargetCct;
         dCctAct += snap.actualCct;
         dWosTgt += snap.effTargetWos;
         dWosAct += snap.actualWos;
       });
-      if (ctx.targetLines.includes('WIRE COLLECT') && state.dailyCategory !== 'Indirect') {
+      if (ctx.targetLines.includes('WIRE COLLECT')) {
         dCctAct += ctx.getWcShiftActualForDay(y, m, day, state.dailyShift);
+        dCctTgt += ctx.getWcShiftTargetForDay(y, m, day, state.dailyShift);
       }
 
       monthSumCctTgt += dCctTgt;
@@ -724,6 +955,9 @@
 
     // Sort roster rows by achievement % desc then output desc
     rosterRows.sort((a, b) => {
+      const aInc = a.isAchIncluded ? 1 : 0;
+      const bInc = b.isAchIncluded ? 1 : 0;
+      if (bInc !== aInc) return bInc - aInc;
       const aAct = a.activeActual > 0 ? 1 : 0;
       const bAct = b.activeActual > 0 ? 1 : 0;
       if (bAct !== aAct) return bAct - aAct;
@@ -734,6 +968,17 @@
       return a.name.localeCompare(b.name);
     });
 
+    // Absensi rows (seluruh MP, urut abjad/stasiun agar rapi)
+    const attendanceRows = rosterRows.slice().sort((a, b) => {
+      const catRank = { Direct: 1, Supporting: 2, Indirect: 3 };
+      const ra = catRank[a.category] || 9;
+      const rb = catRank[b.category] || 9;
+      if (ra !== rb) return ra - rb;
+      return a.name.localeCompare(b.name);
+    });
+
+    const achievementRows = rosterRows.filter(r => r.isAchIncluded);
+
     // WhatsApp Confirmation Text
     const lineLabel = ctx.targetLines.length === 1 ? `Line ${ctx.targetLines[0]}` : `Semua Line (${ctx.targetLines.length} Line)`;
     const shiftLabel = state.dailyShift === 'ALL' ? 'Semua Shift' : state.dailyShift;
@@ -743,7 +988,7 @@
       `Tanggal : ${formatIndoDate(state.dailyDate)}`,
       `Shift : ${shiftLabel}`,
       ``,
-      `*1. KONFIRMASI ABSENSI*`,
+      `*1. KONFIRMASI ABSENSI (SEMUA MP)*`,
       `• Total MP : ${totalMp} org (${eligibleAttTotal} eligible${nsExcludedCount > 0 ? `, ${nsExcludedCount} NS dikecualikan dari %` : ''})`,
       `• Hadir : ${statusBuckets.H.length} org (Rate: ${attendancePct.toFixed(1)}%)`,
       `• Tidak Hadir : ${absentList.length} org (S:${statusBuckets.S.length} | I:${statusBuckets.I.length} | A:${statusBuckets.A.length} | C:${statusBuckets.C.length} | GH:${statusBuckets.GH.length})`
@@ -758,7 +1003,7 @@
     }
     waLines.push(
       ``,
-      `*2. REALISASI PRODUKSI (${outType})*`,
+      `*2. REALISASI PRODUKSI (${outType} · Direct Aktif ${achievementRows.length} MP)*`,
       `• Aktual / Target : ${fmtNum(activeActualTotal)} / ${fmtNum(activeTargetTotal)} Pcs (${outputPct.toFixed(1)}%)`,
       `• Variance (Gap) : ${fmtGap(outputGap)} Pcs`,
       `• Total Downtime : ${fmtNum(totalDowntime)} menit (${dtStatus})`,
@@ -802,6 +1047,7 @@
         eligibleAlpa,
         nsExcludedCount,
         totalMp,
+        achActiveMpCount: achievementRows.length,
         categoryCounts,
         totalDowntime,
         dtStatus,
@@ -809,10 +1055,13 @@
         lostHours,
         remainingCapPct
       },
+      excludedAchStats,
       statusBuckets,
       absentList,
       stations,
       rosterRows,
+      attendanceRows,
+      achievementRows,
       dailyRecapMonth,
       dailyRecapTotal: {
         cctTarget: monthSumCctTgt,
@@ -855,9 +1104,14 @@
     return weeks;
   }
 
-  function computeSpreadsheetRows(ctx, dates, shiftFilter, catFilter, searchQuery, outType) {
+  function computeSpreadsheetRows(ctx, dates, shiftFilter, catFilter, searchQuery, outType, subMode) {
+    const mode = subMode || 'achievements';
+    const isAchMode = mode === 'achievements';
     const q = String(searchQuery || '').trim().toLowerCase();
-    const entries = ctx.getFilteredEntries(shiftFilter, catFilter, 'spreadsheet').filter(({ mp }) => {
+    // Pada Achievements, abaikan dropdown kategori non-Direct dan ambil semua untuk disaring & dihitung anulirnya
+    const effectiveCat = isAchMode ? 'ALL' : (catFilter || 'ALL');
+
+    const entries = ctx.getFilteredEntries(shiftFilter, effectiveCat, 'spreadsheet').filter(({ mp }) => {
       if (!q) return true;
       return `${mp.nik || ''} ${mp.name || ''} ${mp.section || ''} ${mp.category || ''}`.toLowerCase().includes(q);
     });
@@ -869,6 +1123,8 @@
       h: 0, s: 0, i: 0, a: 0, c: 0, gh: 0
     }));
 
+    const excludedCounts = { indirect: 0, supporting: 0, zeroDirect: 0, total: 0 };
+
     let lineTargetSum = 0;
     let lineActualSum = 0;
     let lineH = 0, lineS = 0, lineI = 0, lineA = 0, lineC = 0, lineGH = 0;
@@ -877,17 +1133,48 @@
     let nsCount = 0;
 
     entries.forEach(({ line, isWC, mp }) => {
-      if (mp.isNs) nsCount++;
+      if (isAchMode) {
+        if (isWC) return;
+        if (mp.category === 'Indirect') {
+          excludedCounts.indirect++;
+          excludedCounts.total++;
+          return;
+        }
+        if (mp.category === 'Supporting') {
+          excludedCounts.supporting++;
+          excludedCounts.total++;
+          return;
+        }
+      }
+
       const dayCells = [];
       let rowTarget = 0;
       let rowActual = 0;
       let rH = 0, rS = 0, rI = 0, rA = 0, rC = 0, rGH = 0;
       let rTargetDays = 0;
+      let joinedDaysCount = 0;
 
-      dates.forEach((dt, idx) => {
+      dates.forEach((dt) => {
         const y = dt.getFullYear();
         const m = dt.getMonth() + 1;
         const d = dt.getDate();
+        const isJoined = typeof C.isMpActiveOnDate !== 'function' || C.isMpActiveOnDate(mp, y, m, d);
+        if (!isJoined) {
+          dayCells.push({
+            iso: toIso(dt),
+            label: `${pad2(d)} ${C.MONTH_SHORT[m - 1]}`,
+            dayName: DAY_NAMES_SHORT[dt.getDay()],
+            target: 0,
+            actual: 0,
+            pct: null,
+            attCode: '',
+            note: `Belum bergabung (Join: ${mp.joinDate || '-'})`,
+            isPresent: false,
+            isPreJoin: true
+          });
+          return;
+        }
+        joinedDaysCount++;
         const snap = ctx.getMpDaySnapshot(line, mp, y, m, d, dt);
 
         const tgt = isWC ? 0 : (outType === 'WOS' ? snap.effTargetWos : snap.effTargetCct);
@@ -896,16 +1183,14 @@
 
         rowTarget += tgt;
         rowActual += act;
-        dayTotals[idx].target += tgt;
-        dayTotals[idx].actual += act;
 
         const st = snap.attCode;
-        if (st === 'H') { rH++; rTargetDays++; dayTotals[idx].h++; }
-        else if (st === 'S') { rS++; rTargetDays++; dayTotals[idx].s++; }
-        else if (st === 'I') { rI++; rTargetDays++; dayTotals[idx].i++; }
-        else if (st === 'A') { rA++; rTargetDays++; dayTotals[idx].a++; }
-        else if (st === 'C') { rC++; rTargetDays++; dayTotals[idx].c++; }
-        else if (st === 'GH') { rGH++; rTargetDays++; dayTotals[idx].gh++; }
+        if (st === 'H') { rH++; rTargetDays++; }
+        else if (st === 'S') { rS++; rTargetDays++; }
+        else if (st === 'I') { rI++; rTargetDays++; }
+        else if (st === 'A') { rA++; rTargetDays++; }
+        else if (st === 'C') { rC++; rTargetDays++; }
+        else if (st === 'GH') { rGH++; rTargetDays++; }
 
         dayCells.push({
           iso: toIso(dt),
@@ -918,6 +1203,27 @@
           note: snap.note,
           isPresent: snap.isPresent
         });
+      });
+
+      if (!isAchMode && joinedDaysCount === 0) return;
+
+      // Anulir MP Direct yang outputnya 0 terus selama rentang tanggal Achievements
+      if (isAchMode && !isWC && rowActual <= 0) {
+        excludedCounts.zeroDirect++;
+        excludedCounts.total++;
+        return;
+      }
+
+      if (mp.isNs) nsCount++;
+      dayCells.forEach((dc, idx) => {
+        dayTotals[idx].target += dc.target;
+        dayTotals[idx].actual += dc.actual;
+        if (dc.attCode === 'H') dayTotals[idx].h++;
+        else if (dc.attCode === 'S') dayTotals[idx].s++;
+        else if (dc.attCode === 'I') dayTotals[idx].i++;
+        else if (dc.attCode === 'A') dayTotals[idx].a++;
+        else if (dc.attCode === 'C') dayTotals[idx].c++;
+        else if (dc.attCode === 'GH') dayTotals[idx].gh++;
       });
 
       lineTargetSum += rowTarget;
@@ -950,12 +1256,61 @@
       });
     });
 
-    // Include Wire Collect per-shift CCT totals if applicable
-    if (outType === 'CCT' && ctx.targetLines.includes('WIRE COLLECT') && catFilter !== 'Indirect') {
-      dates.forEach((dt, idx) => {
-        const wcVal = ctx.getWcShiftActualForDay(dt.getFullYear(), dt.getMonth() + 1, dt.getDate(), shiftFilter);
-        dayTotals[idx].actual += wcVal;
-        lineActualSum += wcVal;
+    // Include Wire Collect per-shift CCT totals + group summary rows if applicable
+    if (outType === 'CCT' && ctx.targetLines.includes('WIRE COLLECT')) {
+      WC_SHIFT_UNITS.forEach(u => {
+        if (!matchesSpreadsheetShift({ shift: u.shift }, shiftFilter)) return;
+        if (q && !`${u.nik} ${u.name} ${u.section} ${u.shift}`.toLowerCase().includes(q)) return;
+        const shKey = u.nik === 'WC_SHIFT_A' ? 'A' : 'B';
+        const unitDayCells = [];
+        let uTgtSum = 0;
+        let uActSum = 0;
+        dates.forEach((dt, idx) => {
+          const uy = dt.getFullYear();
+          const um = dt.getMonth() + 1;
+          const ud = dt.getDate();
+          const achWc = ctx.getAchStore('WIRE COLLECT', uy, um);
+          const rawV = resolveDayVal(achWc.OUTPUT, u.nik, null, ud);
+          const uAct = (rawV !== undefined && rawV !== '' && Number.isFinite(Number(rawV))) ? Number(rawV) : 0;
+          const uTgt = ctx.getWcShiftUnitTargetForDay(uy, um, ud, shKey);
+          const uPct = uTgt > 0 ? (uAct / uTgt) * 100 : (uAct > 0 ? 100 : null);
+          uActSum += uAct;
+          uTgtSum += uTgt;
+          dayTotals[idx].actual += uAct;
+          dayTotals[idx].target += uTgt;
+          lineActualSum += uAct;
+          lineTargetSum += uTgt;
+          unitDayCells.push({
+            iso: toIso(dt),
+            label: `${pad2(ud)} ${C.MONTH_SHORT[um - 1]}`,
+            dayName: DAY_NAMES_SHORT[dt.getDay()],
+            target: uTgt,
+            actual: uAct,
+            pct: uPct,
+            attCode: '',
+            note: '',
+            isPresent: uAct > 0
+          });
+        });
+        if (isAchMode && (uActSum > 0 || uTgtSum > 0)) {
+          mpRows.push({
+            line: 'WIRE COLLECT',
+            nik: u.nik,
+            name: u.name,
+            section: 'WIRE COLLECT (GLOBAL)',
+            category: 'Direct',
+            shift: u.shift,
+            isNs: false,
+            days: unitDayCells,
+            totalTarget: uTgtSum,
+            totalActual: uActSum,
+            totalPct: uTgtSum > 0 ? (uActSum / uTgtSum) * 100 : (uActSum > 0 ? 100 : null),
+            h: 0, s: 0, i: 0, a: 0, c: 0, gh: 0,
+            targetDays: 0,
+            actualHadir: 0,
+            attRate: null
+          });
+        }
       });
     }
 
@@ -978,6 +1333,7 @@
     return {
       mpRows,
       dayTotals,
+      excludedCounts,
       totals: {
         target: lineTargetSum,
         actual: lineActualSum,
@@ -1005,12 +1361,21 @@
     const endDate = dates[dates.length - 1];
     const rangeLabel = `${pad2(startDate.getDate())} ${C.MONTH_SHORT[startDate.getMonth()]} ${startDate.getFullYear()} – ${pad2(endDate.getDate())} ${C.MONTH_SHORT[endDate.getMonth()]} ${endDate.getFullYear()}`;
 
-    // Weekly Recap CCT vs WOS for W1..W5 of the anchor month (use Wednesday of the week to determine month cleanly)
+    // Weekly Recap CCT vs WOS (otomatis Direct aktif saja, anulir Indirect/Supporting/Direct 0-terus)
     const midWeek = addDays(monDate, 2);
     const refY = midWeek.getFullYear();
     const refM = midWeek.getMonth() + 1;
     const weeksInMonth = buildMonthWeeks(refY, refM);
-    const entries = ctx.getFilteredEntries(state.weeklyShift, state.weeklyCategory, 'spreadsheet');
+    const directEntries = ctx.getFilteredEntries(state.weeklyShift, 'Direct', 'spreadsheet');
+
+    const monthActiveCache = new Map();
+    const isDirectActiveInMonth = (line, mp, yr, mo) => {
+      const k = `${line}|${mp.primaryNik}|${yr}|${mo}`;
+      if (!monthActiveCache.has(k)) {
+        monthActiveCache.set(k, ctx.getMpPositiveOutputInMonth(line, mp, yr, mo, 'ANY') > 0);
+      }
+      return monthActiveCache.get(k);
+    };
 
     const weeklyRecap = weeksInMonth.map(w => {
       let cctT = 0, cctA = 0, wosT = 0, wosA = 0;
@@ -1019,16 +1384,17 @@
         const cy = cur.getFullYear();
         const cm = cur.getMonth() + 1;
         const cd = cur.getDate();
-        entries.forEach(({ line, isWC, mp }) => {
-          if (isWC) return;
+        directEntries.forEach(({ line, isWC, mp }) => {
+          if (isWC || !isDirectActiveInMonth(line, mp, cy, cm)) return;
           const snap = ctx.getMpDaySnapshot(line, mp, cy, cm, cd, cur);
           cctT += snap.effTargetCct;
           cctA += snap.actualCct;
           wosT += snap.effTargetWos;
           wosA += snap.actualWos;
         });
-        if (ctx.targetLines.includes('WIRE COLLECT') && state.weeklyCategory !== 'Indirect') {
+        if (ctx.targetLines.includes('WIRE COLLECT')) {
           cctA += ctx.getWcShiftActualForDay(cy, cm, cd, state.weeklyShift);
+          cctT += ctx.getWcShiftTargetForDay(cy, cm, cd, state.weeklyShift);
         }
         cur.setDate(cur.getDate() + 1);
       }
@@ -1052,13 +1418,19 @@
       state.weeklyShift,
       state.weeklyCategory,
       state.weeklySearch,
-      state.weeklyOutputType
+      state.weeklyOutputType,
+      subMode
     );
 
+    const lineLabel = ctx.targetLines.length === 1 ? `Line ${ctx.targetLines[0]}` : `Semua Line (${ctx.targetLines.length} Line)`;
     return {
       monIso: toIso(monDate),
       rangeLabel,
       refMonthLabel: `${C.MONTH_LABELS[refM - 1]} ${refY}`,
+      lineLabel,
+      shiftFilter: state.weeklyShift,
+      catFilter: subMode === 'achievements' ? 'Direct Aktif' : (state.weeklyCategory || 'ALL'),
+      outType: state.weeklyOutputType || 'CCT',
       dates,
       subMode,
       weeklyRecap,
@@ -1072,13 +1444,15 @@
   function computeMonthlyReport(ctx, state) {
     const y = Number(state.monthlyYear) || new Date().getFullYear();
     const m = Number(state.monthlyMonth) || (new Date().getMonth() + 1);
+    const subMode = state.monthlySubMode || 'achievements';
     const daysInMonth = new Date(y, m, 0).getDate();
     const dates = [];
     for (let d = 1; d <= daysInMonth; d++) {
       dates.push(new Date(y, m - 1, d));
     }
 
-    const entries = ctx.getFilteredEntries(state.monthlyShift, state.monthlyCategory, 'spreadsheet');
+    // Rekap tahunan CCT vs WOS hanya menghitung Direct aktif (Indirect, Supporting, & Direct 0-terus dianulir)
+    const directEntries = ctx.getFilteredEntries(state.monthlyShift, 'Direct', 'spreadsheet');
     const yearlyRecap = [];
     let yrCctT = 0, yrCctA = 0, yrWosT = 0, yrWosA = 0;
 
@@ -1086,30 +1460,38 @@
       const mDays = new Date(y, mo, 0).getDate();
       let cctT = 0, cctA = 0, wosT = 0, wosA = 0;
 
-      // Fast skip check if month has zero stored data when yearly hasn't been loaded
       let hasStoredAny = false;
       for (const line of ctx.targetLines) {
         const ach = ctx.getAchStore(line, y, mo);
         const att = ctx.getAttStore(line, y, mo);
-        if (Object.keys(ach.OUTPUT || {}).length > 0 || Object.keys(ach.WOS || {}).length > 0 || Object.keys(att || {}).length > 0) {
+        const wcMeta = line === 'WIRE COLLECT' ? C.loadMonthStore('wc_pp_meta', 'WIRE COLLECT', y, mo, () => ({ A: {}, B: {} })) : null;
+        const hasWcMeta = Boolean(wcMeta && (Object.keys(wcMeta.A || {}).length > 0 || Object.keys(wcMeta.B || {}).length > 0));
+        if (Object.keys(ach.OUTPUT || {}).length > 0 || Object.keys(ach.WOS || {}).length > 0 || Object.keys(att || {}).length > 0 || hasWcMeta) {
           hasStoredAny = true;
           break;
         }
       }
 
       if (hasStoredAny) {
+        const activeDirectMonth = new Set();
+        directEntries.forEach(({ line, isWC, mp }) => {
+          if (!isWC && ctx.getMpPositiveOutputInMonth(line, mp, y, mo, 'ANY') > 0) {
+            activeDirectMonth.add(`${line}|${mp.primaryNik}`);
+          }
+        });
         for (let d = 1; d <= mDays; d++) {
           const dayDt = new Date(y, mo - 1, d);
-          entries.forEach(({ line, isWC, mp }) => {
-            if (isWC) return;
+          directEntries.forEach(({ line, isWC, mp }) => {
+            if (isWC || !activeDirectMonth.has(`${line}|${mp.primaryNik}`)) return;
             const snap = ctx.getMpDaySnapshot(line, mp, y, mo, d, dayDt);
             cctT += snap.effTargetCct;
             cctA += snap.actualCct;
             wosT += snap.effTargetWos;
             wosA += snap.actualWos;
           });
-          if (ctx.targetLines.includes('WIRE COLLECT') && state.monthlyCategory !== 'Indirect') {
+          if (ctx.targetLines.includes('WIRE COLLECT')) {
             cctA += ctx.getWcShiftActualForDay(y, mo, d, state.monthlyShift);
+            cctT += ctx.getWcShiftTargetForDay(y, mo, d, state.monthlyShift);
           }
         }
       }
@@ -1140,15 +1522,21 @@
       state.monthlyShift,
       state.monthlyCategory,
       state.monthlySearch,
-      state.monthlyOutputType
+      state.monthlyOutputType,
+      subMode
     );
 
+    const lineLabel = ctx.targetLines.length === 1 ? `Line ${ctx.targetLines[0]}` : `Semua Line (${ctx.targetLines.length} Line)`;
     return {
       y,
       m,
       monthLabel: `${C.MONTH_LABELS[m - 1]} ${y}`,
+      lineLabel,
+      shiftFilter: state.monthlyShift,
+      catFilter: subMode === 'achievements' ? 'Direct Aktif' : (state.monthlyCategory || 'ALL'),
+      outType: state.monthlyOutputType || 'CCT',
       dates,
-      subMode: state.monthlySubMode || 'achievements',
+      subMode,
       yearlyRecap,
       yearlyTotal: {
         cctTarget: yrCctT,
@@ -1426,6 +1814,2231 @@
   }
 
   /* =========================================================================
+     CLIENT-SIDE MULTI-PAGE CANVAS IMAGE REPORT RENDERER (NO ZIP, ONE BY ONE PNG)
+     ========================================================================= */
+  function canvasToPngBlob(canvas) {
+    return new Promise((resolve, reject) => {
+      canvas.toBlob((blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error('Gagal membuat file gambar PNG.'));
+      }, 'image/png', 1.0);
+    });
+  }
+
+  function roundRectPath(ctx, x, y, w, h, r) {
+    const rad = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rad, y);
+    ctx.lineTo(x + w - rad, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+    ctx.lineTo(x + w, y + h - rad);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+    ctx.lineTo(x + rad, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+    ctx.lineTo(x, y + rad);
+    ctx.quadraticCurveTo(x, y, x + rad, y);
+    ctx.closePath();
+  }
+
+  function fitCanvasText(ctx, text, maxW) {
+    const s = String(text === undefined || text === null ? '' : text);
+    if (ctx.measureText(s).width <= maxW) return s;
+    let lo = 0;
+    let hi = s.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (ctx.measureText(`${s.slice(0, mid)}…`).width <= maxW) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo > 0 ? `${s.slice(0, lo)}…` : '';
+  }
+
+  function initCanvasSurface(canvas, w, h) {
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#f1f5f9';
+    ctx.fillRect(0, 0, w, h);
+    return ctx;
+  }
+
+  function drawHeaderBand(ctx, W, opts) {
+    const H = 86;
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = opts.accent || '#2563eb';
+    ctx.fillRect(0, 0, 7, H);
+
+    ctx.fillStyle = '#93c5fd';
+    ctx.font = `700 12px ${FONT_SANS}`;
+    ctx.textBaseline = 'top';
+    ctx.textAlign = 'left';
+    ctx.fillText(String(opts.kicker || 'REPORT CENTER').toUpperCase(), 28, 16);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `800 23px ${FONT_SANS}`;
+    ctx.fillText(fitCanvasText(ctx, opts.title || '', W - 460), 28, 34);
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = `500 12.5px ${FONT_SANS}`;
+    ctx.fillText(fitCanvasText(ctx, opts.subtitle || '', W - 460), 28, 63);
+
+    if (opts.rightTitle || opts.rightSub) {
+      ctx.textAlign = 'right';
+      ctx.fillStyle = '#ffffff';
+      ctx.font = `700 15px ${FONT_SANS}`;
+      ctx.fillText(String(opts.rightTitle || ''), W - 28, 24);
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = `500 12px ${FONT_MONO}`;
+      ctx.fillText(String(opts.rightSub || ''), W - 28, 48);
+      ctx.textAlign = 'left';
+    }
+    return H;
+  }
+
+  function drawFooterBand(ctx, W, H, pageNum, totalPages, noteText) {
+    const fy = H - 36;
+    ctx.fillStyle = '#e2e8f0';
+    ctx.fillRect(0, fy, W, 1);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, fy + 1, W, 35);
+
+    ctx.fillStyle = '#64748b';
+    ctx.font = `500 11px ${FONT_SANS}`;
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    const stamp = new Date().toLocaleString('id-ID', { dateStyle: 'medium', timeStyle: 'short' });
+    ctx.fillText(fitCanvasText(ctx, noteText || `Dicetak ${stamp}`, W - 240), 28, fy + 18);
+
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#0f172a';
+    ctx.font = `700 11.5px ${FONT_MONO}`;
+    ctx.fillText(`Halaman ${pageNum} / ${totalPages}`, W - 28, fy + 18);
+    ctx.textAlign = 'left';
+  }
+
+  function drawCardBox(ctx, x, y, w, h, title, subtitle) {
+    roundRectPath(ctx, x, y, w, h, 10);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    if (title) {
+      ctx.fillStyle = '#0f172a';
+      ctx.font = `700 14px ${FONT_SANS}`;
+      ctx.textBaseline = 'top';
+      ctx.textAlign = 'left';
+      ctx.fillText(fitCanvasText(ctx, title, w - 32), x + 16, y + 14);
+      if (subtitle) {
+        ctx.fillStyle = '#64748b';
+        ctx.font = `500 11.5px ${FONT_SANS}`;
+        ctx.fillText(fitCanvasText(ctx, subtitle, w - 32), x + 16, y + 33);
+      }
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillRect(x, y + (subtitle ? 54 : 42), w, 1);
+      return y + (subtitle ? 55 : 43);
+    }
+    return y + 14;
+  }
+
+  function drawKpiCardCanvas(ctx, x, y, w, h, kpi) {
+    roundRectPath(ctx, x, y, w, h, 10);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    ctx.textBaseline = 'top';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#475569';
+    ctx.font = `700 12px ${FONT_SANS}`;
+    ctx.fillText(fitCanvasText(ctx, kpi.label || '', w - 110), x + 16, y + 14);
+
+    if (kpi.badgeText) {
+      ctx.textAlign = 'right';
+      ctx.fillStyle = kpi.badgeColor || '#0f172a';
+      ctx.font = `800 13px ${FONT_MONO}`;
+      ctx.fillText(kpi.badgeText, x + w - 16, y + 13);
+      ctx.textAlign = 'left';
+    }
+
+    ctx.fillStyle = '#0f172a';
+    ctx.font = `800 28px ${FONT_MONO}`;
+    ctx.fillText(fitCanvasText(ctx, kpi.value || '0', w - 32), x + 16, y + 38);
+
+    if (kpi.subValue) {
+      ctx.textAlign = 'right';
+      ctx.fillStyle = kpi.subColor || '#475569';
+      ctx.font = `700 13px ${FONT_MONO}`;
+      ctx.fillText(kpi.subValue, x + w - 16, y + 48);
+      ctx.textAlign = 'left';
+    }
+
+    if (kpi.progress !== undefined && kpi.progress !== null) {
+      const py = y + 76;
+      const pw = w - 32;
+      roundRectPath(ctx, x + 16, py, pw, 7, 4);
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fill();
+      const fillW = Math.max(0, Math.min(1, kpi.progress / 100)) * pw;
+      if (fillW > 0) {
+        roundRectPath(ctx, x + 16, py, fillW, 7, 4);
+        ctx.fillStyle = kpi.progressColor || '#16a34a';
+        ctx.fill();
+      }
+    }
+
+    ctx.fillStyle = '#64748b';
+    ctx.font = `500 11.5px ${FONT_SANS}`;
+    ctx.fillText(fitCanvasText(ctx, kpi.note || '', w - 32), x + 16, y + h - 24);
+  }
+
+  function drawHealthGaugeCanvas(ctx, cx, cy, r, score, color) {
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.strokeStyle = '#e2e8f0';
+    ctx.lineWidth = 12;
+    ctx.stroke();
+
+    const pct = Math.max(0, Math.min(100, Number(score || 0))) / 100;
+    if (pct > 0) {
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + pct * Math.PI * 2);
+      ctx.strokeStyle = color || '#16a34a';
+      ctx.lineWidth = 12;
+      ctx.lineCap = 'round';
+      ctx.stroke();
+      ctx.lineCap = 'butt';
+    }
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#0f172a';
+    ctx.font = `800 30px ${FONT_MONO}`;
+    ctx.fillText(String(score || 0), cx, cy - 6);
+    ctx.fillStyle = '#64748b';
+    ctx.font = `600 11px ${FONT_SANS}`;
+    ctx.fillText('dari 100', cx, cy + 16);
+    ctx.textAlign = 'left';
+  }
+
+  function drawHorizontalBarChart(ctx, x, y, w, h, title, subtitle, items) {
+    const bodyY = drawCardBox(ctx, x, y, w, h, title, subtitle);
+    const padX = 18;
+    const list = (items || []).slice(0, 9);
+    if (list.length === 0) {
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = `600 13px ${FONT_SANS}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('Belum ada data stasiun Direct aktif pada tanggal ini.', x + w / 2, bodyY + (h - (bodyY - y)) / 2);
+      ctx.textAlign = 'left';
+      return;
+    }
+
+    const areaH = h - (bodyY - y) - 22;
+    const rowH = Math.min(36, Math.floor(areaH / list.length));
+    const labelW = 185;
+    const valW = 140;
+    const barMaxW = Math.max(120, w - padX * 2 - labelW - valW - 18);
+
+    // Draw 100% reference dashed line across chart area
+    const refX = x + padX + labelW + Math.round(barMaxW * (100 / 120));
+    ctx.save();
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(refX, bodyY + 10);
+    ctx.lineTo(refX, bodyY + 10 + list.length * rowH);
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.fillStyle = '#64748b';
+    ctx.font = `600 10px ${FONT_MONO}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText('100%', refX, bodyY + 9);
+
+    list.forEach((st, idx) => {
+      const ry = bodyY + 12 + idx * rowH;
+      const barY = ry + Math.round((rowH - 12) / 2);
+      const bx = x + padX + labelW;
+      const pctVal = Number(st.pct || 0);
+      const fillFrac = Math.max(0, Math.min(1, pctVal / 120));
+
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#0f172a';
+      ctx.font = `700 12px ${FONT_SANS}`;
+      ctx.fillText(fitCanvasText(ctx, `${st.station} (${st.mpCount})`, labelW - 10), x + padX, ry + rowH / 2);
+
+      roundRectPath(ctx, bx, barY, barMaxW, 12, 5);
+      ctx.fillStyle = '#f1f5f9';
+      ctx.fill();
+
+      if (fillFrac > 0) {
+        roundRectPath(ctx, bx, barY, Math.max(6, Math.round(barMaxW * fillFrac)), 12, 5);
+        ctx.fillStyle = getBarColor(pctVal);
+        ctx.fill();
+      }
+
+      ctx.textAlign = 'right';
+      ctx.fillStyle = '#475569';
+      ctx.font = `600 11.5px ${FONT_MONO}`;
+      ctx.fillText(`${fmtNum(st.actual)}/${fmtNum(st.target)}`, x + w - padX - 54, ry + rowH / 2);
+
+      ctx.fillStyle = getBarColor(pctVal);
+      ctx.font = `800 12px ${FONT_MONO}`;
+      ctx.fillText(`${pctVal.toFixed(0)}%`, x + w - padX, ry + rowH / 2);
+    });
+    ctx.textAlign = 'left';
+  }
+
+  function drawTrendBarChart(ctx, x, y, w, h, title, subtitle, points, opts) {
+    const bodyY = drawCardBox(ctx, x, y, w, h, title, subtitle);
+    const o = opts || {};
+    const list = points || [];
+    if (list.length === 0) {
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = `600 13px ${FONT_SANS}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('Belum ada data grafik untuk periode ini.', x + w / 2, bodyY + (h - (bodyY - y)) / 2);
+      ctx.textAlign = 'left';
+      return;
+    }
+
+    // Legend top right
+    ctx.textBaseline = 'top';
+    ctx.textAlign = 'right';
+    ctx.font = `600 11px ${FONT_SANS}`;
+    ctx.fillStyle = '#0f172a';
+    ctx.fillText('Garis = Target', x + w - 18, y + 16);
+    ctx.fillStyle = '#16a34a';
+    ctx.fillText('Batang = Actual (≥100% / 85% / <85%)', x + w - 115, y + 16);
+    ctx.textAlign = 'left';
+
+    const padL = 64;
+    const padR = 20;
+    const padT = 20;
+    const padB = 42;
+    const gx = x + padL;
+    const gy = bodyY + padT;
+    const gw = w - padL - padR;
+    const gh = Math.max(80, h - (bodyY - y) - padT - padB);
+
+    let maxVal = 0;
+    list.forEach(p => {
+      if (Number(p.target || 0) > maxVal) maxVal = Number(p.target || 0);
+      if (Number(p.actual || 0) > maxVal) maxVal = Number(p.actual || 0);
+    });
+    if (maxVal <= 0) maxVal = 100;
+    maxVal = maxVal * 1.15;
+
+    // Grid lines
+    ctx.font = `600 10.5px ${FONT_MONO}`;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (let i = 0; i <= 4; i++) {
+      const val = (maxVal / 4) * i;
+      const ly = gy + gh - (gh * i) / 4;
+      ctx.strokeStyle = i === 0 ? '#94a3b8' : '#e2e8f0';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(gx, ly);
+      ctx.lineTo(gx + gw, ly);
+      ctx.stroke();
+
+      ctx.fillStyle = '#64748b';
+      const lbl = val >= 1000 ? `${(val / 1000).toFixed(1)}k` : String(Math.round(val));
+      ctx.fillText(lbl, gx - 8, ly);
+    }
+
+    const slotW = gw / list.length;
+    const barW = Math.max(6, Math.min(34, slotW * 0.56));
+    const showValLabels = list.length <= 14;
+    const showStepX = list.length > 18 ? 2 : 1;
+
+    // Draw actual bars
+    list.forEach((p, i) => {
+      const act = Number(p.actual || 0);
+      const tgt = Number(p.target || 0);
+      const pct = tgt > 0 ? (act / tgt) * 100 : (act > 0 ? 100 : null);
+      const barH = Math.max(0, (act / maxVal) * gh);
+      const cx = gx + slotW * (i + 0.5);
+      const bx = cx - barW / 2;
+      const by = gy + gh - barH;
+
+      if (p.isActive) {
+        ctx.fillStyle = 'rgba(37, 99, 235, 0.08)';
+        ctx.fillRect(gx + slotW * i, gy, slotW, gh);
+      }
+
+      if (barH > 0) {
+        roundRectPath(ctx, bx, by, barW, barH, 3);
+        ctx.fillStyle = pct !== null ? getBarColor(pct) : '#3b82f6';
+        ctx.fill();
+      }
+
+      if (showValLabels && (act > 0 || tgt > 0)) {
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
+        ctx.fillStyle = '#0f172a';
+        ctx.font = `700 10px ${FONT_MONO}`;
+        const txt = pct !== null ? `${pct.toFixed(0)}%` : fmtNum(act);
+        ctx.fillText(txt, cx, Math.max(gy + 10, by - 3));
+      }
+
+      if (i % showStepX === 0 || i === list.length - 1 || p.isActive) {
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillStyle = p.isActive ? '#1d4ed8' : '#475569';
+        ctx.font = p.isActive ? `800 10.5px ${FONT_SANS}` : `600 10px ${FONT_SANS}`;
+        ctx.fillText(fitCanvasText(ctx, p.label || '', slotW * showStepX + 8), cx, gy + gh + 8);
+      }
+    });
+
+    // Draw target line overlay
+    const tgtPoints = list.map((p, i) => ({
+      cx: gx + slotW * (i + 0.5),
+      ty: gy + gh - (Number(p.target || 0) / maxVal) * gh,
+      hasTgt: Number(p.target || 0) > 0
+    }));
+    if (tgtPoints.some(pt => pt.hasTgt)) {
+      ctx.save();
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      tgtPoints.forEach((pt, idx) => {
+        if (idx === 0) ctx.moveTo(pt.cx, pt.ty);
+        else ctx.lineTo(pt.cx, pt.ty);
+      });
+      ctx.stroke();
+      ctx.restore();
+
+      tgtPoints.forEach(pt => {
+        if (!pt.hasTgt) return;
+        ctx.beginPath();
+        ctx.arc(pt.cx, pt.ty, 3.2, 0, Math.PI * 2);
+        ctx.fillStyle = '#0f172a';
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+      });
+    }
+    ctx.textAlign = 'left';
+  }
+
+  function drawAttendanceBarChart(ctx, x, y, w, h, title, subtitle, points) {
+    const bodyY = drawCardBox(ctx, x, y, w, h, title, subtitle);
+    const list = points || [];
+    if (list.length === 0) return;
+
+    ctx.textBaseline = 'top';
+    ctx.textAlign = 'right';
+    ctx.font = `600 11px ${FONT_SANS}`;
+    ctx.fillStyle = '#dc2626';
+    ctx.fillText('Merah = Absen (S/I/A/C/GH)', x + w - 18, y + 16);
+    ctx.fillStyle = '#16a34a';
+    ctx.fillText('Hijau = Hadir', x + w - 195, y + 16);
+    ctx.textAlign = 'left';
+
+    const padL = 48;
+    const padR = 20;
+    const padT = 20;
+    const padB = 42;
+    const gx = x + padL;
+    const gy = bodyY + padT;
+    const gw = w - padL - padR;
+    const gh = Math.max(80, h - (bodyY - y) - padT - padB);
+
+    let maxVal = 0;
+    list.forEach(p => {
+      const tot = Number(p.h || 0) + Number(p.absent || 0);
+      if (tot > maxVal) maxVal = tot;
+    });
+    if (maxVal <= 0) maxVal = 10;
+    maxVal = Math.ceil(maxVal * 1.15);
+
+    ctx.font = `600 10.5px ${FONT_MONO}`;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (let i = 0; i <= 4; i++) {
+      const val = Math.round((maxVal / 4) * i);
+      const ly = gy + gh - (gh * i) / 4;
+      ctx.strokeStyle = i === 0 ? '#94a3b8' : '#e2e8f0';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(gx, ly);
+      ctx.lineTo(gx + gw, ly);
+      ctx.stroke();
+      ctx.fillStyle = '#64748b';
+      ctx.fillText(String(val), gx - 8, ly);
+    }
+
+    const slotW = gw / list.length;
+    const barW = Math.max(7, Math.min(36, slotW * 0.56));
+    const showStepX = list.length > 18 ? 2 : 1;
+
+    list.forEach((p, i) => {
+      const hCnt = Number(p.h || 0);
+      const abCnt = Number(p.absent || 0);
+      const tot = hCnt + abCnt;
+      const cx = gx + slotW * (i + 0.5);
+      const bx = cx - barW / 2;
+
+      const hH = (hCnt / maxVal) * gh;
+      const abH = (abCnt / maxVal) * gh;
+
+      if (hH > 0) {
+        ctx.fillStyle = '#16a34a';
+        ctx.fillRect(bx, gy + gh - hH, barW, hH);
+      }
+      if (abH > 0) {
+        ctx.fillStyle = '#dc2626';
+        ctx.fillRect(bx, gy + gh - hH - abH, barW, abH);
+      }
+
+      if (list.length <= 12 && tot > 0) {
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
+        ctx.fillStyle = '#0f172a';
+        ctx.font = `700 10.5px ${FONT_MONO}`;
+        ctx.fillText(abCnt > 0 ? `${hCnt}/${tot}` : String(hCnt), cx, gy + gh - hH - abH - 3);
+      }
+
+      if (i % showStepX === 0 || i === list.length - 1) {
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillStyle = '#475569';
+        ctx.font = `600 10px ${FONT_SANS}`;
+        ctx.fillText(fitCanvasText(ctx, p.label || '', slotW * showStepX + 6), cx, gy + gh + 8);
+      }
+    });
+    ctx.textAlign = 'left';
+  }
+
+  function drawCanvasTable(ctx, x, y, w, spec) {
+    const padX = 8;
+    const cols = spec.columns || [];
+    const totalColW = cols.reduce((acc, c) => acc + c.w, 0);
+    const scale = totalColW > 0 ? w / totalColW : 1;
+    const scaledCols = cols.map(c => ({ ...c, sw: c.w * scale }));
+
+    const hasSuper = Array.isArray(spec.superHeaders) && spec.superHeaders.length > 0;
+    const head1H = hasSuper ? 26 : 30;
+    const head2H = hasSuper ? 24 : 0;
+    const rowH = spec.rowHeight || 26;
+    const footH = spec.totalRow ? 29 : 0;
+    const rows = spec.rows || [];
+
+    const totalH = head1H + head2H + (rows.length > 0 ? rows.length * rowH : 44) + footH;
+
+    roundRectPath(ctx, x, y, w, totalH, 8);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // Super Header row (optional)
+    let curY = y;
+    if (hasSuper) {
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(x, curY, w, head1H);
+      let sx = x;
+      spec.superHeaders.forEach(sg => {
+        const spanW = scaledCols.slice(sg.start, sg.start + sg.span).reduce((s, c) => s + c.sw, 0);
+        if (sg.start > 0) {
+          ctx.fillStyle = '#334155';
+          ctx.fillRect(sx, curY, 1, head1H);
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.font = `700 11px ${FONT_SANS}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(fitCanvasText(ctx, sg.label || '', spanW - 8), sx + spanW / 2, curY + head1H / 2);
+        sx += spanW;
+      });
+      curY += head1H;
+    }
+
+    // Header row
+    const hH = hasSuper ? head2H : head1H;
+    ctx.fillStyle = hasSuper ? '#1e293b' : '#0f172a';
+    ctx.fillRect(x, curY, w, hH);
+
+    let hx = x;
+    scaledCols.forEach((c, ci) => {
+      if (ci > 0) {
+        ctx.fillStyle = c.colSep ? '#475569' : '#334155';
+        ctx.fillRect(hx, curY, c.colSep ? 1.5 : 1, hH);
+      }
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = `700 ${spec.headFontSize || 11}px ${FONT_SANS}`;
+      ctx.textBaseline = 'middle';
+      if (c.align === 'right') {
+        ctx.textAlign = 'right';
+        ctx.fillText(fitCanvasText(ctx, c.label || '', c.sw - padX), hx + c.sw - padX / 2, curY + hH / 2);
+      } else if (c.align === 'center') {
+        ctx.textAlign = 'center';
+        ctx.fillText(fitCanvasText(ctx, c.label || '', c.sw - 4), hx + c.sw / 2, curY + hH / 2);
+      } else {
+        ctx.textAlign = 'left';
+        ctx.fillText(fitCanvasText(ctx, c.label || '', c.sw - padX), hx + padX / 2, curY + hH / 2);
+      }
+      hx += c.sw;
+    });
+    curY += hH;
+
+    // Empty rows state
+    if (rows.length === 0) {
+      ctx.fillStyle = '#64748b';
+      ctx.font = `600 12px ${FONT_SANS}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(spec.emptyText || 'Tidak ada data pada filter ini.', x + w / 2, curY + 22);
+      curY += 44;
+    } else {
+      const bodyFontSize = spec.bodyFontSize || 11.5;
+      rows.forEach((rowCells, rIdx) => {
+        const isActiveRow = rowCells && rowCells.__isActive;
+        const cells = Array.isArray(rowCells) ? rowCells : (rowCells.cells || []);
+        ctx.fillStyle = isActiveRow ? '#eff6ff' : (rIdx % 2 === 1 ? '#f8fafc' : '#ffffff');
+        ctx.fillRect(x, curY, w, rowH);
+
+        let rx = x;
+        scaledCols.forEach((c, ci) => {
+          const val = cells[ci];
+          const isObj = val && typeof val === 'object' && !Array.isArray(val);
+          const textVal = isObj ? val.text : (val === undefined || val === null ? '-' : String(val));
+          const cellKind = (isObj && val.kind) || c.kind || 'text';
+
+          if (cellKind === 'pct' && isObj && Number.isFinite(val.pct)) {
+            const p = val.pct;
+            const bg = p >= 100 ? '#dcfce7' : (p >= 85 ? '#fef3c7' : '#fee2e2');
+            const fg = p >= 100 ? '#15803d' : (p >= 85 ? '#b45309' : '#b91c1c');
+            roundRectPath(ctx, rx + 3, curY + 4, Math.max(20, c.sw - 6), rowH - 8, 4);
+            ctx.fillStyle = bg;
+            ctx.fill();
+            ctx.fillStyle = fg;
+            ctx.font = `700 ${Math.max(9.5, bodyFontSize - 0.5)}px ${FONT_MONO}`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(textVal, rx + c.sw / 2, curY + rowH / 2);
+          } else if (cellKind === 'att') {
+            const code = String(textVal || '-').trim().toUpperCase();
+            const sm = STATUS_META[code];
+            if (sm) {
+              ctx.fillStyle = sm.bg;
+              ctx.fillRect(rx + 1, curY + 1, c.sw - 2, rowH - 2);
+            }
+            ctx.fillStyle = sm ? sm.color : '#94a3b8';
+            ctx.font = `700 ${Math.max(9.5, bodyFontSize - 0.5)}px ${FONT_MONO}`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(textVal, rx + c.sw / 2, curY + rowH / 2);
+          } else {
+            const fg = (isObj && val.color)
+              ? val.color
+              : (cellKind === 'gap'
+                  ? (String(textVal).startsWith('+') ? '#15803d' : (String(textVal) === '0' ? '#475569' : '#b91c1c'))
+                  : (cellKind === 'idx' ? '#64748b' : '#0f172a'));
+            ctx.fillStyle = fg;
+            const isMono = cellKind === 'num' || cellKind === 'gap' || cellKind === 'idx';
+            const weight = (isObj && val.bold) ? '700' : (isMono ? '600' : '500');
+            ctx.font = `${weight} ${bodyFontSize}px ${isMono ? FONT_MONO : FONT_SANS}`;
+            ctx.textBaseline = 'middle';
+            if (c.align === 'right') {
+              ctx.textAlign = 'right';
+              ctx.fillText(fitCanvasText(ctx, textVal, c.sw - padX), rx + c.sw - padX / 2, curY + rowH / 2);
+            } else if (c.align === 'center') {
+              ctx.textAlign = 'center';
+              ctx.fillText(fitCanvasText(ctx, textVal, c.sw - 4), rx + c.sw / 2, curY + rowH / 2);
+            } else {
+              ctx.textAlign = 'left';
+              ctx.fillText(fitCanvasText(ctx, textVal, c.sw - padX), rx + padX / 2, curY + rowH / 2);
+            }
+          }
+
+          if (ci > 0) {
+            ctx.fillStyle = c.colSep ? '#cbd5e1' : '#f1f5f9';
+            ctx.fillRect(rx, curY, c.colSep ? 1.5 : 1, rowH);
+          }
+          rx += c.sw;
+        });
+
+        ctx.fillStyle = '#f1f5f9';
+        ctx.fillRect(x, curY + rowH - 1, w, 1);
+        curY += rowH;
+      });
+    }
+
+    // Total Row
+    if (spec.totalRow) {
+      ctx.fillStyle = '#f1f5f9';
+      ctx.fillRect(x, curY, w, footH);
+      ctx.fillStyle = '#94a3b8';
+      ctx.fillRect(x, curY, w, 1.5);
+
+      let tx = x;
+      const totCells = spec.totalRow;
+      scaledCols.forEach((c, ci) => {
+        const val = totCells[ci];
+        const isObj = val && typeof val === 'object' && !Array.isArray(val);
+        const textVal = isObj ? val.text : (val === undefined || val === null ? '' : String(val));
+        const cellKind = (isObj && val.kind) || c.kind || 'text';
+
+        if (cellKind === 'pct' && isObj && Number.isFinite(val.pct)) {
+          const p = val.pct;
+          roundRectPath(ctx, tx + 3, curY + 4, Math.max(20, c.sw - 6), footH - 8, 4);
+          ctx.fillStyle = p >= 100 ? '#dcfce7' : (p >= 85 ? '#fef3c7' : '#fee2e2');
+          ctx.fill();
+          ctx.fillStyle = p >= 100 ? '#15803d' : (p >= 85 ? '#b45309' : '#b91c1c');
+          ctx.font = `800 10.5px ${FONT_MONO}`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(textVal, tx + c.sw / 2, curY + footH / 2);
+        } else {
+          ctx.fillStyle = (isObj && val.color) || '#0f172a';
+          const isMono = cellKind === 'num' || cellKind === 'gap';
+          ctx.font = `800 ${spec.bodyFontSize || 11.5}px ${isMono ? FONT_MONO : FONT_SANS}`;
+          ctx.textBaseline = 'middle';
+          if (c.align === 'right') {
+            ctx.textAlign = 'right';
+            ctx.fillText(fitCanvasText(ctx, textVal, c.sw - padX), tx + c.sw - padX / 2, curY + footH / 2);
+          } else if (c.align === 'center') {
+            ctx.textAlign = 'center';
+            ctx.fillText(fitCanvasText(ctx, textVal, c.sw - 4), tx + c.sw / 2, curY + footH / 2);
+          } else {
+            ctx.textAlign = 'left';
+            ctx.fillText(fitCanvasText(ctx, textVal, c.sw - padX), tx + padX / 2, curY + footH / 2);
+          }
+        }
+        if (ci > 0) {
+          ctx.fillStyle = c.colSep ? '#cbd5e1' : '#e2e8f0';
+          ctx.fillRect(tx, curY, c.colSep ? 1.5 : 1, footH);
+        }
+        tx += c.sw;
+      });
+    }
+
+    ctx.textAlign = 'left';
+    return totalH;
+  }
+
+  function chunkArray(arr, size) {
+    const out = [];
+    for (let i = 0; i < arr.length; i += size) {
+      out.push(arr.slice(i, i + size));
+    }
+    return out;
+  }
+
+  function sanitizeSlug(s) {
+    return String(s || 'Report').replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  }
+
+  function buildDailyExportPages(rep) {
+    const pages = [];
+    const lineSlug = sanitizeSlug(rep.lineLabel);
+    const dateTag = String(rep.dateIso || '').replace(/-/g, '');
+    const k = rep.kpi;
+    const h = rep.health;
+    const ex = rep.excludedAchStats || { indirect: 0, supporting: 0, zeroDirect: 0, total: 0 };
+
+    // PAGE 1: Ringkasan Eksekutif + KPI + Top MVP + Grafik Stasiun & Grafik Tren Bulan
+    pages.push({
+      id: 'daily_summary_charts',
+      label: '1. Ringkasan & Grafik',
+      filename: `01_Daily_Ringkasan_Grafik_${lineSlug}_${dateTag}.png`,
+      width: 1480,
+      height: 1120,
+      render(canvas, pageIdx, totalPages) {
+        const W = this.width;
+        const H = this.height;
+        const ctx = initCanvasSurface(canvas, W, H);
+        drawHeaderBand(ctx, W, {
+          accent: '#2563eb',
+          kicker: 'DAILY EXECUTIVE REPORT · RINGKASAN & GRAFIK',
+          title: `${rep.lineLabel} — ${rep.dateLabel}`,
+          subtitle: `Shift: ${rep.shiftLabel} · Output: ${rep.outType} · Absensi: ${k.totalMp} MP (Semua Kategori) · Achievements: ${k.achActiveMpCount} MP Direct Aktif`,
+          rightTitle: `${h.label}`,
+          rightSub: `Score ${h.score}/100`
+        });
+
+        const pad = 28;
+        // Row 1: Health Score Card + MVP Card
+        const row1Y = 104;
+        const row1H = 186;
+        const healthW = 690;
+        const mvpW = W - pad * 2 - healthW - 18;
+
+        drawCardBox(ctx, pad, row1Y, healthW, row1H, `Line Health Score (${rep.outType})`, `Bobot: Output 40% · Kehadiran 30% · Downtime 15% · Tanpa Alpa 15%`);
+        drawHealthGaugeCanvas(ctx, pad + 78, row1Y + 120, 44, h.score, h.color);
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.fillStyle = h.color;
+        ctx.font = `800 16px ${FONT_SANS}`;
+        ctx.fillText(h.label, pad + 144, row1Y + 72);
+        ctx.fillStyle = '#334155';
+        ctx.font = `500 12.5px ${FONT_SANS}`;
+        ctx.fillText(`Output ${k.outputPct.toFixed(1)}% (${fmtGap(k.outputGap)} Pcs) · Kehadiran ${k.attendancePct.toFixed(1)}% (${k.eligibleHadir}/${k.eligibleAttTotal})`, pad + 144, row1Y + 98);
+        ctx.fillText(`Downtime ${fmtNum(k.totalDowntime)} mnt (${k.dtStatus})`, pad + 144, row1Y + 118);
+
+        const weightItems = [
+          { l: 'Output', v: `${h.weights.output}%` },
+          { l: 'Hadir', v: `${h.weights.attendance}%` },
+          { l: 'Ctrl DT', v: `${h.weights.downtime}%` },
+          { l: 'No Alpa', v: `${h.weights.noAlpa}%` }
+        ];
+        weightItems.forEach((wi, wiIdx) => {
+          const bx = pad + 144 + wiIdx * 132;
+          roundRectPath(ctx, bx, row1Y + 142, 122, 30, 6);
+          ctx.fillStyle = '#f8fafc';
+          ctx.fill();
+          ctx.strokeStyle = '#e2e8f0';
+          ctx.stroke();
+          ctx.fillStyle = '#64748b';
+          ctx.font = `600 10.5px ${FONT_SANS}`;
+          ctx.fillText(wi.l, bx + 10, row1Y + 150);
+          ctx.textAlign = 'right';
+          ctx.fillStyle = '#0f172a';
+          ctx.font = `800 12px ${FONT_MONO}`;
+          ctx.fillText(wi.v, bx + 112, row1Y + 149);
+          ctx.textAlign = 'left';
+        });
+
+        const mvpX = pad + healthW + 18;
+        const mvpBodyY = drawCardBox(ctx, mvpX, row1Y, mvpW, row1H, `Top 3 MVP Operator (${rep.outType})`, 'Hanya MP Direct aktif (Non-Supporting/Indirect/0-Output)');
+        if (rep.mvps.length === 0) {
+          ctx.fillStyle = '#94a3b8';
+          ctx.font = `600 12.5px ${FONT_SANS}`;
+          ctx.textAlign = 'center';
+          ctx.fillText('Belum ada realisasi output operator Direct pada tanggal ini.', mvpX + mvpW / 2, mvpBodyY + 56);
+          ctx.textAlign = 'left';
+        } else {
+          const cardGap = 12;
+          const slotW = (mvpW - 32 - cardGap * 2) / 3;
+          rep.mvps.forEach((mp, idx) => {
+            const sx = mvpX + 16 + idx * (slotW + cardGap);
+            const sy = mvpBodyY + 12;
+            const sh = 104;
+            roundRectPath(ctx, sx, sy, slotW, sh, 8);
+            ctx.fillStyle = idx === 0 ? '#fefce8' : '#f8fafc';
+            ctx.fill();
+            ctx.strokeStyle = idx === 0 ? '#facc15' : '#cbd5e1';
+            ctx.stroke();
+
+            ctx.fillStyle = idx === 0 ? '#b45309' : '#475569';
+            ctx.font = `800 11px ${FONT_MONO}`;
+            ctx.fillText(`#${idx + 1} ${idx === 0 ? 'MVP' : 'TOP'}`, sx + 12, sy + 10);
+
+            ctx.fillStyle = '#0f172a';
+            ctx.font = `700 13px ${FONT_SANS}`;
+            ctx.fillText(fitCanvasText(ctx, mp.name, slotW - 24), sx + 12, sy + 28);
+
+            ctx.fillStyle = '#64748b';
+            ctx.font = `500 10.5px ${FONT_SANS}`;
+            ctx.fillText(fitCanvasText(ctx, `${mp.section} · ${mp.shift}`, slotW - 24), sx + 12, sy + 46);
+
+            ctx.fillStyle = '#15803d';
+            ctx.font = `800 18px ${FONT_MONO}`;
+            ctx.fillText(mp.activePct !== null ? `${mp.activePct.toFixed(1)}%` : '-', sx + 12, sy + 72);
+            ctx.textAlign = 'right';
+            ctx.fillStyle = '#334155';
+            ctx.font = `700 12px ${FONT_MONO}`;
+            ctx.fillText(`${fmtNum(mp.activeActual)} Pcs`, sx + slotW - 12, sy + 77);
+            ctx.textAlign = 'left';
+          });
+        }
+
+        // Row 2: 4 KPI Cards
+        const row2Y = row1Y + row1H + 16;
+        const row2H = 122;
+        const kpiGap = 16;
+        const kpiW = (W - pad * 2 - kpiGap * 3) / 4;
+        drawKpiCardCanvas(ctx, pad, row2Y, kpiW, row2H, {
+          label: `Output (${rep.outType})`,
+          badgeText: `${k.outputPct.toFixed(1)}%`,
+          badgeColor: getBarColor(k.outputPct),
+          value: fmtNum(k.activeActualTotal),
+          subValue: `${fmtGap(k.outputGap)} Pcs`,
+          subColor: k.outputGap >= 0 ? '#15803d' : '#b91c1c',
+          progress: k.outputPct,
+          progressColor: getBarColor(k.outputPct),
+          note: `Target ${fmtNum(k.activeTargetTotal)} (${k.achActiveMpCount} MP Direct Aktif)`
+        });
+        drawKpiCardCanvas(ctx, pad + (kpiW + kpiGap), row2Y, kpiW, row2H, {
+          label: 'Kehadiran (Semua MP)',
+          badgeText: `${k.eligibleHadir}/${k.eligibleAttTotal}`,
+          badgeColor: k.attendancePct >= 95 ? '#15803d' : (k.attendancePct >= 85 ? '#d97706' : '#dc2626'),
+          value: `${k.attendancePct.toFixed(1)}%`,
+          subValue: `${k.eligibleAbsent} Absen`,
+          subColor: k.eligibleAbsent > 0 ? '#b91c1c' : '#15803d',
+          progress: k.attendancePct,
+          progressColor: k.attendancePct >= 95 ? '#16a34a' : '#d97706',
+          note: `S:${rep.statusBuckets.S.length} I:${rep.statusBuckets.I.length} A:${rep.statusBuckets.A.length} C:${rep.statusBuckets.C.length} GH:${rep.statusBuckets.GH.length}`
+        });
+        drawKpiCardCanvas(ctx, pad + (kpiW + kpiGap) * 2, row2Y, kpiW, row2H, {
+          label: 'Total Downtime',
+          badgeText: k.dtTone === 'high' ? 'Optimal' : (k.dtTone === 'mid' ? 'Toleransi' : 'Investigasi'),
+          badgeColor: k.dtTone === 'high' ? '#15803d' : (k.dtTone === 'mid' ? '#b45309' : '#b91c1c'),
+          value: `${fmtNum(k.totalDowntime)} mnt`,
+          subValue: `${k.lostHours.toFixed(2)} jam`,
+          progress: k.remainingCapPct,
+          progressColor: k.dtTone === 'high' ? '#16a34a' : '#d97706',
+          note: `Estimasi sisa kapasitas kerja: ${k.remainingCapPct.toFixed(1)}%`
+        });
+        drawKpiCardCanvas(ctx, pad + (kpiW + kpiGap) * 3, row2Y, kpiW, row2H, {
+          label: 'Alokasi Manpower',
+          badgeText: rep.shiftLabel,
+          value: `${k.totalMp} MP`,
+          subValue: `${ex.total} Anulir Ach`,
+          subColor: '#64748b',
+          progress: k.totalMp > 0 ? (k.categoryCounts.Direct / k.totalMp) * 100 : 0,
+          progressColor: '#2563eb',
+          note: `Direct ${k.categoryCounts.Direct} · Support ${k.categoryCounts.Supporting} · Indirect ${k.categoryCounts.Indirect}`
+        });
+
+        // Row 3: 2 Visual Charts
+        const row3Y = row2Y + row2H + 16;
+        const row3H = H - row3Y - 52;
+        const chW = (W - pad * 2 - 18) / 2;
+
+        drawHorizontalBarChart(
+          ctx, pad, row3Y, chW, row3H,
+          `Grafik Performa per Stasiun (${rep.outType})`,
+          'Direct aktif saja (Indirect, Supporting & Direct 0-terus dianulir)',
+          rep.stations
+        );
+
+        const monthTrendPts = (rep.dailyRecapMonth || []).map(dr => ({
+          label: String(dr.day),
+          target: rep.outType === 'WOS' ? dr.wosTarget : dr.cctTarget,
+          actual: rep.outType === 'WOS' ? dr.wosActual : dr.cctActual,
+          isActive: dr.isActive
+        }));
+        drawTrendBarChart(
+          ctx, pad + chW + 18, row3Y, chW, row3H,
+          `Grafik Tren Output Harian — ${C.MONTH_LABELS[rep.m - 1]} ${rep.y} (${rep.outType})`,
+          'Batang hijau ≥100%, kuning 85–99%, merah <85% terhadap garis target',
+          monthTrendPts
+        );
+
+        drawFooterBand(ctx, W, H, pageIdx + 1, totalPages, `Achievements otomatis anulir Indirect (${ex.indirect}), Supporting (${ex.supporting}), & Direct 0-output (${ex.zeroDirect})`);
+      }
+    });
+
+    // PAGE 2: Rekap Harian CCT vs WOS 1 Bulan + Ringkasan Status Ketidakhadiran
+    const drRows = rep.dailyRecapMonth || [];
+    const page2H = Math.max(820, 210 + drRows.length * 24 + 54);
+    pages.push({
+      id: 'daily_monthly_recap',
+      label: '2. Rekap Harian Bulan',
+      filename: `02_Daily_Rekap_Harian_${lineSlug}_${dateTag}.png`,
+      width: 1480,
+      height: page2H,
+      render(canvas, pageIdx, totalPages) {
+        const W = this.width;
+        const H = this.height;
+        const ctx = initCanvasSurface(canvas, W, H);
+        drawHeaderBand(ctx, W, {
+          accent: '#059669',
+          kicker: 'DAILY EXECUTIVE REPORT · REKAP BULAN & ABSENSI',
+          title: `Rekap Harian CCT vs WOS — ${C.MONTH_LABELS[rep.m - 1]} ${rep.y}`,
+          subtitle: `${rep.lineLabel} · Shift: ${rep.shiftLabel} · Direct Aktif: ${k.achActiveMpCount} MP`,
+          rightTitle: `Absen ${rep.dateLabel}`,
+          rightSub: `H:${rep.statusBuckets.H.length} S:${rep.statusBuckets.S.length} I:${rep.statusBuckets.I.length} A:${rep.statusBuckets.A.length} C:${rep.statusBuckets.C.length} GH:${rep.statusBuckets.GH.length}`
+        });
+
+        const pad = 28;
+        const leftW = 940;
+        const rightW = W - pad * 2 - leftW - 18;
+        const drT = rep.dailyRecapTotal;
+
+        drawCanvasTable(ctx, pad, 104, leftW, {
+          rowHeight: 24,
+          bodyFontSize: 11,
+          superHeaders: [
+            { label: 'Tanggal', start: 0, span: 1 },
+            { label: 'CCT (Output)', start: 1, span: 4 },
+            { label: 'WOS', start: 5, span: 4 }
+          ],
+          columns: [
+            { label: 'Hari / Tgl', w: 140, align: 'left' },
+            { label: 'Target', w: 96, align: 'right', kind: 'num', colSep: true },
+            { label: 'Actual', w: 96, align: 'right', kind: 'num' },
+            { label: 'Gap', w: 90, align: 'right', kind: 'gap' },
+            { label: 'Rasio %', w: 78, align: 'center', kind: 'pct' },
+            { label: 'Target', w: 96, align: 'right', kind: 'num', colSep: true },
+            { label: 'Actual', w: 96, align: 'right', kind: 'num' },
+            { label: 'Gap', w: 90, align: 'right', kind: 'gap' },
+            { label: 'Rasio %', w: 78, align: 'center', kind: 'pct' }
+          ],
+          rows: drRows.map(dr => ({
+            __isActive: dr.isActive,
+            cells: [
+              { text: dr.label, bold: dr.isActive },
+              fmtNum(dr.cctTarget),
+              { text: fmtNum(dr.cctActual), bold: true },
+              fmtGap(dr.cctGap),
+              dr.cctPct !== null ? { text: `${dr.cctPct.toFixed(1)}%`, pct: dr.cctPct, kind: 'pct' } : '-',
+              fmtNum(dr.wosTarget),
+              { text: fmtNum(dr.wosActual), bold: true },
+              fmtGap(dr.wosGap),
+              dr.wosPct !== null ? { text: `${dr.wosPct.toFixed(1)}%`, pct: dr.wosPct, kind: 'pct' } : '-'
+            ]
+          })),
+          totalRow: [
+            'TOTAL BULAN',
+            fmtNum(drT.cctTarget),
+            fmtNum(drT.cctActual),
+            fmtGap(drT.cctGap),
+            drT.cctPct !== null ? { text: `${drT.cctPct.toFixed(1)}%`, pct: drT.cctPct, kind: 'pct' } : '-',
+            fmtNum(drT.wosTarget),
+            fmtNum(drT.wosActual),
+            fmtGap(drT.wosGap),
+            drT.wosPct !== null ? { text: `${drT.wosPct.toFixed(1)}%`, pct: drT.wosPct, kind: 'pct' } : '-'
+          ]
+        });
+
+        // Right card: Status Presensi & Daftar Tidak Hadir
+        const rx = pad + leftW + 18;
+        const rH = H - 104 - 52;
+        const bodyY = drawCardBox(ctx, rx, 104, rightW, rH, 'Ringkasan Ketidakhadiran', `Semua MP (${k.totalMp} orang) · Tanggal ${formatShortDate(rep.dateIso)}`);
+
+        const stBoxes = [
+          { code: 'H', lbl: 'Hadir', cnt: rep.statusBuckets.H.length, color: '#15803d', bg: '#f0fdf4' },
+          { code: 'S', lbl: 'Sakit', cnt: rep.statusBuckets.S.length, color: '#b45309', bg: '#fffbeb' },
+          { code: 'I', lbl: 'Izin', cnt: rep.statusBuckets.I.length, color: '#1d4ed8', bg: '#eff6ff' },
+          { code: 'A', lbl: 'Alpa', cnt: rep.statusBuckets.A.length, color: '#b91c1c', bg: '#fef2f2' },
+          { code: 'C', lbl: 'Cuti', cnt: rep.statusBuckets.C.length, color: '#7e22ce', bg: '#faf5ff' },
+          { code: 'GH', lbl: 'Ganti Hari', cnt: rep.statusBuckets.GH.length, color: '#0f766e', bg: '#f0fdfa' }
+        ];
+        const sbW = (rightW - 32 - 16) / 3;
+        stBoxes.forEach((sb, idx) => {
+          const col = idx % 3;
+          const row = Math.floor(idx / 3);
+          const bx = rx + 16 + col * (sbW + 8);
+          const by = bodyY + 12 + row * 68;
+          roundRectPath(ctx, bx, by, sbW, 60, 8);
+          ctx.fillStyle = sb.bg;
+          ctx.fill();
+          ctx.strokeStyle = '#e2e8f0';
+          ctx.stroke();
+
+          ctx.fillStyle = '#475569';
+          ctx.font = `700 11px ${FONT_SANS}`;
+          ctx.fillText(sb.lbl, bx + 10, by + 10);
+          ctx.fillStyle = sb.color;
+          ctx.font = `800 22px ${FONT_MONO}`;
+          ctx.fillText(String(sb.cnt), bx + 10, by + 28);
+        });
+
+        const listY = bodyY + 158;
+        ctx.fillStyle = '#0f172a';
+        ctx.font = `700 12.5px ${FONT_SANS}`;
+        ctx.fillText(`Daftar Tidak Hadir (${rep.absentList.length} MP)`, rx + 16, listY);
+
+        if (rep.absentList.length === 0) {
+          roundRectPath(ctx, rx + 16, listY + 24, rightW - 32, 48, 8);
+          ctx.fillStyle = '#f0fdf4';
+          ctx.fill();
+          ctx.strokeStyle = '#bbf7d0';
+          ctx.stroke();
+          ctx.fillStyle = '#15803d';
+          ctx.font = `700 12px ${FONT_SANS}`;
+          ctx.fillText('100% Hadir — Nihil ketidakhadiran pada tanggal ini.', rx + 28, listY + 42);
+        } else {
+          const maxRows = Math.floor((rH - (listY - 104) - 36) / 38);
+          rep.absentList.slice(0, maxRows).forEach((ab, idx) => {
+            const iy = listY + 24 + idx * 38;
+            roundRectPath(ctx, rx + 16, iy, rightW - 32, 34, 6);
+            ctx.fillStyle = '#f8fafc';
+            ctx.fill();
+            ctx.strokeStyle = '#e2e8f0';
+            ctx.stroke();
+
+            ctx.fillStyle = '#0f172a';
+            ctx.font = `700 11.5px ${FONT_SANS}`;
+            ctx.fillText(fitCanvasText(ctx, `${idx + 1}. ${ab.name} (${ab.category})`, rightW - 140), rx + 24, iy + 6);
+            ctx.fillStyle = '#64748b';
+            ctx.font = `500 10px ${FONT_SANS}`;
+            ctx.fillText(fitCanvasText(ctx, `${ab.section} · ${ab.note}`, rightW - 140), rx + 24, iy + 20);
+
+            const sm = STATUS_META[ab.status] || { color: '#b91c1c', label: ab.status };
+            ctx.textAlign = 'right';
+            ctx.fillStyle = sm.color;
+            ctx.font = `800 11px ${FONT_MONO}`;
+            ctx.fillText(ab.status, rx + rightW - 26, iy + 11);
+            ctx.textAlign = 'left';
+          });
+        }
+
+        drawFooterBand(ctx, W, H, pageIdx + 1, totalPages, `Rekap Harian CCT vs WOS (${C.MONTH_LABELS[rep.m - 1]} ${rep.y}) — hanya Direct aktif`);
+      }
+    });
+
+    // PAGE 3+: Absensi Harian Semua MP (Direct, Supporting, Indirect, termasuk 0 output)
+    const attChunks = chunkArray(rep.attendanceRows || [], 28);
+    if (attChunks.length === 0) attChunks.push([]);
+    attChunks.forEach((chunk, ci) => {
+      const pNo = ci + 1;
+      const startNo = ci * 28;
+      const suffix = attChunks.length > 1 ? ` (Hal ${pNo})` : '';
+      const fSuffix = attChunks.length > 1 ? `_Hal${pNo}` : '';
+      const pH = Math.max(540, 195 + Math.max(2, chunk.length) * 26 + 56);
+      pages.push({
+        id: `daily_att_${pNo}`,
+        label: `3. Absensi Semua MP${suffix}`,
+        filename: `03_Daily_Absensi_SemuaMP${fSuffix}_${lineSlug}_${dateTag}.png`,
+        width: 1480,
+        height: pH,
+        render(canvas, pageIdx, totalPages) {
+          const W = this.width;
+          const H = this.height;
+          const ctx = initCanvasSurface(canvas, W, H);
+          drawHeaderBand(ctx, W, {
+            accent: '#0f766e',
+            kicker: 'DAILY ATTENDANCE REPORT · SEMUA KATEGORI MANPOWER',
+            title: `Absensi Harian Semua MP${suffix} — ${rep.lineLabel}`,
+            subtitle: `${rep.dateLabel} · Shift: ${rep.shiftLabel} · Mencakup seluruh Direct, Supporting, & Indirect (${k.totalMp} MP)`,
+            rightTitle: `Kehadiran ${k.attendancePct.toFixed(1)}%`,
+            rightSub: `Hadir ${k.eligibleHadir}/${k.eligibleAttTotal} eligible`
+          });
+
+          drawCanvasTable(ctx, 28, 104, W - 56, {
+            rowHeight: 26,
+            columns: [
+              { label: 'No', w: 46, align: 'center', kind: 'idx' },
+              { label: 'NIK', w: 120, align: 'left', kind: 'num' },
+              { label: 'Nama Manpower', w: 260, align: 'left' },
+              { label: 'Kategori', w: 110, align: 'center' },
+              { label: 'Shift', w: 100, align: 'center' },
+              { label: 'Stasiun / Proses', w: 210, align: 'left' },
+              { label: 'Status', w: 80, align: 'center', kind: 'att' },
+              { label: 'Keterangan Presensi', w: 498, align: 'left' }
+            ],
+            rows: chunk.map((r, rIdx) => [
+              String(startNo + rIdx + 1),
+              r.nik,
+              { text: r.isNs ? `${r.name} (NS)` : r.name, bold: true },
+              r.category,
+              r.shift,
+              r.section,
+              r.attCode || '-',
+              r.note || '-'
+            ]),
+            totalRow: [
+              '',
+              `${rep.attendanceRows.length} MP`,
+              'RINGKASAN ABSENSI TOTAL',
+              `D:${k.categoryCounts.Direct} S:${k.categoryCounts.Supporting} I:${k.categoryCounts.Indirect}`,
+              '',
+              `Hadir: ${rep.statusBuckets.H.length} · Absen: ${rep.absentList.length}`,
+              `${k.attendancePct.toFixed(1)}%`,
+              `S:${rep.statusBuckets.S.length} · I:${rep.statusBuckets.I.length} · A:${rep.statusBuckets.A.length} · C:${rep.statusBuckets.C.length} · GH:${rep.statusBuckets.GH.length}`
+            ]
+          });
+
+          drawFooterBand(ctx, W, H, pageIdx + 1, totalPages, `Absensi mencakup seluruh MP tanpa pengecualian kategori (${k.nsExcludedCount} NS dikecualikan dari % lini)`);
+        }
+      });
+    });
+
+    // PAGE 4+: Achievements Harian Direct Aktif (otomatis anulir Indirect, Supporting, Direct 0-output terus)
+    const achChunks = chunkArray(rep.achievementRows || [], 28);
+    if (achChunks.length === 0) achChunks.push([]);
+    achChunks.forEach((chunk, ci) => {
+      const pNo = ci + 1;
+      const startNo = ci * 28;
+      const suffix = achChunks.length > 1 ? ` (Hal ${pNo})` : '';
+      const fSuffix = achChunks.length > 1 ? `_Hal${pNo}` : '';
+      const pH = Math.max(540, 195 + Math.max(2, chunk.length) * 26 + 56);
+      pages.push({
+        id: `daily_ach_${pNo}`,
+        label: `4. Achievements Direct${suffix}`,
+        filename: `04_Daily_Achievements_Direct${fSuffix}_${lineSlug}_${dateTag}.png`,
+        width: 1480,
+        height: pH,
+        render(canvas, pageIdx, totalPages) {
+          const W = this.width;
+          const H = this.height;
+          const ctx = initCanvasSurface(canvas, W, H);
+          drawHeaderBand(ctx, W, {
+            accent: '#15803d',
+            kicker: `DAILY ACHIEVEMENTS REPORT (${rep.outType}) · DIRECT AKTIF`,
+            title: `Achievements Harian${suffix} — ${rep.lineLabel}`,
+            subtitle: `${rep.dateLabel} · Shift: ${rep.shiftLabel} · Otomatis Anulir: Support (${ex.supporting}), Indirect (${ex.indirect}), Direct 0-Output Terus (${ex.zeroDirect})`,
+            rightTitle: `${k.outputPct.toFixed(1)}% Target`,
+            rightSub: `${fmtNum(k.activeActualTotal)} / ${fmtNum(k.activeTargetTotal)} Pcs`
+          });
+
+          drawCanvasTable(ctx, 28, 104, W - 56, {
+            rowHeight: 26,
+            emptyText: `Belum ada MP Direct aktif (output > 0) pada bulan ini (${ex.total} MP dianulir otomatis).`,
+            columns: [
+              { label: 'No', w: 44, align: 'center', kind: 'idx' },
+              { label: 'NIK', w: 112, align: 'left', kind: 'num' },
+              { label: 'Nama Manpower', w: 250, align: 'left' },
+              { label: 'Stasiun / Proses', w: 200, align: 'left' },
+              { label: 'Masa Kerja', w: 130, align: 'left' },
+              { label: 'Tgt 100%', w: 100, align: 'right', kind: 'num', colSep: true },
+              { label: 'Tgt Tenure', w: 105, align: 'right', kind: 'num' },
+              { label: `Aktual (${rep.outType})`, w: 115, align: 'right', kind: 'num' },
+              { label: 'Gap', w: 95, align: 'right', kind: 'gap' },
+              { label: 'Pencapaian', w: 95, align: 'center', kind: 'pct' },
+              { label: 'DT (Mnt)', w: 80, align: 'right', kind: 'num', colSep: true },
+              { label: 'Absen', w: 68, align: 'center', kind: 'att' }
+            ],
+            rows: chunk.map((r, rIdx) => [
+              String(startNo + rIdx + 1),
+              r.nik,
+              { text: r.isNs ? `${r.name} (NS)` : r.name, bold: true },
+              r.section,
+              r.tenure ? r.tenure.bucketLabel : '-',
+              r.activeBase > 0 ? fmtNum(r.activeBase) : '-',
+              r.activeTarget > 0 ? fmtNum(r.activeTarget) : '-',
+              { text: fmtNum(r.activeActual), bold: true },
+              fmtGap(r.activeActual - r.activeTarget),
+              r.activePct !== null ? { text: `${r.activePct.toFixed(1)}%`, pct: r.activePct, kind: 'pct' } : '-',
+              r.downtime > 0 ? fmtNum(r.downtime) : '-',
+              r.attCode || '-'
+            ]),
+            totalRow: [
+              '',
+              `${rep.achievementRows.length} MP`,
+              'TOTAL DIRECT AKTIF',
+              `${ex.total} MP dianulir`,
+              '',
+              '',
+              fmtNum(k.activeTargetTotal),
+              fmtNum(k.activeActualTotal),
+              fmtGap(k.outputGap),
+              { text: `${k.outputPct.toFixed(1)}%`, pct: k.outputPct, kind: 'pct' },
+              fmtNum(k.totalDowntime),
+              `${k.attendancePct.toFixed(0)}%`
+            ]
+          });
+
+          drawFooterBand(ctx, W, H, pageIdx + 1, totalPages, `Achievements Direct Aktif (${rep.achievementRows.length} MP) · Anulir: ${ex.supporting} Support, ${ex.indirect} Indirect, ${ex.zeroDirect} Direct 0-output`);
+        }
+      });
+    });
+
+    return pages;
+  }
+
+  function buildWeeklyExportPages(rep, state) {
+    const pages = [];
+    const lineSlug = sanitizeSlug(rep.lineLabel);
+    const modeSlug = rep.subMode === 'attendance' ? 'Absensi' : `Achievements_${rep.outType}`;
+    const isAtt = rep.subMode === 'attendance';
+    const t = rep.sheet.totals;
+    const ex = rep.sheet.excludedCounts || { indirect: 0, supporting: 0, zeroDirect: 0, total: 0 };
+    const shiftLabels = { ALL: 'Semua Shift', A_NS: 'Shift A + NS', B_NS: 'Shift B + NS', NS: 'Khusus NS' };
+    const shiftTxt = shiftLabels[rep.shiftFilter] || rep.shiftFilter || 'Semua Shift';
+
+    // PAGE 1: Grafik + KPI + Tabel Rekap W1–W5
+    pages.push({
+      id: 'weekly_summary_charts',
+      label: '1. Grafik & Rekap W1–W5',
+      filename: `01_Weekly_Grafik_Rekap_${modeSlug}_${lineSlug}_${rep.monIso}.png`,
+      width: 1480,
+      height: 1120,
+      render(canvas, pageIdx, totalPages) {
+        const W = this.width;
+        const H = this.height;
+        const ctx = initCanvasSurface(canvas, W, H);
+        drawHeaderBand(ctx, W, {
+          accent: isAtt ? '#0f766e' : '#2563eb',
+          kicker: `WEEKLY ${isAtt ? 'ATTENDANCE' : `ACHIEVEMENTS (${rep.outType})`} REPORT · GRAFIK & REKAP`,
+          title: `${rep.lineLabel} — ${rep.rangeLabel}`,
+          subtitle: isAtt
+            ? `Mode: Absensi Semua MP (${rep.sheet.mpRows.length} MP) · Shift: ${shiftTxt}`
+            : `Mode: Achievements Direct Aktif (${rep.sheet.mpRows.length} MP) · Shift: ${shiftTxt} · Anulir ${ex.total} MP`,
+          rightTitle: isAtt ? `Rate ${t.attRate !== null ? t.attRate.toFixed(1) : '0.0'}%` : `${t.pct !== null ? t.pct.toFixed(1) : '0.0'}% Target`,
+          rightSub: rep.refMonthLabel
+        });
+
+        const pad = 28;
+        const row1Y = 104;
+        const row1H = 122;
+        const kpiGap = 16;
+        const kpiW = (W - pad * 2 - kpiGap * 3) / 4;
+
+        if (isAtt) {
+          drawKpiCardCanvas(ctx, pad, row1Y, kpiW, row1H, {
+            label: 'Rate Kehadiran Mingguan',
+            badgeText: `${t.eligibleHadir}/${t.eligibleTargetDays}`,
+            badgeColor: (t.attRate || 0) >= 95 ? '#15803d' : '#d97706',
+            value: t.attRate !== null ? `${t.attRate.toFixed(1)}%` : '-',
+            progress: t.attRate || 0,
+            progressColor: (t.attRate || 0) >= 95 ? '#16a34a' : '#d97706',
+            note: 'Senin–Jumat (MP NS dikecualikan dari %)'
+          });
+          drawKpiCardCanvas(ctx, pad + (kpiW + kpiGap), row1Y, kpiW, row1H, {
+            label: 'Total Kehadiran (H)',
+            value: `${fmtNum(t.h)} Hr`,
+            subValue: `${rep.sheet.mpRows.length} MP`,
+            note: `Dari total ${t.eligibleTargetDays} hari kerja eligible`
+          });
+          const totAbs = t.s + t.i + t.a + t.c + t.gh;
+          drawKpiCardCanvas(ctx, pad + (kpiW + kpiGap) * 2, row1Y, kpiW, row1H, {
+            label: 'Total Ketidakhadiran',
+            badgeText: `Alpa ${t.a}`,
+            badgeColor: t.a > 0 ? '#b91c1c' : '#15803d',
+            value: `${fmtNum(totAbs)} Hr`,
+            note: `S:${t.s} · I:${t.i} · A:${t.a} · C:${t.c} · GH:${t.gh}`
+          });
+          drawKpiCardCanvas(ctx, pad + (kpiW + kpiGap) * 3, row1Y, kpiW, row1H, {
+            label: 'Cakupan Manpower',
+            value: `${rep.sheet.mpRows.length} MP`,
+            subValue: `${t.nsCount} NS`,
+            note: 'Semua kategori (Direct, Support, Indirect)'
+          });
+        } else {
+          const gap = t.actual - t.target;
+          drawKpiCardCanvas(ctx, pad, row1Y, kpiW, row1H, {
+            label: `Pencapaian Minggu (${rep.outType})`,
+            badgeText: t.pct !== null ? `${t.pct.toFixed(1)}%` : '-',
+            badgeColor: getBarColor(t.pct),
+            value: fmtNum(t.actual),
+            subValue: fmtGap(gap),
+            subColor: gap >= 0 ? '#15803d' : '#b91c1c',
+            progress: t.pct || 0,
+            progressColor: getBarColor(t.pct),
+            note: `Target Mingguan: ${fmtNum(t.target)} Pcs`
+          });
+          drawKpiCardCanvas(ctx, pad + (kpiW + kpiGap), row1Y, kpiW, row1H, {
+            label: 'MP Direct Aktif',
+            value: `${rep.sheet.mpRows.length} MP`,
+            subValue: shiftTxt,
+            note: 'Otomatis hanya menghitung MP beroutput > 0'
+          });
+          drawKpiCardCanvas(ctx, pad + (kpiW + kpiGap) * 2, row1Y, kpiW, row1H, {
+            label: 'Otomatis Dianulir',
+            value: `${ex.total} MP`,
+            note: `Support ${ex.supporting} · Indirect ${ex.indirect} · Direct 0-Output ${ex.zeroDirect}`
+          });
+          const activeWk = (rep.weeklyRecap || []).find(w => w.isActive);
+          drawKpiCardCanvas(ctx, pad + (kpiW + kpiGap) * 3, row1Y, kpiW, row1H, {
+            label: `Siklus Aktif (${activeWk ? activeWk.weekLabel : 'Minggu'})`,
+            value: activeWk && activeWk.cctPct !== null ? `${activeWk.cctPct.toFixed(1)}%` : '-',
+            note: `CCT ${fmtNum(activeWk ? activeWk.cctActual : 0)} · WOS ${fmtNum(activeWk ? activeWk.wosActual : 0)}`
+          });
+        }
+
+        // Row 2: 2 Charts Side-by-Side
+        const row2Y = row1Y + row1H + 16;
+        const row2H = 380;
+        const chW = (W - pad * 2 - 18) / 2;
+
+        if (isAtt) {
+          const attPts = rep.dates.map((dt, idx) => {
+            const dTot = rep.sheet.dayTotals[idx] || { h: 0, s: 0, i: 0, a: 0, c: 0, gh: 0 };
+            return {
+              label: `${DAY_NAMES_SHORT[dt.getDay()]} ${pad2(dt.getDate())}`,
+              h: dTot.h,
+              absent: dTot.s + dTot.i + dTot.a + dTot.c + dTot.gh
+            };
+          });
+          drawAttendanceBarChart(
+            ctx, pad, row2Y, chW, row2H,
+            'Grafik Kehadiran Harian Minggu Aktif (Sen–Jum)',
+            'Perbandingan jumlah MP Hadir vs Tidak Hadir setiap hari',
+            attPts
+          );
+        } else {
+          const dayPts = rep.dates.map((dt, idx) => {
+            const dTot = rep.sheet.dayTotals[idx] || { target: 0, actual: 0 };
+            return {
+              label: `${DAY_NAMES_SHORT[dt.getDay()]} ${pad2(dt.getDate())}`,
+              target: dTot.target,
+              actual: dTot.actual
+            };
+          });
+          drawTrendBarChart(
+            ctx, pad, row2Y, chW, row2H,
+            `Grafik Output Harian Minggu Aktif (${rep.outType})`,
+            'Senin–Minggu · Direct aktif saja',
+            dayPts
+          );
+        }
+
+        const wkPts = (rep.weeklyRecap || []).map(w => ({
+          label: `${w.weekLabel} (${w.rangeText})`,
+          target: rep.outType === 'WOS' ? w.wosTarget : w.cctTarget,
+          actual: rep.outType === 'WOS' ? w.wosActual : w.cctActual,
+          isActive: w.isActive
+        }));
+        drawTrendBarChart(
+          ctx, pad + chW + 18, row2Y, chW, row2H,
+          `Grafik Rekap Mingguan W1–W5 — ${rep.refMonthLabel} (${rep.outType})`,
+          'Perbandingan pencapaian antar minggu dalam bulan berjalan',
+          wkPts
+        );
+
+        // Row 3: Tabel Rekap Mingguan W1–W5
+        const row3Y = row2Y + row2H + 16;
+        drawCanvasTable(ctx, pad, row3Y, W - pad * 2, {
+          rowHeight: 32,
+          bodyFontSize: 12,
+          superHeaders: [
+            { label: 'Periode Minggu', start: 0, span: 2 },
+            { label: 'CCT (Output)', start: 2, span: 4 },
+            { label: 'WOS', start: 6, span: 4 }
+          ],
+          columns: [
+            { label: 'Minggu', w: 90, align: 'center' },
+            { label: 'Rentang Tanggal', w: 190, align: 'left' },
+            { label: 'Target', w: 145, align: 'right', kind: 'num', colSep: true },
+            { label: 'Actual', w: 145, align: 'right', kind: 'num' },
+            { label: 'Gap', w: 130, align: 'right', kind: 'gap' },
+            { label: 'Rasio %', w: 110, align: 'center', kind: 'pct' },
+            { label: 'Target', w: 145, align: 'right', kind: 'num', colSep: true },
+            { label: 'Actual', w: 145, align: 'right', kind: 'num' },
+            { label: 'Gap', w: 130, align: 'right', kind: 'gap' },
+            { label: 'Rasio %', w: 110, align: 'center', kind: 'pct' }
+          ],
+          rows: (rep.weeklyRecap || []).map(w => ({
+            __isActive: w.isActive,
+            cells: [
+              { text: w.weekLabel, bold: true },
+              w.rangeText,
+              fmtNum(w.cctTarget),
+              { text: fmtNum(w.cctActual), bold: true },
+              fmtGap(w.cctGap),
+              w.cctPct !== null ? { text: `${w.cctPct.toFixed(1)}%`, pct: w.cctPct, kind: 'pct' } : '-',
+              fmtNum(w.wosTarget),
+              { text: fmtNum(w.wosActual), bold: true },
+              fmtGap(w.wosGap),
+              w.wosPct !== null ? { text: `${w.wosPct.toFixed(1)}%`, pct: w.wosPct, kind: 'pct' } : '-'
+            ]
+          }))
+        });
+
+        drawFooterBand(ctx, W, H, pageIdx + 1, totalPages, isAtt ? `Absensi Mingguan (${rep.sheet.mpRows.length} MP Semua Kategori)` : `Achievements Mingguan Direct Aktif (Anulir ${ex.supporting} Support, ${ex.indirect} Indirect, ${ex.zeroDirect} Direct 0-output)`);
+      }
+    });
+
+    // PAGE 2+: Detail MP Weekly Spreadsheet
+    const perPage = isAtt ? 26 : 22;
+    const mpChunks = chunkArray(rep.sheet.mpRows || [], perPage);
+    if (mpChunks.length === 0) mpChunks.push([]);
+    const hideDetail = Boolean(state && state.weeklyHideDetail);
+
+    mpChunks.forEach((chunk, ci) => {
+      const pNo = ci + 1;
+      const startNo = ci * perPage;
+      const suffix = mpChunks.length > 1 ? ` (Hal ${pNo})` : '';
+      const fSuffix = mpChunks.length > 1 ? `_Hal${pNo}` : '';
+      const canvasW = isAtt ? 1480 : (hideDetail ? 1480 : 1920);
+      const canvasH = Math.max(540, 210 + Math.max(2, chunk.length) * 26 + 58);
+
+      pages.push({
+        id: `weekly_detail_${pNo}`,
+        label: `2. ${isAtt ? 'Absensi MP' : 'Detail Output MP'}${suffix}`,
+        filename: `02_Weekly_Detail_${modeSlug}${fSuffix}_${lineSlug}_${rep.monIso}.png`,
+        width: canvasW,
+        height: canvasH,
+        render(canvas, pageIdx, totalPages) {
+          const W = this.width;
+          const H = this.height;
+          const ctx = initCanvasSurface(canvas, W, H);
+          drawHeaderBand(ctx, W, {
+            accent: isAtt ? '#0f766e' : '#15803d',
+            kicker: `WEEKLY SPREADSHEET · ${isAtt ? 'ABSENSI SEMUA MP' : `ACHIEVEMENTS (${rep.outType}) DIRECT AKTIF`}`,
+            title: `${isAtt ? 'Absensi Mingguan per MP' : `Detail Achievements Mingguan (${rep.outType})`}${suffix} — ${rep.lineLabel}`,
+            subtitle: `Periode ${rep.rangeLabel} · Shift: ${shiftTxt} · ${rep.sheet.mpRows.length} MP`,
+            rightTitle: isAtt ? `Rate ${t.attRate !== null ? t.attRate.toFixed(1) : '0.0'}%` : `${t.pct !== null ? t.pct.toFixed(1) : '0.0'}%`,
+            rightSub: `${fmtNum(t.actual)} / ${fmtNum(t.target)}`
+          });
+
+          if (isAtt) {
+            const cols = [
+              { label: 'No', w: 42, align: 'center', kind: 'idx' },
+              { label: 'Nama Manpower', w: 230, align: 'left' },
+              { label: 'Kategori', w: 96, align: 'center' },
+              { label: 'Stasiun / Proses', w: 175, align: 'left' }
+            ];
+            if (!hideDetail) {
+              rep.dates.forEach(dt => {
+                cols.push({ label: `${pad2(dt.getDate())} ${DAY_NAMES_SHORT[dt.getDay()]}`, w: 68, align: 'center', kind: 'att' });
+              });
+            }
+            cols.push(
+              { label: 'H', w: 46, align: 'center', kind: 'num', colSep: true },
+              { label: 'S', w: 42, align: 'center', kind: 'num' },
+              { label: 'I', w: 42, align: 'center', kind: 'num' },
+              { label: 'A', w: 42, align: 'center', kind: 'num' },
+              { label: 'C', w: 42, align: 'center', kind: 'num' },
+              { label: 'GH', w: 46, align: 'center', kind: 'num' },
+              { label: 'Tgt Hr', w: 68, align: 'right', kind: 'num' },
+              { label: 'Act H', w: 68, align: 'right', kind: 'num' },
+              { label: 'Rate %', w: 88, align: 'center', kind: 'pct' }
+            );
+
+            const rows = chunk.map((r, rIdx) => {
+              const cells = [
+                String(startNo + rIdx + 1),
+                { text: r.isNs ? `${r.name} (NS)` : r.name, bold: true },
+                r.category,
+                r.section
+              ];
+              if (!hideDetail) {
+                r.days.forEach(dc => cells.push(dc.attCode || '-'));
+              }
+              cells.push(
+                { text: String(r.h), color: '#15803d', bold: true },
+                String(r.s), String(r.i),
+                { text: String(r.a), color: r.a > 0 ? '#b91c1c' : '#64748b' },
+                String(r.c), String(r.gh),
+                String(r.targetDays),
+                { text: String(r.actualHadir), bold: true },
+                r.isNs ? 'NS' : (r.attRate !== null ? { text: `${r.attRate.toFixed(1)}%`, pct: r.attRate, kind: 'pct' } : '-')
+              );
+              return cells;
+            });
+
+            const totCells = ['', 'TOTAL LINE', `${rep.sheet.mpRows.length} MP`, `${t.nsCount} NS excl.`];
+            if (!hideDetail) rep.sheet.dayTotals.forEach(dt => totCells.push(String(dt.h)));
+            totCells.push(String(t.h), String(t.s), String(t.i), String(t.a), String(t.c), String(t.gh), String(t.eligibleTargetDays), String(t.eligibleHadir), t.attRate !== null ? { text: `${t.attRate.toFixed(1)}%`, pct: t.attRate, kind: 'pct' } : '-');
+
+            drawCanvasTable(ctx, 28, 104, W - 56, { rowHeight: 26, columns: cols, rows, totalRow: totCells });
+          } else {
+            const cols = [
+              { label: 'No', w: 42, align: 'center', kind: 'idx' },
+              { label: 'Nama Manpower', w: 225, align: 'left' },
+              { label: 'Stasiun / Proses', w: 165, align: 'left' }
+            ];
+            const superHeaders = [{ label: 'Manpower', start: 0, span: 3 }];
+            let cPtr = 3;
+
+            if (!hideDetail) {
+              rep.dates.forEach(dt => {
+                superHeaders.push({ label: `${pad2(dt.getDate())} ${C.MONTH_SHORT[dt.getMonth()]} (${DAY_NAMES_SHORT[dt.getDay()]})`, start: cPtr, span: 3 });
+                cols.push(
+                  { label: 'Tgt', w: 60, align: 'right', kind: 'num', colSep: true },
+                  { label: 'Act', w: 60, align: 'right', kind: 'num' },
+                  { label: '%', w: 54, align: 'center', kind: 'pct' }
+                );
+                cPtr += 3;
+              });
+            }
+            superHeaders.push({ label: `Total Mingguan (${rep.outType})`, start: cPtr, span: 3 });
+            cols.push(
+              { label: 'Target', w: 80, align: 'right', kind: 'num', colSep: true },
+              { label: 'Actual', w: 80, align: 'right', kind: 'num' },
+              { label: '%', w: 72, align: 'center', kind: 'pct' }
+            );
+
+            const rows = chunk.map((r, rIdx) => {
+              const cells = [
+                String(startNo + rIdx + 1),
+                { text: r.isNs ? `${r.name} (NS)` : r.name, bold: true },
+                r.section
+              ];
+              if (!hideDetail) {
+                r.days.forEach(dc => {
+                  cells.push(
+                    dc.target > 0 ? fmtNum(dc.target) : '-',
+                    { text: (dc.actual > 0 || dc.target > 0) ? fmtNum(dc.actual) : '-', bold: dc.actual > 0 },
+                    dc.pct !== null ? { text: `${dc.pct.toFixed(0)}%`, pct: dc.pct, kind: 'pct' } : '-'
+                  );
+                });
+              }
+              cells.push(
+                fmtNum(r.totalTarget),
+                { text: fmtNum(r.totalActual), bold: true },
+                r.totalPct !== null ? { text: `${r.totalPct.toFixed(1)}%`, pct: r.totalPct, kind: 'pct' } : '-'
+              );
+              return cells;
+            });
+
+            const totCells = ['', 'TOTAL DIRECT AKTIF', `${rep.sheet.mpRows.length} MP`];
+            if (!hideDetail) {
+              rep.sheet.dayTotals.forEach(dt => {
+                const p = dt.target > 0 ? (dt.actual / dt.target) * 100 : null;
+                totCells.push(fmtNum(dt.target), fmtNum(dt.actual), p !== null ? { text: `${p.toFixed(0)}%`, pct: p, kind: 'pct' } : '-');
+              });
+            }
+            totCells.push(fmtNum(t.target), fmtNum(t.actual), t.pct !== null ? { text: `${t.pct.toFixed(1)}%`, pct: t.pct, kind: 'pct' } : '-');
+
+            drawCanvasTable(ctx, 28, 104, W - 56, {
+              rowHeight: 26,
+              bodyFontSize: 10.5,
+              headFontSize: 10.5,
+              superHeaders,
+              columns: cols,
+              rows,
+              totalRow: totCells,
+              emptyText: `Tidak ada MP Direct aktif beroutput > 0 pada minggu ini (${ex.total} MP dianulir).`
+            });
+          }
+
+          drawFooterBand(ctx, W, H, pageIdx + 1, totalPages, isAtt ? `Absensi Mingguan Semua MP (${rep.rangeLabel})` : `Achievements Mingguan Direct Aktif (Anulir ${ex.supporting} Support, ${ex.indirect} Indirect, ${ex.zeroDirect} Direct 0-output)`);
+        }
+      });
+    });
+
+    return pages;
+  }
+
+  function buildMonthlyExportPages(rep, state) {
+    const pages = [];
+    const lineSlug = sanitizeSlug(rep.lineLabel);
+    const modeSlug = rep.subMode === 'attendance' ? 'Absensi' : `Achievements_${rep.outType}`;
+    const ymTag = `${rep.y}_${pad2(rep.m)}`;
+    const isAtt = rep.subMode === 'attendance';
+    const t = rep.sheet.totals;
+    const yt = rep.yearlyTotal;
+    const ex = rep.sheet.excludedCounts || { indirect: 0, supporting: 0, zeroDirect: 0, total: 0 };
+    const shiftLabels = { ALL: 'Semua Shift', A_NS: 'Shift A + NS', B_NS: 'Shift B + NS', NS: 'Khusus NS' };
+    const shiftTxt = shiftLabels[rep.shiftFilter] || rep.shiftFilter || 'Semua Shift';
+
+    // PAGE 1: Grafik Harian Bulan + Grafik 12 Bulan + Tabel Rekap 12 Bulan CCT vs WOS
+    pages.push({
+      id: 'monthly_summary_charts',
+      label: '1. Grafik & Rekap 12 Bulan',
+      filename: `01_Monthly_Grafik_Rekap_${modeSlug}_${lineSlug}_${ymTag}.png`,
+      width: 1520,
+      height: 1220,
+      render(canvas, pageIdx, totalPages) {
+        const W = this.width;
+        const H = this.height;
+        const ctx = initCanvasSurface(canvas, W, H);
+        drawHeaderBand(ctx, W, {
+          accent: isAtt ? '#0f766e' : '#2563eb',
+          kicker: `MONTHLY & YEARLY ${isAtt ? 'ATTENDANCE' : `ACHIEVEMENTS (${rep.outType})`} REPORT`,
+          title: `${rep.lineLabel} — ${rep.monthLabel}`,
+          subtitle: isAtt
+            ? `Mode: Absensi Semua MP (${rep.sheet.mpRows.length} MP) · Shift: ${shiftTxt}`
+            : `Mode: Achievements Direct Aktif (${rep.sheet.mpRows.length} MP) · Shift: ${shiftTxt} · Anulir ${ex.total} MP`,
+          rightTitle: isAtt ? `Rate ${t.attRate !== null ? t.attRate.toFixed(1) : '0.0'}%` : `${t.pct !== null ? t.pct.toFixed(1) : '0.0'}% Target`,
+          rightSub: `Tahun ${rep.y}`
+        });
+
+        const pad = 28;
+        const row1Y = 104;
+        const row1H = 116;
+        const kpiGap = 16;
+        const kpiW = (W - pad * 2 - kpiGap * 3) / 4;
+
+        if (isAtt) {
+          const totAbs = t.s + t.i + t.a + t.c + t.gh;
+          drawKpiCardCanvas(ctx, pad, row1Y, kpiW, row1H, {
+            label: `Rate Kehadiran (${rep.monthLabel})`,
+            badgeText: `${t.eligibleHadir}/${t.eligibleTargetDays}`,
+            badgeColor: (t.attRate || 0) >= 95 ? '#15803d' : '#d97706',
+            value: t.attRate !== null ? `${t.attRate.toFixed(1)}%` : '-',
+            progress: t.attRate || 0,
+            progressColor: (t.attRate || 0) >= 95 ? '#16a34a' : '#d97706',
+            note: 'Seluruh hari kerja bulan berjalan'
+          });
+          drawKpiCardCanvas(ctx, pad + (kpiW + kpiGap), row1Y, kpiW, row1H, {
+            label: 'Total Hadir (H)',
+            value: `${fmtNum(t.h)} Hr`,
+            subValue: `${rep.sheet.mpRows.length} MP`,
+            note: `${t.nsCount} MP NS dikecualikan dari %`
+          });
+          drawKpiCardCanvas(ctx, pad + (kpiW + kpiGap) * 2, row1Y, kpiW, row1H, {
+            label: 'Total Ketidakhadiran',
+            badgeText: `Alpa ${t.a}`,
+            badgeColor: t.a > 0 ? '#b91c1c' : '#15803d',
+            value: `${fmtNum(totAbs)} Hr`,
+            note: `S:${t.s} · I:${t.i} · A:${t.a} · C:${t.c} · GH:${t.gh}`
+          });
+          drawKpiCardCanvas(ctx, pad + (kpiW + kpiGap) * 3, row1Y, kpiW, row1H, {
+            label: `Akumulasi Output ${rep.y}`,
+            value: yt.cctPct !== null ? `${yt.cctPct.toFixed(1)}%` : '-',
+            note: `CCT ${fmtNum(yt.cctActual)} · WOS ${fmtNum(yt.wosActual)}`
+          });
+        } else {
+          const gap = t.actual - t.target;
+          drawKpiCardCanvas(ctx, pad, row1Y, kpiW, row1H, {
+            label: `Output ${rep.monthLabel} (${rep.outType})`,
+            badgeText: t.pct !== null ? `${t.pct.toFixed(1)}%` : '-',
+            badgeColor: getBarColor(t.pct),
+            value: fmtNum(t.actual),
+            subValue: fmtGap(gap),
+            subColor: gap >= 0 ? '#15803d' : '#b91c1c',
+            progress: t.pct || 0,
+            progressColor: getBarColor(t.pct),
+            note: `Target Bulan: ${fmtNum(t.target)} Pcs`
+          });
+          drawKpiCardCanvas(ctx, pad + (kpiW + kpiGap), row1Y, kpiW, row1H, {
+            label: 'MP Direct Aktif',
+            value: `${rep.sheet.mpRows.length} MP`,
+            subValue: shiftTxt,
+            note: 'Indirect, Supporting & Direct 0-output dianulir'
+          });
+          drawKpiCardCanvas(ctx, pad + (kpiW + kpiGap) * 2, row1Y, kpiW, row1H, {
+            label: 'Otomatis Dianulir',
+            value: `${ex.total} MP`,
+            note: `Support ${ex.supporting} · Indirect ${ex.indirect} · Direct 0-Output ${ex.zeroDirect}`
+          });
+          const yrAct = rep.outType === 'WOS' ? yt.wosActual : yt.cctActual;
+          const yrPct = rep.outType === 'WOS' ? yt.wosPct : yt.cctPct;
+          drawKpiCardCanvas(ctx, pad + (kpiW + kpiGap) * 3, row1Y, kpiW, row1H, {
+            label: `Kumulatif Tahun ${rep.y}`,
+            badgeText: yrPct !== null ? `${yrPct.toFixed(1)}%` : '-',
+            badgeColor: getBarColor(yrPct),
+            value: fmtNum(yrAct),
+            note: 'Total Jan–Des dari data bulan yang termuat'
+          });
+        }
+
+        // Row 2: 2 Charts Side-by-Side
+        const row2Y = row1Y + row1H + 14;
+        const row2H = 310;
+        const chW = (W - pad * 2 - 18) / 2;
+
+        if (isAtt) {
+          const attPts = rep.dates.map((dt, idx) => {
+            const dTot = rep.sheet.dayTotals[idx] || { h: 0, s: 0, i: 0, a: 0, c: 0, gh: 0 };
+            return {
+              label: String(dt.getDate()),
+              h: dTot.h,
+              absent: dTot.s + dTot.i + dTot.a + dTot.c + dTot.gh
+            };
+          });
+          drawAttendanceBarChart(
+            ctx, pad, row2Y, chW, row2H,
+            `Grafik Kehadiran Harian — ${rep.monthLabel}`,
+            'Tren harian jumlah MP Hadir (Hijau) vs Absen (Merah) Tgl 1–Akhir Bulan',
+            attPts
+          );
+        } else {
+          const dayPts = rep.dates.map((dt, idx) => {
+            const dTot = rep.sheet.dayTotals[idx] || { target: 0, actual: 0 };
+            return { label: String(dt.getDate()), target: dTot.target, actual: dTot.actual };
+          });
+          drawTrendBarChart(
+            ctx, pad, row2Y, chW, row2H,
+            `Grafik Tren Output Harian — ${rep.monthLabel} (${rep.outType})`,
+            'Tgl 1 s/d Akhir Bulan · Direct aktif saja',
+            dayPts
+          );
+        }
+
+        const yrPts = (rep.yearlyRecap || []).map(mr => ({
+          label: mr.shortLabel,
+          target: rep.outType === 'WOS' ? mr.wosTarget : mr.cctTarget,
+          actual: rep.outType === 'WOS' ? mr.wosActual : mr.cctActual,
+          isActive: mr.isActive
+        }));
+        drawTrendBarChart(
+          ctx, pad + chW + 18, row2Y, chW, row2H,
+          `Grafik Performa Tahunan Jan–Des ${rep.y} (${rep.outType})`,
+          'Perbandingan antar bulan tahun berjalan (Direct aktif saja)',
+          yrPts
+        );
+
+        // Row 3: Tabel Rekap 12 Bulan CCT vs WOS
+        const row3Y = row2Y + row2H + 14;
+        drawCanvasTable(ctx, pad, row3Y, W - pad * 2, {
+          rowHeight: 27,
+          bodyFontSize: 11.5,
+          superHeaders: [
+            { label: `Tahun ${rep.y}`, start: 0, span: 1 },
+            { label: 'CCT (Output)', start: 1, span: 4 },
+            { label: 'WOS', start: 5, span: 4 }
+          ],
+          columns: [
+            { label: 'Bulan', w: 200, align: 'left' },
+            { label: 'Target', w: 165, align: 'right', kind: 'num', colSep: true },
+            { label: 'Actual', w: 165, align: 'right', kind: 'num' },
+            { label: 'Gap', w: 150, align: 'right', kind: 'gap' },
+            { label: 'Rasio %', w: 120, align: 'center', kind: 'pct' },
+            { label: 'Target', w: 165, align: 'right', kind: 'num', colSep: true },
+            { label: 'Actual', w: 165, align: 'right', kind: 'num' },
+            { label: 'Gap', w: 150, align: 'right', kind: 'gap' },
+            { label: 'Rasio %', w: 120, align: 'center', kind: 'pct' }
+          ],
+          rows: (rep.yearlyRecap || []).map(mr => ({
+            __isActive: mr.isActive,
+            cells: [
+              { text: mr.label, bold: mr.isActive || mr.hasData },
+              fmtNum(mr.cctTarget),
+              { text: fmtNum(mr.cctActual), bold: true },
+              fmtGap(mr.cctGap),
+              mr.cctPct !== null ? { text: `${mr.cctPct.toFixed(1)}%`, pct: mr.cctPct, kind: 'pct' } : '-',
+              fmtNum(mr.wosTarget),
+              { text: fmtNum(mr.wosActual), bold: true },
+              fmtGap(mr.wosGap),
+              mr.wosPct !== null ? { text: `${mr.wosPct.toFixed(1)}%`, pct: mr.wosPct, kind: 'pct' } : '-'
+            ]
+          })),
+          totalRow: [
+            `TOTAL TAHUN ${rep.y}`,
+            fmtNum(yt.cctTarget),
+            fmtNum(yt.cctActual),
+            fmtGap(yt.cctGap),
+            yt.cctPct !== null ? { text: `${yt.cctPct.toFixed(1)}%`, pct: yt.cctPct, kind: 'pct' } : '-',
+            fmtNum(yt.wosTarget),
+            fmtNum(yt.wosActual),
+            fmtGap(yt.wosGap),
+            yt.wosPct !== null ? { text: `${yt.wosPct.toFixed(1)}%`, pct: yt.wosPct, kind: 'pct' } : '-'
+          ]
+        });
+
+        drawFooterBand(ctx, W, H, pageIdx + 1, totalPages, isAtt ? `Absensi Bulanan (${rep.sheet.mpRows.length} MP Semua Kategori)` : `Achievements Bulanan Direct Aktif (Anulir ${ex.supporting} Support, ${ex.indirect} Indirect, ${ex.zeroDirect} Direct 0-output)`);
+      }
+    });
+
+    // PAGE 2+: Matriks Bulanan (Attendance Semua MP / Achievements Direct Aktif)
+    const hideDetail = Boolean(state && state.monthlyHideDetail);
+    const totalDays = rep.dates.length;
+
+    if (isAtt) {
+      const perPage = 26;
+      const chunks = chunkArray(rep.sheet.mpRows || [], perPage);
+      if (chunks.length === 0) chunks.push([]);
+      chunks.forEach((chunk, ci) => {
+        const pNo = ci + 1;
+        const startNo = ci * perPage;
+        const suffix = chunks.length > 1 ? ` (Hal ${pNo})` : '';
+        const fSuffix = chunks.length > 1 ? `_Hal${pNo}` : '';
+        const canvasW = hideDetail ? 1480 : 2160;
+        const canvasH = Math.max(540, 210 + Math.max(2, chunk.length) * 26 + 58);
+
+        pages.push({
+          id: `monthly_att_${pNo}`,
+          label: `2. Matriks Absensi${suffix}`,
+          filename: `02_Monthly_Absensi${fSuffix}_${lineSlug}_${ymTag}.png`,
+          width: canvasW,
+          height: canvasH,
+          render(canvas, pageIdx, totalPages) {
+            const W = this.width;
+            const H = this.height;
+            const ctx = initCanvasSurface(canvas, W, H);
+            drawHeaderBand(ctx, W, {
+              accent: '#0f766e',
+              kicker: 'MONTHLY ATTENDANCE MATRIX · SEMUA KATEGORI MP',
+              title: `Matriks Absensi ${rep.monthLabel}${suffix} — ${rep.lineLabel}`,
+              subtitle: `Shift: ${shiftTxt} · Mencakup seluruh ${rep.sheet.mpRows.length} MP (Direct, Supporting, Indirect)`,
+              rightTitle: `Rate ${t.attRate !== null ? t.attRate.toFixed(1) : '0.0'}%`,
+              rightSub: `${t.eligibleHadir}/${t.eligibleTargetDays} Hr Eligible`
+            });
+
+            const cols = [
+              { label: 'No', w: 40, align: 'center', kind: 'idx' },
+              { label: 'Nama Manpower', w: 220, align: 'left' },
+              { label: 'Kategori', w: 92, align: 'center' },
+              { label: 'Stasiun', w: 155, align: 'left' }
+            ];
+            if (!hideDetail) {
+              rep.dates.forEach(dt => cols.push({ label: pad2(dt.getDate()), w: 34, align: 'center', kind: 'att' }));
+            }
+            cols.push(
+              { label: 'H', w: 44, align: 'center', kind: 'num', colSep: true },
+              { label: 'S', w: 36, align: 'center', kind: 'num' },
+              { label: 'I', w: 36, align: 'center', kind: 'num' },
+              { label: 'A', w: 36, align: 'center', kind: 'num' },
+              { label: 'C', w: 36, align: 'center', kind: 'num' },
+              { label: 'GH', w: 40, align: 'center', kind: 'num' },
+              { label: 'Tgt', w: 56, align: 'right', kind: 'num' },
+              { label: 'Act', w: 56, align: 'right', kind: 'num' },
+              { label: 'Rate', w: 78, align: 'center', kind: 'pct' }
+            );
+
+            const rows = chunk.map((r, rIdx) => {
+              const cells = [
+                String(startNo + rIdx + 1),
+                { text: r.isNs ? `${r.name} (NS)` : r.name, bold: true },
+                r.category,
+                r.section
+              ];
+              if (!hideDetail) r.days.forEach(dc => cells.push(dc.attCode || '-'));
+              cells.push(
+                { text: String(r.h), color: '#15803d', bold: true },
+                String(r.s), String(r.i),
+                { text: String(r.a), color: r.a > 0 ? '#b91c1c' : '#64748b' },
+                String(r.c), String(r.gh),
+                String(r.targetDays),
+                { text: String(r.actualHadir), bold: true },
+                r.isNs ? 'NS' : (r.attRate !== null ? { text: `${r.attRate.toFixed(1)}%`, pct: r.attRate, kind: 'pct' } : '-')
+              );
+              return cells;
+            });
+
+            const totCells = ['', 'TOTAL LINE', `${rep.sheet.mpRows.length} MP`, `${t.nsCount} NS excl.`];
+            if (!hideDetail) rep.sheet.dayTotals.forEach(dt => totCells.push(String(dt.h)));
+            totCells.push(String(t.h), String(t.s), String(t.i), String(t.a), String(t.c), String(t.gh), String(t.eligibleTargetDays), String(t.eligibleHadir), t.attRate !== null ? { text: `${t.attRate.toFixed(1)}%`, pct: t.attRate, kind: 'pct' } : '-');
+
+            drawCanvasTable(ctx, 28, 104, W - 56, {
+              rowHeight: 26,
+              bodyFontSize: 10.5,
+              headFontSize: 10.5,
+              columns: cols,
+              rows,
+              totalRow: totCells
+            });
+            drawFooterBand(ctx, W, H, pageIdx + 1, totalPages, `Matriks Absensi Bulanan Semua MP (${rep.monthLabel})`);
+          }
+        });
+      });
+    } else if (hideDetail) {
+      const perPage = 28;
+      const chunks = chunkArray(rep.sheet.mpRows || [], perPage);
+      if (chunks.length === 0) chunks.push([]);
+      chunks.forEach((chunk, ci) => {
+        const pNo = ci + 1;
+        const startNo = ci * perPage;
+        const suffix = chunks.length > 1 ? ` (Hal ${pNo})` : '';
+        const fSuffix = chunks.length > 1 ? `_Hal${pNo}` : '';
+        const pH = Math.max(540, 210 + Math.max(2, chunk.length) * 26 + 58);
+
+        pages.push({
+          id: `monthly_ach_sum_${pNo}`,
+          label: `2. Ringkasan Output MP${suffix}`,
+          filename: `02_Monthly_Achievements_Summary${fSuffix}_${lineSlug}_${ymTag}.png`,
+          width: 1480,
+          height: pH,
+          render(canvas, pageIdx, totalPages) {
+            const W = this.width;
+            const H = this.height;
+            const ctx = initCanvasSurface(canvas, W, H);
+            drawHeaderBand(ctx, W, {
+              accent: '#15803d',
+              kicker: `MONTHLY ACHIEVEMENTS SUMMARY (${rep.outType}) · DIRECT AKTIF`,
+              title: `Ringkasan Achievements ${rep.monthLabel}${suffix} — ${rep.lineLabel}`,
+              subtitle: `Shift: ${shiftTxt} · Direct Aktif: ${rep.sheet.mpRows.length} MP (Anulir: Support ${ex.supporting}, Indirect ${ex.indirect}, Direct 0-Output ${ex.zeroDirect})`,
+              rightTitle: t.pct !== null ? `${t.pct.toFixed(1)}% Target` : '-',
+              rightSub: `${fmtNum(t.actual)} / ${fmtNum(t.target)}`
+            });
+
+            drawCanvasTable(ctx, 28, 104, W - 56, {
+              rowHeight: 26,
+              emptyText: `Tidak ada MP Direct aktif beroutput > 0 pada bulan ini (${ex.total} MP dianulir).`,
+              columns: [
+                { label: 'No', w: 48, align: 'center', kind: 'idx' },
+                { label: 'NIK', w: 125, align: 'left', kind: 'num' },
+                { label: 'Nama Manpower', w: 300, align: 'left' },
+                { label: 'Stasiun / Proses', w: 240, align: 'left' },
+                { label: 'Hari Hadir', w: 95, align: 'right', kind: 'num' },
+                { label: `Target (${rep.outType})`, w: 155, align: 'right', kind: 'num', colSep: true },
+                { label: `Actual (${rep.outType})`, w: 155, align: 'right', kind: 'num' },
+                { label: 'Gap', w: 140, align: 'right', kind: 'gap' },
+                { label: 'Pencapaian %', w: 125, align: 'center', kind: 'pct' }
+              ],
+              rows: chunk.map((r, rIdx) => [
+                String(startNo + rIdx + 1),
+                r.nik,
+                { text: r.isNs ? `${r.name} (NS)` : r.name, bold: true },
+                r.section,
+                String(r.actualHadir),
+                fmtNum(r.totalTarget),
+                { text: fmtNum(r.totalActual), bold: true },
+                fmtGap(r.totalActual - r.totalTarget),
+                r.totalPct !== null ? { text: `${r.totalPct.toFixed(1)}%`, pct: r.totalPct, kind: 'pct' } : '-'
+              ]),
+              totalRow: [
+                '',
+                `${rep.sheet.mpRows.length} MP`,
+                'TOTAL DIRECT AKTIF',
+                `${ex.total} MP dianulir`,
+                String(t.h),
+                fmtNum(t.target),
+                fmtNum(t.actual),
+                fmtGap(t.actual - t.target),
+                t.pct !== null ? { text: `${t.pct.toFixed(1)}%`, pct: t.pct, kind: 'pct' } : '-'
+              ]
+            });
+
+            drawFooterBand(ctx, W, H, pageIdx + 1, totalPages, `Achievements Direct Aktif · Anulir ${ex.supporting} Support, ${ex.indirect} Indirect, ${ex.zeroDirect} Direct 0-output`);
+          }
+        });
+      });
+    } else {
+      // Split 1-month detail cleanly into Part A (Day 1..16) and Part B (Day 17..End + Total) per 22 MPs
+      const splitIdx = Math.min(16, totalDays);
+      const daySegments = [
+        { key: 'p1', label: `Tgl 1–${splitIdx}`, start: 0, end: splitIdx, includeTotal: splitIdx === totalDays }
+      ];
+      if (splitIdx < totalDays) {
+        daySegments.push({ key: 'p2', label: `Tgl ${splitIdx + 1}–${totalDays} + Total`, start: splitIdx, end: totalDays, includeTotal: true });
+      }
+
+      const perPage = 22;
+      const chunks = chunkArray(rep.sheet.mpRows || [], perPage);
+      if (chunks.length === 0) chunks.push([]);
+
+      let seq = 2;
+      chunks.forEach((chunk, ci) => {
+        const startNo = ci * perPage;
+        const mpBadge = chunks.length > 1 ? `MP ${startNo + 1}–${startNo + chunk.length}` : `${chunk.length} MP`;
+
+        daySegments.forEach(seg => {
+          const pIdxLabel = seq++;
+          const segDates = rep.dates.slice(seg.start, seg.end);
+          const segDayTotals = rep.sheet.dayTotals.slice(seg.start, seg.end);
+          const canvasW = 2240;
+          const canvasH = Math.max(540, 210 + Math.max(2, chunk.length) * 26 + 58);
+
+          pages.push({
+            id: `monthly_ach_${ci}_${seg.key}`,
+            label: `${pIdxLabel}. Output ${seg.label}${chunks.length > 1 ? ` (${mpBadge})` : ''}`,
+            filename: `${pad2(pIdxLabel)}_Monthly_Achievements_${seg.key}_G${ci + 1}_${lineSlug}_${ymTag}.png`,
+            width: canvasW,
+            height: canvasH,
+            render(canvas, pageIdx, totalPages) {
+              const W = this.width;
+              const H = this.height;
+              const ctx = initCanvasSurface(canvas, W, H);
+              drawHeaderBand(ctx, W, {
+                accent: '#15803d',
+                kicker: `MONTHLY ACHIEVEMENTS MATRIX (${rep.outType}) · ${seg.label.toUpperCase()}`,
+                title: `Spreadsheet Achievements ${rep.monthLabel} (${seg.label}) — ${rep.lineLabel}`,
+                subtitle: `Shift: ${shiftTxt} · ${mpBadge} Direct Aktif (Anulir: Support ${ex.supporting}, Indirect ${ex.indirect}, Direct 0-Output ${ex.zeroDirect})`,
+                rightTitle: t.pct !== null ? `${t.pct.toFixed(1)}% Target` : '-',
+                rightSub: `${fmtNum(t.actual)} / ${fmtNum(t.target)}`
+              });
+
+              const cols = [
+                { label: 'No', w: 40, align: 'center', kind: 'idx' },
+                { label: 'Nama Manpower', w: 205, align: 'left' },
+                { label: 'Stasiun', w: 145, align: 'left' }
+              ];
+              const superHeaders = [{ label: 'Manpower', start: 0, span: 3 }];
+              let cPtr = 3;
+
+              segDates.forEach(dt => {
+                superHeaders.push({ label: `${pad2(dt.getDate())} ${DAY_NAMES_SHORT[dt.getDay()]}`, start: cPtr, span: 3 });
+                cols.push(
+                  { label: 'T', w: 38, align: 'right', kind: 'num', colSep: true },
+                  { label: 'A', w: 38, align: 'right', kind: 'num' },
+                  { label: '%', w: 36, align: 'center', kind: 'pct' }
+                );
+                cPtr += 3;
+              });
+
+              if (seg.includeTotal) {
+                superHeaders.push({ label: `Total ${rep.monthLabel}`, start: cPtr, span: 3 });
+                cols.push(
+                  { label: 'Target', w: 62, align: 'right', kind: 'num', colSep: true },
+                  { label: 'Actual', w: 62, align: 'right', kind: 'num' },
+                  { label: '%', w: 56, align: 'center', kind: 'pct' }
+                );
+              }
+
+              const rows = chunk.map((r, rIdx) => {
+                const cells = [
+                  String(startNo + rIdx + 1),
+                  { text: r.isNs ? `${r.name} (NS)` : r.name, bold: true },
+                  r.section
+                ];
+                r.days.slice(seg.start, seg.end).forEach(dc => {
+                  cells.push(
+                    dc.target > 0 ? fmtNum(dc.target) : '-',
+                    { text: (dc.actual > 0 || dc.target > 0) ? fmtNum(dc.actual) : '-', bold: dc.actual > 0 },
+                    dc.pct !== null ? { text: `${dc.pct.toFixed(0)}%`, pct: dc.pct, kind: 'pct' } : '-'
+                  );
+                });
+                if (seg.includeTotal) {
+                  cells.push(
+                    fmtNum(r.totalTarget),
+                    { text: fmtNum(r.totalActual), bold: true },
+                    r.totalPct !== null ? { text: `${r.totalPct.toFixed(1)}%`, pct: r.totalPct, kind: 'pct' } : '-'
+                  );
+                }
+                return cells;
+              });
+
+              const totCells = ['', 'TOTAL DIRECT AKTIF', `${rep.sheet.mpRows.length} MP`];
+              segDayTotals.forEach(dt => {
+                const p = dt.target > 0 ? (dt.actual / dt.target) * 100 : null;
+                totCells.push(fmtNum(dt.target), fmtNum(dt.actual), p !== null ? { text: `${p.toFixed(0)}%`, pct: p, kind: 'pct' } : '-');
+              });
+              if (seg.includeTotal) {
+                totCells.push(fmtNum(t.target), fmtNum(t.actual), t.pct !== null ? { text: `${t.pct.toFixed(1)}%`, pct: t.pct, kind: 'pct' } : '-');
+              }
+
+              drawCanvasTable(ctx, 28, 104, W - 56, {
+                rowHeight: 26,
+                bodyFontSize: 10,
+                headFontSize: 10,
+                superHeaders,
+                columns: cols,
+                rows,
+                totalRow: totCells,
+                emptyText: `Tidak ada MP Direct aktif beroutput > 0 pada bulan ini (${ex.total} MP dianulir).`
+              });
+
+              drawFooterBand(ctx, W, H, pageIdx + 1, totalPages, `Achievements Direct Aktif (${seg.label}) · Anulir ${ex.supporting} Support, ${ex.indirect} Indirect, ${ex.zeroDirect} Direct 0-output`);
+            }
+          });
+        });
+      });
+    }
+
+    return pages;
+  }
+
+  function buildResumeExportPages(tab, report, state) {
+    if (!report) return [];
+    if (tab === 'daily') return buildDailyExportPages(report);
+    if (tab === 'weekly') return buildWeeklyExportPages(report, state);
+    return buildMonthlyExportPages(report, state);
+  }
+
+  function openResumeExportImgModal(tab, report, state) {
+    const pages = buildResumeExportPages(tab, report, state);
+    if (!pages.length) {
+      C.showToast('Tidak ada halaman laporan untuk diekspor ke gambar.');
+      return;
+    }
+
+    const existing = document.getElementById('rcExportImgModal');
+    if (existing) existing.remove();
+
+    let activeIdx = 0;
+    let isDownloadingAll = false;
+
+    const backdrop = document.createElement('div');
+    backdrop.id = 'rcExportImgModal';
+    backdrop.className = 'rc-submodal-backdrop';
+    backdrop.innerHTML = `
+      <div class="rc-submodal-card is-wide" style="width:min(1120px,96vw);max-height:92vh;">
+        <div class="rc-submodal-head">
+          <div>
+            <h3 class="rc-panel-title">Export Gambar Laporan (${pages.length} Halaman PNG)</h3>
+            <p class="rc-panel-meta" id="rcExportImgMeta">Memuat pratinjau...</p>
+          </div>
+          <button type="button" class="rc-btn rc-btn-sm" id="rcCloseExportImg">Tutup</button>
+        </div>
+
+        <div class="rc-export-pages-bar" id="rcExportPagesBar">
+          ${pages.map((p, idx) => `
+            <button type="button" class="rc-export-page-btn ${idx === 0 ? 'active' : ''}" data-page-idx="${idx}">
+              ${C.escapeHtml(p.label)}
+            </button>
+          `).join('')}
+        </div>
+
+        <div class="rc-export-preview-stage custom-scroll">
+          <canvas id="rcExportImgCanvas" class="rc-export-canvas"></canvas>
+        </div>
+
+        <div class="rc-submodal-foot" style="justify-content:space-between;flex-wrap:wrap;">
+          <span style="font-size:11.5px;color:#64748b;" id="rcExportFileHint">${C.escapeHtml(pages[0].filename)}</span>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="rc-btn rc-btn-sm" id="rcBtnCopyPagePng">Salin Halaman Ini</button>
+            <button type="button" class="rc-btn rc-btn-sm rc-btn-emerald" id="rcBtnDlOnePng">Unduh Halaman Ini (PNG)</button>
+            <button type="button" class="rc-btn rc-btn-sm rc-btn-accent" id="rcBtnDlAllPng">
+              Unduh Semua PNG Satu per Satu (${pages.length} File)
+            </button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    document.body.appendChild(backdrop);
+
+    const canvas = backdrop.querySelector('#rcExportImgCanvas');
+    const metaEl = backdrop.querySelector('#rcExportImgMeta');
+    const hintEl = backdrop.querySelector('#rcExportFileHint');
+    const btnCopy = backdrop.querySelector('#rcBtnCopyPagePng');
+    const btnDlOne = backdrop.querySelector('#rcBtnDlOnePng');
+    const btnDlAll = backdrop.querySelector('#rcBtnDlAllPng');
+
+    const renderPageIndex = (idx) => {
+      activeIdx = Math.max(0, Math.min(pages.length - 1, idx));
+      const pg = pages[activeIdx];
+      backdrop.querySelectorAll('.rc-export-page-btn').forEach((b, bi) => {
+        b.classList.toggle('active', bi === activeIdx);
+      });
+      pg.render(canvas, activeIdx, pages.length);
+      if (metaEl) metaEl.textContent = `Halaman ${activeIdx + 1} dari ${pages.length} · ${pg.width} × ${pg.height} px · Format PNG`;
+      if (hintEl) hintEl.textContent = pg.filename;
+    };
+
+    renderPageIndex(0);
+
+    const closeModal = () => {
+      if (isDownloadingAll) return;
+      backdrop.remove();
+    };
+    backdrop.addEventListener('click', (e) => { if (e.target === backdrop) closeModal(); });
+    backdrop.querySelector('#rcCloseExportImg').addEventListener('click', closeModal);
+
+    backdrop.querySelectorAll('.rc-export-page-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (isDownloadingAll) return;
+        renderPageIndex(Number(btn.dataset.pageIdx || 0));
+      });
+    });
+
+    btnCopy.addEventListener('click', async () => {
+      try {
+        const pg = pages[activeIdx];
+        pg.render(canvas, activeIdx, pages.length);
+        const blob = await canvasToPngBlob(canvas);
+        if (navigator.clipboard && typeof window.ClipboardItem === 'function') {
+          await navigator.clipboard.write([new window.ClipboardItem({ 'image/png': blob })]);
+          C.showToast(`Gambar "${pg.label}" disalin ke clipboard.`);
+        } else {
+          C.downloadBlob(blob, pg.filename);
+          C.showToast('Clipboard gambar tidak didukung browser — file PNG otomatis diunduh.');
+        }
+      } catch (_err) {
+        C.showToast('Gagal menyalin gambar ke clipboard.');
+      }
+    });
+
+    btnDlOne.addEventListener('click', async () => {
+      try {
+        const pg = pages[activeIdx];
+        pg.render(canvas, activeIdx, pages.length);
+        const blob = await canvasToPngBlob(canvas);
+        C.downloadBlob(blob, pg.filename);
+        C.showToast(`Gambar "${pg.filename}" diunduh.`);
+      } catch (err) {
+        C.showToast((err && err.message) || 'Gagal mengunduh PNG.');
+      }
+    });
+
+    btnDlAll.addEventListener('click', async () => {
+      if (isDownloadingAll) return;
+      isDownloadingAll = true;
+      const origTxt = btnDlAll.textContent;
+      btnCopy.disabled = true;
+      btnDlOne.disabled = true;
+      btnDlAll.disabled = true;
+      try {
+        const offCanvas = document.createElement('canvas');
+        for (let i = 0; i < pages.length; i++) {
+          const pg = pages[i];
+          btnDlAll.textContent = `Mengunduh ${i + 1}/${pages.length}...`;
+          pg.render(offCanvas, i, pages.length);
+          const blob = await canvasToPngBlob(offCanvas);
+          C.downloadBlob(blob, pg.filename);
+          if (i < pages.length - 1) {
+            await new Promise(resolve => setTimeout(resolve, 340));
+          }
+        }
+        C.showToast(`Semua ${pages.length} gambar laporan PNG berhasil diunduh satu per satu.`);
+      } catch (err) {
+        C.showToast((err && err.message) || 'Gagal mengunduh seluruh gambar.');
+      } finally {
+        isDownloadingAll = false;
+        btnCopy.disabled = false;
+        btnDlOne.disabled = false;
+        btnDlAll.disabled = false;
+        btnDlAll.textContent = origTxt;
+      }
+    });
+  }
+
+  /* =========================================================================
      INTERACTIVE FLOATING HOVER CARD (STATUS CARDS & ATTENDANCE CELLS)
      ========================================================================= */
   let activeHoverEl = null;
@@ -1531,13 +4144,14 @@
     let lastMonthlyReport = null;
     let destroyed = false;
 
-    const showHomeBtn = !isModal && !C.isInIframe();
+    const embeddedInLine = Boolean(opts.embeddedInLine);
+    const showHomeBtn = !isModal && !embeddedInLine && !C.isInIframe();
 
     rootEl.innerHTML = `
       <div class="rc-shell">
         <header class="rc-topbar">
           <div class="rc-brand-zone">
-            <h1 class="rc-brand-title">${lockedLine ? `Report Center — Line ${C.escapeHtml(lockedLine)}` : 'Report Center'}</h1>
+            <h1 class="rc-brand-title">${lockedLine ? `${embeddedInLine ? 'Resume Laporan' : 'Report Center'} — Line ${C.escapeHtml(lockedLine)}` : 'Report Center'}</h1>
             ${!lockedLine ? `
               <select id="rcLineSelect" class="rc-line-select" aria-label="Pilih Lini Produksi">
                 <option value="ALL">Semua Line (${(C.ALL_LINES || []).length})</option>
@@ -1585,33 +4199,76 @@
 
     async function fetchLineMonthFromCloud(lineSel, year, month, forceRefresh) {
       const targetLines = lineSel === 'ALL' ? (C.ALL_LINES || []).slice() : [C.canonicalLineName(lineSel) || lineSel];
-      const results = [];
+      const toFetch = [];
       for (let i = 0; i < targetLines.length; i++) {
         const ln = targetLines[i];
         const mk = `${ln}|${year}|${month}`;
         if (!forceRefresh && fetchedMonthKeys.has(mk)) continue;
-        // Skip fetch if cache already has data and not forcing
         if (!forceRefresh) {
           const att = C.loadMonthStore('attendance', ln, year, month, () => ({}));
           const ach = C.loadMonthStore('achievements', ln, year, month, () => ({ OUTPUT: {}, WOS: {}, DOWNTIME: {}, STATUS: {} }));
-          const hasLocal = Object.keys(att || {}).length > 0 || Object.keys(ach.OUTPUT || {}).length > 0;
-          if (hasLocal) {
+          const hasAtt = Object.keys(att || {}).length > 0;
+          const hasAch = Object.keys(ach.OUTPUT || {}).length > 0 || Object.keys(ach.WOS || {}).length > 0 || Object.keys(ach.STATUS || {}).length > 0;
+          if (hasAtt && hasAch) {
             fetchedMonthKeys.add(mk);
             continue;
           }
         }
-        try {
-          const res = await C.forceRefreshLineFromGsheets(ln, year, month, {
-            module: 'both',
-            includeMaster: forceRefresh && i === 0
-          });
-          fetchedMonthKeys.add(mk);
-          results.push(res);
-        } catch (_err) {
-          // keep local fallback silently
-        }
+        toFetch.push({ ln, mk, isFirst: toFetch.length === 0 });
+      }
+
+      const results = [];
+      const batchSize = 3;
+      for (let i = 0; i < toFetch.length; i += batchSize) {
+        const batch = toFetch.slice(i, i + batchSize);
+        const batchResults = await Promise.all(
+          batch.map(({ ln, mk, isFirst }) =>
+            C.forceRefreshLineFromGsheets(ln, year, month, {
+              module: 'both',
+              includeMaster: forceRefresh && isFirst
+            })
+              .then((res) => {
+                fetchedMonthKeys.add(mk);
+                return res;
+              })
+              .catch(() => null)
+          )
+        );
+        batchResults.forEach((r) => {
+          if (r) results.push(r);
+        });
       }
       return results;
+    }
+
+    async function ensureActivePeriodFetched() {
+      const months = [];
+      const pushYm = (y, m) => {
+        if (!months.some(x => x.y === y && x.m === m)) months.push({ y, m });
+      };
+      if (state.activeTab === 'daily') {
+        const dt = parseIso(state.dailyDate) || new Date();
+        pushYm(dt.getFullYear(), dt.getMonth() + 1);
+      } else if (state.activeTab === 'weekly') {
+        const mon = getMondayOfWeek(parseIso(state.weekAnchorIso) || new Date());
+        const end = addDays(mon, state.weeklySubMode === 'attendance' ? 4 : 6);
+        pushYm(mon.getFullYear(), mon.getMonth() + 1);
+        pushYm(end.getFullYear(), end.getMonth() + 1);
+      } else {
+        pushYm(Number(state.monthlyYear) || new Date().getFullYear(), Number(state.monthlyMonth) || (new Date().getMonth() + 1));
+      }
+      let didFetch = false;
+      for (const { y, m } of months) {
+        const targetLines = state.line === 'ALL' ? (C.ALL_LINES || []) : [C.canonicalLineName(state.line) || state.line];
+        const needsAny = targetLines.some(ln => !fetchedMonthKeys.has(`${ln}|${y}|${m}`));
+        if (needsAny) {
+          await fetchLineMonthFromCloud(state.line, y, m, false);
+          didFetch = true;
+        }
+      }
+      if (didFetch && !destroyed) {
+        renderAll();
+      }
     }
 
     async function handleSyncCloud(btnEl) {
@@ -1808,6 +4465,9 @@
             <button type="button" class="rc-btn rc-btn-sm rc-btn-emerald" id="rcBtnExportDailyXlsx">
               ${C.ICONS.excel}<span>Export Excel</span>
             </button>
+            <button type="button" class="rc-btn rc-btn-sm rc-btn-accent" id="rcBtnExportImg">
+              ${IMAGE_ICON_SVG}<span>Export Gambar</span>
+            </button>
           </div>
         `;
 
@@ -1816,22 +4476,26 @@
           state.dailyDate = toIso(addDays(dt, -1));
           state.dailyStationFilter = '';
           renderAll();
+          ensureActivePeriodFetched();
         });
         tb.querySelector('#rcDailyNext').addEventListener('click', () => {
           const dt = parseIso(state.dailyDate) || new Date();
           state.dailyDate = toIso(addDays(dt, 1));
           state.dailyStationFilter = '';
           renderAll();
+          ensureActivePeriodFetched();
         });
         tb.querySelector('#rcDailyYesterday').addEventListener('click', () => {
           state.dailyDate = toIso(addDays(new Date(), -1));
           state.dailyStationFilter = '';
           renderAll();
+          ensureActivePeriodFetched();
         });
         tb.querySelector('#rcDailyToday').addEventListener('click', () => {
           state.dailyDate = toIso(new Date());
           state.dailyStationFilter = '';
           renderAll();
+          ensureActivePeriodFetched();
         });
         tb.querySelector('#rcDailyDateInput').addEventListener('change', async (e) => {
           if (!e.target.value) return;
@@ -1859,6 +4523,9 @@
         tb.querySelector('#rcBtnExportDailyXlsx').addEventListener('click', (e) => {
           if (lastDailyReport) exportDailyExcel(lastDailyReport, e.currentTarget);
         });
+        tb.querySelector('#rcBtnExportImg').addEventListener('click', () => {
+          if (lastDailyReport) openResumeExportImgModal('daily', lastDailyReport, state);
+        });
         return;
       }
 
@@ -1866,12 +4533,13 @@
         const mon = getMondayOfWeek(parseIso(state.weekAnchorIso) || new Date());
         const end = addDays(mon, state.weeklySubMode === 'attendance' ? 4 : 6);
         const rangeTxt = `${pad2(mon.getDate())} ${C.MONTH_SHORT[mon.getMonth()]} – ${pad2(end.getDate())} ${C.MONTH_SHORT[end.getMonth()]} ${end.getFullYear()}`;
+        const isWkAtt = state.weeklySubMode === 'attendance';
 
         tb.innerHTML = `
           <div class="rc-toolbar-group">
             <div class="rc-seg" role="group" aria-label="Mode Laporan Mingguan">
-              <button type="button" class="rc-seg-btn ${state.weeklySubMode === 'achievements' ? 'active' : ''}" data-wk-sub="achievements">Report Achievements</button>
-              <button type="button" class="rc-seg-btn ${state.weeklySubMode === 'attendance' ? 'active' : ''}" data-wk-sub="attendance">Report Absensi per MP</button>
+              <button type="button" class="rc-seg-btn ${!isWkAtt ? 'active' : ''}" data-wk-sub="achievements">Report Achievements</button>
+              <button type="button" class="rc-seg-btn ${isWkAtt ? 'active' : ''}" data-wk-sub="attendance">Report Absensi per MP</button>
             </div>
             <button type="button" class="rc-btn rc-btn-sm" id="rcWkPrev" title="Minggu Sebelumnya">‹</button>
             <span class="rc-date-label">${C.escapeHtml(rangeTxt)}</span>
@@ -1879,18 +4547,20 @@
             <button type="button" class="rc-btn rc-btn-sm" id="rcWkThis">Minggu Ini</button>
           </div>
           <div class="rc-toolbar-group">
-            ${state.weeklySubMode === 'achievements' ? `
+            ${!isWkAtt ? `
               <div class="rc-seg" role="group" aria-label="Output Type">
                 <button type="button" class="rc-seg-btn ${state.weeklyOutputType === 'CCT' ? 'active' : ''}" data-wk-out="CCT">CCT</button>
                 <button type="button" class="rc-seg-btn ${state.weeklyOutputType === 'WOS' ? 'active' : ''}" data-wk-out="WOS">WOS</button>
               </div>
-            ` : ''}
-            <select id="rcWkCat" class="rc-select" aria-label="Kategori MP">
-              <option value="ALL" ${state.weeklyCategory === 'ALL' ? 'selected' : ''}>Semua Kategori</option>
-              <option value="Direct" ${state.weeklyCategory === 'Direct' ? 'selected' : ''}>Direct</option>
-              <option value="Supporting" ${state.weeklyCategory === 'Supporting' ? 'selected' : ''}>Supporting</option>
-              <option value="Indirect" ${state.weeklyCategory === 'Indirect' ? 'selected' : ''}>Indirect</option>
-            </select>
+              <span class="rc-ach-filter-note" title="Indirect, Supporting, dan Direct dengan output 0 terus otomatis dianulir">Auto: Direct Aktif</span>
+            ` : `
+              <select id="rcWkCat" class="rc-select" aria-label="Kategori MP">
+                <option value="ALL" ${state.weeklyCategory === 'ALL' ? 'selected' : ''}>Semua Kategori (Semua MP)</option>
+                <option value="Direct" ${state.weeklyCategory === 'Direct' ? 'selected' : ''}>Direct</option>
+                <option value="Supporting" ${state.weeklyCategory === 'Supporting' ? 'selected' : ''}>Supporting</option>
+                <option value="Indirect" ${state.weeklyCategory === 'Indirect' ? 'selected' : ''}>Indirect</option>
+              </select>
+            `}
             <select id="rcWkShift" class="rc-select" aria-label="Filter Shift">
               <option value="ALL" ${state.weeklyShift === 'ALL' ? 'selected' : ''}>Semua Shift</option>
               <option value="A_NS" ${state.weeklyShift === 'A_NS' ? 'selected' : ''}>Shift A + NS</option>
@@ -1904,6 +4574,9 @@
             <button type="button" class="rc-btn rc-btn-sm rc-btn-emerald" id="rcBtnExportWkXlsx">
               ${C.ICONS.excel}<span>Export Excel</span>
             </button>
+            <button type="button" class="rc-btn rc-btn-sm rc-btn-accent" id="rcBtnExportImg">
+              ${IMAGE_ICON_SVG}<span>Export Gambar</span>
+            </button>
           </div>
         `;
 
@@ -1916,20 +4589,24 @@
         tb.querySelector('#rcWkPrev').addEventListener('click', async () => {
           const nextMon = addDays(mon, -7);
           state.weekAnchorIso = toIso(nextMon);
-          await fetchLineMonthFromCloud(state.line, nextMon.getFullYear(), nextMon.getMonth() + 1, false);
+          await ensureActivePeriodFetched();
           renderAll();
         });
         tb.querySelector('#rcWkNext').addEventListener('click', async () => {
           const nextMon = addDays(mon, 7);
           state.weekAnchorIso = toIso(nextMon);
-          await fetchLineMonthFromCloud(state.line, nextMon.getFullYear(), nextMon.getMonth() + 1, false);
+          await ensureActivePeriodFetched();
           renderAll();
         });
         tb.querySelector('#rcWkThis').addEventListener('click', () => {
           state.weekAnchorIso = toIso(getMondayOfWeek(new Date()));
           renderAll();
+          ensureActivePeriodFetched();
         });
-        tb.querySelector('#rcWkCat').addEventListener('change', (e) => { state.weeklyCategory = e.target.value; renderAll(); });
+        const wkCatEl = tb.querySelector('#rcWkCat');
+        if (wkCatEl) {
+          wkCatEl.addEventListener('change', (e) => { state.weeklyCategory = e.target.value; renderAll(); });
+        }
         tb.querySelector('#rcWkShift').addEventListener('change', (e) => { state.weeklyShift = e.target.value; renderAll(); });
         tb.querySelector('#rcWkSearch').addEventListener('input', (e) => { state.weeklySearch = e.target.value; renderBodyOnly(); });
         tb.querySelector('#rcWkToggleDetail').addEventListener('click', () => {
@@ -1948,11 +4625,14 @@
             state.weeklySubMode,
             state.weeklyOutputType,
             shiftLabels[state.weeklyShift] || state.weeklyShift,
-            state.weeklyCategory === 'ALL' ? 'Semua' : state.weeklyCategory,
+            isWkAtt ? (state.weeklyCategory === 'ALL' ? 'Semua' : state.weeklyCategory) : 'Direct Aktif',
             lastWeeklyReport.dates,
             lastWeeklyReport.sheet,
             e.currentTarget
           );
+        });
+        tb.querySelector('#rcBtnExportImg').addEventListener('click', () => {
+          if (lastWeeklyReport) openResumeExportImgModal('weekly', lastWeeklyReport, state);
         });
         return;
       }
@@ -1962,12 +4642,13 @@
       const years = [nowYear - 1, nowYear, nowYear + 1];
       if (!years.includes(state.monthlyYear)) years.push(state.monthlyYear);
       years.sort((a, b) => b - a);
+      const isMoAtt = state.monthlySubMode === 'attendance';
 
       tb.innerHTML = `
         <div class="rc-toolbar-group">
           <div class="rc-seg" role="group" aria-label="Mode Laporan Bulanan">
-            <button type="button" class="rc-seg-btn ${state.monthlySubMode === 'achievements' ? 'active' : ''}" data-mo-sub="achievements">Report Achievements</button>
-            <button type="button" class="rc-seg-btn ${state.monthlySubMode === 'attendance' ? 'active' : ''}" data-mo-sub="attendance">Report Absensi per MP</button>
+            <button type="button" class="rc-seg-btn ${!isMoAtt ? 'active' : ''}" data-mo-sub="achievements">Report Achievements</button>
+            <button type="button" class="rc-seg-btn ${isMoAtt ? 'active' : ''}" data-mo-sub="attendance">Report Absensi per MP</button>
           </div>
           <select id="rcMoMonth" class="rc-select" aria-label="Pilih Bulan">
             ${C.MONTH_LABELS.map((lbl, idx) => `<option value="${idx + 1}" ${idx + 1 === state.monthlyMonth ? 'selected' : ''}>${lbl}</option>`).join('')}
@@ -1977,18 +4658,20 @@
           </select>
         </div>
         <div class="rc-toolbar-group">
-          ${state.monthlySubMode === 'achievements' ? `
+          ${!isMoAtt ? `
             <div class="rc-seg" role="group" aria-label="Output Type">
               <button type="button" class="rc-seg-btn ${state.monthlyOutputType === 'CCT' ? 'active' : ''}" data-mo-out="CCT">CCT</button>
               <button type="button" class="rc-seg-btn ${state.monthlyOutputType === 'WOS' ? 'active' : ''}" data-mo-out="WOS">WOS</button>
             </div>
-          ` : ''}
-          <select id="rcMoCat" class="rc-select" aria-label="Kategori MP">
-            <option value="ALL" ${state.monthlyCategory === 'ALL' ? 'selected' : ''}>Semua Kategori</option>
-            <option value="Direct" ${state.monthlyCategory === 'Direct' ? 'selected' : ''}>Direct</option>
-            <option value="Supporting" ${state.monthlyCategory === 'Supporting' ? 'selected' : ''}>Supporting</option>
-            <option value="Indirect" ${state.monthlyCategory === 'Indirect' ? 'selected' : ''}>Indirect</option>
-          </select>
+            <span class="rc-ach-filter-note" title="Indirect, Supporting, dan Direct dengan output 0 terus otomatis dianulir">Auto: Direct Aktif</span>
+          ` : `
+            <select id="rcMoCat" class="rc-select" aria-label="Kategori MP">
+              <option value="ALL" ${state.monthlyCategory === 'ALL' ? 'selected' : ''}>Semua Kategori (Semua MP)</option>
+              <option value="Direct" ${state.monthlyCategory === 'Direct' ? 'selected' : ''}>Direct</option>
+              <option value="Supporting" ${state.monthlyCategory === 'Supporting' ? 'selected' : ''}>Supporting</option>
+              <option value="Indirect" ${state.monthlyCategory === 'Indirect' ? 'selected' : ''}>Indirect</option>
+            </select>
+          `}
           <select id="rcMoShift" class="rc-select" aria-label="Filter Shift">
             <option value="ALL" ${state.monthlyShift === 'ALL' ? 'selected' : ''}>Semua Shift</option>
             <option value="A_NS" ${state.monthlyShift === 'A_NS' ? 'selected' : ''}>Shift A + NS</option>
@@ -2001,6 +4684,9 @@
           </button>
           <button type="button" class="rc-btn rc-btn-sm rc-btn-emerald" id="rcBtnExportMoXlsx">
             ${C.ICONS.excel}<span>Export Excel</span>
+          </button>
+          <button type="button" class="rc-btn rc-btn-sm rc-btn-accent" id="rcBtnExportImg">
+            ${IMAGE_ICON_SVG}<span>Export Gambar</span>
           </button>
         </div>
       `;
@@ -2025,7 +4711,10 @@
         setLoading('', 0);
         renderAll();
       });
-      tb.querySelector('#rcMoCat').addEventListener('change', (e) => { state.monthlyCategory = e.target.value; renderAll(); });
+      const moCatEl = tb.querySelector('#rcMoCat');
+      if (moCatEl) {
+        moCatEl.addEventListener('change', (e) => { state.monthlyCategory = e.target.value; renderAll(); });
+      }
       tb.querySelector('#rcMoShift').addEventListener('change', (e) => { state.monthlyShift = e.target.value; renderAll(); });
       tb.querySelector('#rcMoSearch').addEventListener('input', (e) => { state.monthlySearch = e.target.value; renderBodyOnly(); });
       tb.querySelector('#rcMoToggleDetail').addEventListener('click', () => {
@@ -2044,11 +4733,14 @@
           state.monthlySubMode,
           state.monthlyOutputType,
           shiftLabels[state.monthlyShift] || state.monthlyShift,
-          state.monthlyCategory === 'ALL' ? 'Semua' : state.monthlyCategory,
+          isMoAtt ? (state.monthlyCategory === 'ALL' ? 'Semua' : state.monthlyCategory) : 'Direct Aktif',
           lastMonthlyReport.dates,
           lastMonthlyReport.sheet,
           e.currentTarget
         );
+      });
+      tb.querySelector('#rcBtnExportImg').addEventListener('click', () => {
+        if (lastMonthlyReport) openResumeExportImgModal('monthly', lastMonthlyReport, state);
       });
     }
 
@@ -2387,7 +5079,9 @@
           <div class="rc-panel-head">
             <div>
               <h3 class="rc-panel-title">Roster &amp; Realisasi Output per Manpower (${filteredRoster.length} MP)</h3>
-              <p class="rc-panel-meta">Klik baris karyawan untuk membuka Modal Detail Profil Operator</p>
+              <p class="rc-panel-meta">
+                Absensi: ${k.totalMp} MP (Semua) · Achievements Direct Aktif: ${k.achActiveMpCount} MP${rep.excludedAchStats && rep.excludedAchStats.total > 0 ? ` · Otomatis dianulir: ${rep.excludedAchStats.total} MP (Support ${rep.excludedAchStats.supporting}, Indirect ${rep.excludedAchStats.indirect}, Direct 0-Output ${rep.excludedAchStats.zeroDirect})` : ''}
+              </p>
             </div>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
               <input type="text" id="rcDailyRosterSearch" class="rc-input" style="width:190px;" placeholder="Cari NIK / Nama / Stasiun..." value="${C.escapeHtml(state.dailyRosterSearch)}">
@@ -2794,7 +5488,7 @@
           <div class="rc-panel-head">
             <div>
               <h3 class="rc-panel-title">${rep.subMode === 'attendance' ? 'Spreadsheet Absensi Mingguan (Senin–Jumat)' : `Spreadsheet Achievements Mingguan — ${C.escapeHtml(state.weeklyOutputType)} (Senin–Minggu)`}</h3>
-              <p class="rc-panel-meta">Periode ${C.escapeHtml(rep.rangeLabel)} · ${rep.sheet.mpRows.length} MP${rep.sheet.totals.nsCount > 0 ? ` · ${rep.sheet.totals.nsCount} MP NS dikecualikan dari % kehadiran lini` : ''}</p>
+              <p class="rc-panel-meta">Periode ${C.escapeHtml(rep.rangeLabel)} · ${rep.sheet.mpRows.length} MP${rep.sheet.totals.nsCount > 0 ? ` · ${rep.sheet.totals.nsCount} MP NS dikecualikan dari % kehadiran lini` : ''}${rep.subMode === 'achievements' && rep.sheet.excludedCounts && rep.sheet.excludedCounts.total > 0 ? ` · Dianulir: ${rep.sheet.excludedCounts.total} MP (Support ${rep.sheet.excludedCounts.supporting}, Indirect ${rep.sheet.excludedCounts.indirect}, Direct 0-Output ${rep.sheet.excludedCounts.zeroDirect})` : ''}</p>
             </div>
           </div>
           ${renderSpreadsheetTableHtml(rep.dates, rep.sheet, rep.subMode, state.weeklyOutputType, state.weeklyHideDetail, 'Mingguan')}
@@ -2907,7 +5601,7 @@
           <div class="rc-panel-head">
             <div>
               <h3 class="rc-panel-title">${rep.subMode === 'attendance' ? `Matriks Absensi Harian — ${C.escapeHtml(rep.monthLabel)}` : `Spreadsheet Achievements Bulanan (${C.escapeHtml(state.monthlyOutputType)}) — ${C.escapeHtml(rep.monthLabel)}`}</h3>
-              <p class="rc-panel-meta">Tgl 1 s/d ${rep.dates.length} ${C.escapeHtml(rep.monthLabel)} · ${rep.sheet.mpRows.length} MP${rep.sheet.totals.nsCount > 0 ? ` · ${rep.sheet.totals.nsCount} MP NS dikecualikan dari % kehadiran lini` : ''}</p>
+              <p class="rc-panel-meta">Tgl 1 s/d ${rep.dates.length} ${C.escapeHtml(rep.monthLabel)} · ${rep.sheet.mpRows.length} MP${rep.sheet.totals.nsCount > 0 ? ` · ${rep.sheet.totals.nsCount} MP NS dikecualikan dari % kehadiran lini` : ''}${rep.subMode === 'achievements' && rep.sheet.excludedCounts && rep.sheet.excludedCounts.total > 0 ? ` · Dianulir: ${rep.sheet.excludedCounts.total} MP (Support ${rep.sheet.excludedCounts.supporting}, Indirect ${rep.sheet.excludedCounts.indirect}, Direct 0-Output ${rep.sheet.excludedCounts.zeroDirect})` : ''}</p>
             </div>
           </div>
           ${renderSpreadsheetTableHtml(rep.dates, rep.sheet, rep.subMode, state.monthlyOutputType, state.monthlyHideDetail, 'Bulanan')}
@@ -2957,6 +5651,7 @@
       btn.addEventListener('click', () => {
         state.activeTab = btn.dataset.tab;
         renderAll();
+        ensureActivePeriodFetched();
       });
     });
 
@@ -2966,6 +5661,7 @@
         state.line = e.target.value;
         state.dailyStationFilter = '';
         renderAll();
+        ensureActivePeriodFetched();
       });
     }
 
@@ -2977,11 +5673,34 @@
       });
     }
 
-    // Initial render
+    // Initial render + auto-fetch active month if needed
     renderAll();
+    ensureActivePeriodFetched();
 
     return {
-      refresh: () => renderAll(),
+      refresh: () => {
+        renderAll();
+        ensureActivePeriodFetched();
+      },
+      setLine: (nextLine) => {
+        const canon = nextLine ? (C.canonicalLineName(nextLine) || nextLine) : 'ALL';
+        if (state.line === canon) {
+          renderAll();
+          ensureActivePeriodFetched();
+          return;
+        }
+        state.line = canon;
+        state.dailyStationFilter = '';
+        const titleEl = q('.rc-brand-title');
+        if (titleEl && lockedLine) {
+          titleEl.textContent = `${embeddedInLine ? 'Resume Laporan' : 'Report Center'} — Line ${canon}`;
+        }
+        renderAll();
+        ensureActivePeriodFetched();
+      },
+      onDeactivated: () => {
+        hideHoverCard(true);
+      },
       cancel: () => {
         destroyed = true;
         hideHoverCard(true);
@@ -3040,10 +5759,17 @@
       const ctx = createLineDataContext((st && st.line) || 'ALL');
       return computeDailyReport(ctx, {
         dailyDate: (st && st.dailyDate) || toIso(new Date()),
-        dailyOutputType: 'CCT',
+        dailyOutputType: (st && st.outType) || 'CCT',
         dailyShift: (st && st.shift) || 'ALL',
         dailyCategory: 'ALL'
       });
+    },
+    __internals: {
+      createLineDataContext,
+      computeDailyReport,
+      computeWeeklyReport,
+      computeMonthlyReport,
+      buildResumeExportPages
     }
   };
 

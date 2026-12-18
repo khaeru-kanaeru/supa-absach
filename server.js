@@ -321,6 +321,310 @@ app.post('/api/gsheet-proxy', async (req, res) => {
   }
 });
 
+/* ================= SUPABASE READ-ONLY RESILIENT PROXY (/api/supabase-read) ================= */
+const SB_CANONICAL_LINES = new Set([
+  'ACCESSORIES',
+  'CAT',
+  'CRIMPING',
+  'CUTTING',
+  'JOINTING',
+  'MVVS',
+  'SMV',
+  'WIRE COLLECT'
+]);
+
+const SB_LINE_ALIAS_MAP = {
+  ACC: 'ACCESSORIES',
+  ACCESSORIES: 'ACCESSORIES',
+  ACCESSORIS: 'ACCESSORIES',
+  AKSESORIS: 'ACCESSORIES',
+  AKSESORI: 'ACCESSORIES',
+  CAT: 'CAT',
+  CRIMP: 'CRIMPING',
+  CRIMPING: 'CRIMPING',
+  'CRIMPING LINE': 'CRIMPING',
+  CUT: 'CUTTING',
+  CUTTING: 'CUTTING',
+  'CUTTING LINE': 'CUTTING',
+  JOINT: 'JOINTING',
+  JOINTING: 'JOINTING',
+  'JOINTING LINE': 'JOINTING',
+  MVVS: 'MVVS',
+  SMV: 'SMV',
+  WC: 'WIRE COLLECT',
+  'WIRE COLLECT': 'WIRE COLLECT',
+  'WIRE COLLECTION': 'WIRE COLLECT',
+  WIRE_COLLECT: 'WIRE COLLECT',
+  WIRE_COLLECTION: 'WIRE COLLECT',
+  WIRECOLLECT: 'WIRE COLLECT',
+  WIRECOLLECTION: 'WIRE COLLECT'
+};
+
+let _cachedServerSupabaseConfig = null;
+function getServerSupabaseConfig() {
+  if (_cachedServerSupabaseConfig) return _cachedServerSupabaseConfig;
+  let url = String(process.env.SUPABASE_URL || '').trim();
+  let anonKey = String(process.env.SUPABASE_ANON_KEY || '').trim();
+  if (!url || !anonKey) {
+    try {
+      const cfgPath = path.join(__dirname, 'config.js');
+      const raw = fs.readFileSync(cfgPath, 'utf8');
+      if (!url) {
+        const mUrl = raw.match(/const\s+SUPABASE_URL\s*=\s*["']([^"']+)["']/);
+        if (mUrl) url = mUrl[1].trim();
+      }
+      if (!anonKey) {
+        const mKey = raw.match(/const\s+SUPABASE_ANON_KEY\s*=\s*["']([^"']+)["']/);
+        if (mKey) anonKey = mKey[1].trim();
+      }
+    } catch (_e) { /* ignore */ }
+  }
+  url = url.replace(/\/rest\/v1\/?$/i, '').replace(/\/+$/, '');
+  let validBase = '';
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    if (parsed.protocol === 'https:' && !parsed.username && !parsed.password && host.endsWith('.supabase.co')) {
+      validBase = parsed.origin;
+    }
+  } catch (_e) {
+    validBase = '';
+  }
+  _cachedServerSupabaseConfig = { baseUrl: validBase, anonKey };
+  return _cachedServerSupabaseConfig;
+}
+
+function normalizeCanonicalLineForProxy(raw) {
+  const s = String(raw || '').trim().toUpperCase().replace(/^LINE\s+/, '');
+  const mapped = SB_LINE_ALIAS_MAP[s] || s;
+  return SB_CANONICAL_LINES.has(mapped) ? mapped : '';
+}
+
+async function fetchSupabaseRestPage(baseUrl, anonKey, tableName, queryParams, from, to, requestCount) {
+  const endpoint = new URL(`/rest/v1/${tableName}`, baseUrl);
+  Object.keys(queryParams || {}).forEach((k) => {
+    if (queryParams[k] !== undefined && queryParams[k] !== null && queryParams[k] !== '') {
+      endpoint.searchParams.set(k, String(queryParams[k]));
+    }
+  });
+
+  const headers = {
+    apikey: anonKey,
+    Authorization: `Bearer ${anonKey}`,
+    Accept: 'application/json',
+    Range: `${from}-${to}`
+  };
+  if (requestCount) {
+    headers.Prefer = 'count=exact';
+  }
+
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const res = await fetch(endpoint.toString(), {
+        method: 'GET',
+        headers,
+        redirect: 'error',
+        signal: controller.signal
+      });
+      clearTimeout(timer);
+      if (!res.ok) {
+        const bodyText = await res.text().catch(() => '');
+        const err = new Error(`Supabase REST HTTP ${res.status}: ${bodyText.slice(0, 180)}`);
+        if (res.status >= 500 && attempt === 0) {
+          lastErr = err;
+          await new Promise((r) => setTimeout(r, 350));
+          continue;
+        }
+        throw err;
+      }
+      const contentRange = res.headers.get('content-range') || '';
+      const totalMatch = contentRange.match(/\/(\d+)$/);
+      const totalCount = totalMatch ? Number(totalMatch[1]) : null;
+      const rows = await res.json();
+      return { rows: Array.isArray(rows) ? rows : [], totalCount };
+    } catch (err) {
+      clearTimeout(timer);
+      lastErr = err;
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 350));
+        continue;
+      }
+    }
+  }
+  throw lastErr || new Error('Gagal membaca data dari Supabase.');
+}
+
+async function fetchSupabaseAllRowsViaProxy(baseUrl, anonKey, tableName, queryParams, pageSize = 1000) {
+  const first = await fetchSupabaseRestPage(baseUrl, anonKey, tableName, queryParams, 0, pageSize - 1, true);
+  const allRows = first.rows.slice();
+  if (first.rows.length < pageSize) {
+    return allRows;
+  }
+
+  if (Number.isFinite(first.totalCount) && first.totalCount > pageSize) {
+    const cappedTotal = Math.min(first.totalCount, 100000);
+    const ranges = [];
+    for (let from = pageSize; from < cappedTotal; from += pageSize) {
+      ranges.push([from, Math.min(from + pageSize - 1, cappedTotal - 1)]);
+    }
+    const batchConcurrency = 4;
+    for (let i = 0; i < ranges.length; i += batchConcurrency) {
+      const slice = ranges.slice(i, i + batchConcurrency);
+      const pages = await Promise.all(
+        slice.map(([f, t]) => fetchSupabaseRestPage(baseUrl, anonKey, tableName, queryParams, f, t, false))
+      );
+      pages.forEach((p) => {
+        if (Array.isArray(p.rows) && p.rows.length > 0) allRows.push(...p.rows);
+      });
+    }
+    return allRows;
+  }
+
+  let from = pageSize;
+  for (let page = 1; page < 100; page++) {
+    const next = await fetchSupabaseRestPage(baseUrl, anonKey, tableName, queryParams, from, from + pageSize - 1, false);
+    if (next.rows.length > 0) allRows.push(...next.rows);
+    if (next.rows.length < pageSize) break;
+    from += pageSize;
+  }
+  return allRows;
+}
+
+const _sbProxyInFlight = new Map();
+
+app.get('/api/supabase-read', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const { baseUrl, anonKey } = getServerSupabaseConfig();
+  if (!baseUrl || !anonKey) {
+    return res.status(503).json({ ok: false, error: 'Konfigurasi Supabase server belum tersedia.' });
+  }
+
+  const action = String(req.query.action || '').trim().toLowerCase();
+  const dedupeKey = `${action}|${String(req.query.table || '')}|${String(req.query.line || '')}|${String(req.query.year || '')}|${String(req.query.month || '')}`;
+
+  const runRead = async () => {
+    if (action === 'attendance') {
+      const canon = normalizeCanonicalLineForProxy(req.query.line);
+      const year = Number(req.query.year);
+      const month = Number(req.query.month);
+      if (!canon || !Number.isInteger(year) || year < 2020 || year > 2100 || !Number.isInteger(month) || month < 1 || month > 12) {
+        const err = new Error('Parameter attendance tidak valid.');
+        err.statusCode = 400;
+        throw err;
+      }
+      const rows = await fetchSupabaseAllRowsViaProxy(baseUrl, anonKey, 'attendance_records', {
+        select: 'nik,day,status',
+        line: `eq.${canon}`,
+        year: `eq.${year}`,
+        month: `eq.${month}`,
+        order: 'nik.asc,day.asc'
+      });
+      return { ok: true, rows };
+    }
+
+    if (action === 'achievements') {
+      const canon = normalizeCanonicalLineForProxy(req.query.line);
+      const year = Number(req.query.year);
+      const month = Number(req.query.month);
+      if (!canon || !Number.isInteger(year) || year < 2020 || year > 2100 || !Number.isInteger(month) || month < 1 || month > 12) {
+        const err = new Error('Parameter achievements tidak valid.');
+        err.statusCode = 400;
+        throw err;
+      }
+      const selectCols = canon === 'WIRE COLLECT'
+        ? 'nik,day,output,wos,downtime,status,mode'
+        : 'nik,day,output,wos,downtime,status';
+      const rows = await fetchSupabaseAllRowsViaProxy(baseUrl, anonKey, 'achievement_records', {
+        select: selectCols,
+        line: `eq.${canon}`,
+        year: `eq.${year}`,
+        month: `eq.${month}`,
+        order: 'nik.asc,day.asc'
+      });
+      return { ok: true, rows };
+    }
+
+    if (action === 'latest_ym') {
+      const table = String(req.query.table || '').trim();
+      if (table !== 'attendance_records' && table !== 'achievement_records') {
+        const err = new Error('Nama tabel latest_ym tidak valid.');
+        err.statusCode = 400;
+        throw err;
+      }
+      const canon = normalizeCanonicalLineForProxy(req.query.line);
+      if (!canon) {
+        const err = new Error('Nama line latest_ym tidak valid.');
+        err.statusCode = 400;
+        throw err;
+      }
+      const page = await fetchSupabaseRestPage(baseUrl, anonKey, table, {
+        select: 'year,month',
+        line: `eq.${canon}`,
+        order: 'year.desc,month.desc',
+        limit: '1'
+      }, 0, 0, false);
+      const row = page.rows[0] || null;
+      return {
+        ok: true,
+        year: row ? Number(row.year) || null : null,
+        month: row ? Number(row.month) || null : null
+      };
+    }
+
+    if (action === 'manpower') {
+      const rows = await fetchSupabaseAllRowsViaProxy(baseUrl, anonKey, 'manpower', {
+        select: '*',
+        order: 'line.asc,shift.asc,name.asc,nik.asc'
+      });
+      return { ok: true, rows };
+    }
+
+    if (action === 'line_targets') {
+      const rawLine = String(req.query.line || '').trim();
+      const queryParams = { select: '*' };
+      if (rawLine) {
+        const canon = normalizeCanonicalLineForProxy(rawLine);
+        if (!canon) {
+          const err = new Error('Nama line target tidak valid.');
+          err.statusCode = 400;
+          throw err;
+        }
+        queryParams.line = `eq.${canon}`;
+      }
+      const rows = await fetchSupabaseAllRowsViaProxy(baseUrl, anonKey, 'line_targets', queryParams);
+      return { ok: true, rows };
+    }
+
+    const err = new Error('Action supabase-read tidak dikenali.');
+    err.statusCode = 400;
+    throw err;
+  };
+
+  let job = _sbProxyInFlight.get(dedupeKey);
+  if (!job) {
+    job = runRead().finally(() => {
+      if (_sbProxyInFlight.get(dedupeKey) === job) {
+        _sbProxyInFlight.delete(dedupeKey);
+      }
+    });
+    _sbProxyInFlight.set(dedupeKey, job);
+  }
+
+  try {
+    const data = await job;
+    return res.json(data);
+  } catch (err) {
+    const statusCode = (err && err.statusCode) || 502;
+    return res.status(statusCode).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Gagal membaca data Supabase melalui server.'
+    });
+  }
+});
+
 /* ================= EXCELJS RESUME REPORT EXPORT ================= */
 app.post('/api/export-resume-excel', async (req, res) => {
   try {

@@ -94,6 +94,7 @@
   const btnPortalSyncGsheets = document.getElementById('btnPortalSyncGsheets');
   const portalSyncLabel = document.getElementById('portalSyncLabel');
   let portalSyncBusy = false;
+  let portalSyncProgress = { pct: 0, label: 'Memuat daftar Manpower & data Line...' };
 
   const LM_DAY_NAMES = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
   const LM_MONTH_SHORT = (C && C.MONTH_SHORT) || ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
@@ -435,6 +436,57 @@
 
     gridLineMonitoring.innerHTML = '';
 
+    const hasMasterCache = typeof C.getMasterPool === 'function' && C.getMasterPool().length > 0;
+    const hasSyncedAnyMonth = typeof C.getActiveGsheetMonth === 'function' && Boolean(C.getActiveGsheetMonth());
+
+    if (portalSyncBusy) {
+      const bar = document.createElement('div');
+      bar.className = 'portal-loading-banner';
+      bar.style.gridColumn = '1 / -1';
+      bar.setAttribute('role', 'status');
+      bar.setAttribute('aria-live', 'polite');
+      const pct = Math.max(8, Math.min(99, Math.round(portalSyncProgress.pct || 20)));
+      bar.innerHTML = `
+        <div class="grid-sync-left">
+          <span class="grid-load-spinner" aria-hidden="true"></span>
+          <span>${C.escapeHtml(portalSyncProgress.label || 'Memuat data Manpower, Absensi & Output...')}</span>
+        </div>
+        <div class="grid-sync-right">
+          <div class="grid-sync-mini-track">
+            <div class="grid-sync-mini-fill" style="width:${pct}%;"></div>
+          </div>
+          <span class="grid-sync-pct mono">${pct}%</span>
+        </div>
+      `;
+      gridLineMonitoring.appendChild(bar);
+
+      if (!hasMasterCache && !hasSyncedAnyMonth) {
+        filteredLines.forEach((line) => {
+          const skCard = document.createElement('article');
+          skCard.className = 'lm-card';
+          skCard.setAttribute('aria-hidden', 'true');
+          skCard.innerHTML = `
+            <div class="lm-card-head">
+              <span class="lm-line-btn" style="cursor:default;">
+                <span>${line.name}</span>
+                <span class="lm-line-code">${line.short}</span>
+              </span>
+              <span class="grid-skel-bar" style="width:62px;"></span>
+            </div>
+            <div class="lm-status-list" style="gap:10px;padding:6px 0;">
+              <span class="grid-skel-bar" style="width:100%;height:26px;"></span>
+              <span class="grid-skel-bar" style="width:100%;height:26px;"></span>
+            </div>
+          `;
+          gridLineMonitoring.appendChild(skCard);
+        });
+        if (lmSummaryMeta) {
+          lmSummaryMeta.textContent = `${portalSyncProgress.label || 'Memuat data Manpower & Line...'} (${pct}%)`;
+        }
+        return;
+      }
+    }
+
     filteredLines.forEach((line) => {
       const absSt = inspectModule(line.name, checkAbsDay);
       const achSt = inspectModule(line.name, checkAchDay);
@@ -750,18 +802,36 @@
     const C = window.MonitoringCommon;
     if (!C || typeof C.syncAllLinesFromGsheets !== 'function' || portalSyncBusy) return;
     portalSyncBusy = true;
+    portalSyncProgress = { pct: 12, label: 'Menarik daftar Master Manpower...' };
     if (btnPortalSyncGsheets) btnPortalSyncGsheets.disabled = true;
     if (portalSyncLabel) portalSyncLabel.textContent = 'Menyinkronkan Cloud...';
+    renderLineMonitoring(launcherSearch ? launcherSearch.value : '');
 
     try {
+      const totalSteps = (C.ALL_LINES ? C.ALL_LINES.length : 8) + 1;
       const res = await C.syncAllLinesFromGsheets((p) => {
-        if (!portalSyncLabel) return;
         if (p && p.phase === 'line') {
-          portalSyncLabel.textContent = `Sync ${p.step - 1}/${C.ALL_LINES.length} (${p.line})...`;
+          const curStep = Math.max(1, Number(p.step || 1));
+          portalSyncProgress = {
+            pct: Math.round((curStep / totalSteps) * 95),
+            label: `Memuat Absensi & Output ${p.line} (${curStep - 1}/${C.ALL_LINES.length})...`
+          };
+          if (portalSyncLabel) {
+            portalSyncLabel.textContent = `Sync ${p.step - 1}/${C.ALL_LINES.length} (${p.line})...`;
+          }
+          renderLineMonitoring(launcherSearch ? launcherSearch.value : '');
         } else if (p && p.phase === 'master_done') {
-          portalSyncLabel.textContent = `${p.masterCount} MP · Sync Supabase...`;
+          portalSyncProgress = {
+            pct: 22,
+            label: `${p.masterCount} Manpower termuat · Menarik data line...`
+          };
+          if (portalSyncLabel) {
+            portalSyncLabel.textContent = `${p.masterCount} MP · Sync Supabase...`;
+          }
+          renderLineMonitoring(launcherSearch ? launcherSearch.value : '');
         }
       });
+      portalSyncProgress = { pct: 100, label: 'Selesai' };
       if (portalSyncLabel) {
         portalSyncLabel.textContent = `Tersinkron (${res.masterCount} MP)`;
       }
@@ -783,6 +853,7 @@
     } finally {
       portalSyncBusy = false;
       if (btnPortalSyncGsheets) btnPortalSyncGsheets.disabled = false;
+      renderLineMonitoring(launcherSearch ? launcherSearch.value : '');
     }
   }
 

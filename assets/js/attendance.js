@@ -39,8 +39,196 @@
   let currentBulkDates = [];
   let currentBulkMps = [];
 
+  const loadedCloudMonths = new Set();
+  let syncLoadingDepth = 0;
+  let loadingStage = '';
+  let loadingProgress = 0;
+  let loadingTrickleTimer = null;
+  let loadingWatchdogTimer = null;
+  let parentSyncToken = false;
+
   function getMonthKey(y, m) {
     return `${y}_${C.pad2(m)}`;
+  }
+
+  function hasMonthRecords(y, m) {
+    const map = getMonthData(y, m);
+    if (!map || typeof map !== 'object') return false;
+    return Object.keys(map).some(nik => map[nik] && Object.keys(map[nik]).length > 0);
+  }
+
+  function getLoadingCopy() {
+    const period = `${C.MONTH_LABELS[currentMonth - 1]} ${currentYear}`;
+    if (loadingStage === 'master' || lineManpowerList.length === 0) {
+      return {
+        title: `Memuat daftar nama Manpower Line ${ACTIVE_LINE}...`,
+        sub: `Menarik data operator & status absensi ${period}`
+      };
+    }
+    if (loadingStage === 'fallback') {
+      return {
+        title: `Menyelaraskan bulan aktif ${ACTIVE_LINE}...`,
+        sub: `Mengecek catatan absensi terbaru (${period})`
+      };
+    }
+    return {
+      title: `Memuat data Absensi ${period}...`,
+      sub: `${lineManpowerList.length} Manpower Line ${ACTIVE_LINE} · Sinkronisasi cloud`
+    };
+  }
+
+  function syncLoadingIndicators() {
+    const pct = Math.max(8, Math.min(100, Math.round(loadingProgress)));
+    const copy = getLoadingCopy();
+    const fill = document.getElementById('gridLoadingFill');
+    const pctEl = document.getElementById('gridLoadingPct');
+    const titleEl = document.getElementById('gridLoadingTitle');
+    const subEl = document.getElementById('gridLoadingSub');
+    if (fill) fill.style.width = `${pct}%`;
+    if (pctEl) pctEl.textContent = `${pct}%`;
+    if (titleEl) titleEl.textContent = copy.title;
+    if (subEl) subEl.textContent = copy.sub;
+
+    const stripFill = document.getElementById('gridSyncMiniFill');
+    const stripPct = document.getElementById('gridSyncPct');
+    const stripText = document.getElementById('gridSyncText');
+    if (stripFill) stripFill.style.width = `${pct}%`;
+    if (stripPct) stripPct.textContent = `${pct}%`;
+    if (stripText) stripText.textContent = copy.title;
+  }
+
+  function clearLoadingWatchdog() {
+    if (loadingWatchdogTimer) {
+      clearTimeout(loadingWatchdogTimer);
+      loadingWatchdogTimer = null;
+    }
+  }
+
+  function armLoadingWatchdog() {
+    clearLoadingWatchdog();
+    loadingWatchdogTimer = setTimeout(() => {
+      loadingWatchdogTimer = null;
+      if (syncLoadingDepth <= 0) return;
+      syncLoadingDepth = 0;
+      parentSyncToken = false;
+      if (loadingTrickleTimer) {
+        clearInterval(loadingTrickleTimer);
+        loadingTrickleTimer = null;
+      }
+      loadingStage = '';
+      loadingProgress = 0;
+      const syncBtn = document.getElementById('btnForceRefreshLine') || document.getElementById('btnSyncGsheets');
+      if (syncBtn) {
+        syncBtn.disabled = false;
+        syncBtn.classList.remove('is-spinning');
+      }
+      renderTable();
+      if (activeView === 'charts') renderDashboardCharts();
+      if (activeView === 'dossier') renderDossierTable();
+      C.showToast('Koneksi sinkronisasi timeout — klik Refresh untuk mencoba ulang.');
+    }, 32000);
+  }
+
+  function startLoadingTrickle() {
+    if (loadingTrickleTimer) return;
+    loadingTrickleTimer = setInterval(() => {
+      if (syncLoadingDepth <= 0) {
+        clearInterval(loadingTrickleTimer);
+        loadingTrickleTimer = null;
+        return;
+      }
+      if (loadingProgress < 92) {
+        loadingProgress = Math.min(92, loadingProgress + (loadingProgress < 60 ? 5 : 2));
+        syncLoadingIndicators();
+      }
+    }, 360);
+  }
+
+  function beginLoadStage(stage, pct) {
+    syncLoadingDepth++;
+    loadingStage = stage || 'data';
+    loadingProgress = Math.max(loadingProgress || 0, Number(pct || 25));
+    startLoadingTrickle();
+    armLoadingWatchdog();
+    syncLoadingIndicators();
+  }
+
+  function setLoadStage(stage, pct) {
+    if (stage) loadingStage = stage;
+    if (typeof pct === 'number') loadingProgress = Math.max(loadingProgress, pct);
+    if (syncLoadingDepth > 0) armLoadingWatchdog();
+    syncLoadingIndicators();
+  }
+
+  function endLoadStage() {
+    syncLoadingDepth = Math.max(0, syncLoadingDepth - 1);
+    if (syncLoadingDepth === 0) {
+      clearLoadingWatchdog();
+      if (loadingTrickleTimer) {
+        clearInterval(loadingTrickleTimer);
+        loadingTrickleTimer = null;
+      }
+      loadingProgress = 100;
+      syncLoadingIndicators();
+      loadingStage = '';
+      loadingProgress = 0;
+      renderTable();
+      if (activeView === 'charts') renderDashboardCharts();
+      if (activeView === 'dossier') renderDossierTable();
+    }
+  }
+
+  function buildGridLoadingHtml(daysInMonth) {
+    const pct = Math.max(8, Math.min(99, Math.round(loadingProgress)));
+    const copy = getLoadingCopy();
+    const previewDays = Math.min(12, daysInMonth || 10);
+    let thDays = '';
+    for (let d = 1; d <= previewDays; d++) {
+      thDays += `<th style="width:42px;text-align:center;">${d}</th>`;
+    }
+    let skelRows = '';
+    for (let r = 0; r < 8; r++) {
+      let tds = `
+        <td style="width:44px;"><span class="grid-skel-bar is-sm" style="width:20px;"></span></td>
+        <td style="width:128px;"><span class="grid-skel-bar" style="width:76%;"></span></td>
+        <td style="width:204px;"><span class="grid-skel-bar" style="width:${64 + (r % 3) * 11}%;"></span></td>
+        <td style="width:124px;"><span class="grid-skel-bar" style="width:70%;"></span></td>`;
+      for (let d = 1; d <= previewDays; d++) {
+        tds += `<td><span class="grid-skel-bar is-sm" style="width:18px;"></span></td>`;
+      }
+      skelRows += `<tr>${tds}</tr>`;
+    }
+    return `
+      <div class="grid-loading-card" role="status" aria-live="polite">
+        <div class="grid-loading-head">
+          <div class="grid-loading-title-wrap">
+            <span class="grid-load-spinner is-lg" aria-hidden="true"></span>
+            <div>
+              <div class="grid-loading-title" id="gridLoadingTitle">${C.escapeHtml(copy.title)}</div>
+              <div class="grid-loading-sub" id="gridLoadingSub">${C.escapeHtml(copy.sub)}</div>
+            </div>
+          </div>
+          <span class="grid-loading-pct mono" id="gridLoadingPct">${pct}%</span>
+        </div>
+        <div class="grid-loading-track">
+          <div class="grid-loading-fill" id="gridLoadingFill" style="width:${pct}%;"></div>
+        </div>
+      </div>
+      <div class="grid-skeleton-wrap" aria-hidden="true">
+        <table class="grid-skeleton-table">
+          <thead>
+            <tr>
+              <th style="width:44px;">NO</th>
+              <th style="width:128px;">NIK</th>
+              <th style="width:204px;">NAMA MANPOWER</th>
+              <th style="width:124px;">SECTION</th>
+              ${thDays}
+            </tr>
+          </thead>
+          <tbody>${skelRows}</tbody>
+        </table>
+      </div>
+    `;
   }
 
   function getMonthData(y, m) {
@@ -134,42 +322,48 @@
 
     document.body.innerHTML = `
       ${!IS_EMBEDDED ? `
-        <header class="app-header">
-          <div class="header-brand">
-            <div class="brand-badge" aria-hidden="true">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><polyline points="16 11 18 13 22 9"/></svg>
-            </div>
-            <div class="brand-titles">
+        <header class="app-header line-topbar">
+          <div class="header-left-group">
+            <div class="header-brand">
+              <div class="brand-badge brand-badge-sm" aria-hidden="true">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><polyline points="16 11 18 13 22 9"/></svg>
+              </div>
               <h1 class="brand-title">LINE ${C.escapeHtml(ACTIVE_LINE)}</h1>
-              <p class="brand-sub" id="lineHeaderBadge">Attendance Monitoring${IS_LEADER ? ' · View Only' : ''}</p>
+              ${IS_LEADER ? `<span class="brand-viewonly-text" id="lineHeaderBadge">View Only</span>` : `<span class="hidden" id="lineHeaderBadge"></span>`}
             </div>
-          </div>
 
-          <div class="header-center">
+            <span class="header-divider" aria-hidden="true"></span>
+
             <div class="module-switch" role="tablist" aria-label="Pilih Modul">
               <span class="module-switch-btn active-abs" aria-current="page">Absensi</span>
               <a href="${C.appUrl(`line.html?line=${lineCode}&module=ach${IS_LEADER ? '&mode=leader' : ''}`)}" class="module-switch-btn" title="Beralih ke Achievements Line ${C.escapeHtml(ACTIVE_LINE)}">Achievements</a>
+              <a href="${C.appUrl(`line.html?line=${lineCode}&module=dash${IS_LEADER ? '&mode=leader' : ''}`)}" class="module-switch-btn" title="Beralih ke Dashboard Line ${C.escapeHtml(ACTIVE_LINE)}">Dashboard</a>
             </div>
-            <nav class="nav-tabs" aria-label="Tampilan">
-              <button type="button" class="nav-tab active" data-view="grid" id="tabBtnGrid">Sheet Grid</button>
-              <button type="button" class="nav-tab" data-view="charts" id="tabBtnCharts">Insights &amp; Grafik</button>
-              <button type="button" class="nav-tab" data-view="dossier" id="tabBtnDossier">Dossier MP</button>
-            </nav>
           </div>
 
           <div class="header-right">
-            <button type="button" class="btn btn-sm" id="btnForceRefreshLine" title="Force Refresh: Tarik paksa Master MP (GSheets) &amp; data absensi terbaru dari Supabase (abaikan cache sesi)">
+            ${!IS_LEADER ? `<button type="button" class="btn-ghost-nav" id="btnOpenMpMgmt" title="Kelola Daftar Manpower Line">${C.ICONS.users}<span>Manajemen MP</span></button><span class="header-divider"></span>` : ''}
+            <button type="button" class="btn-ghost-nav" id="btnForceRefreshLine" title="Tarik data absensi terbaru dari Supabase">
               ${C.ICONS.refresh}
-              <span>Force Refresh</span>
+              <span>Sync</span>
             </button>
-            ${IS_LEADER
-              ? `<span class="badge-viewonly" title="Akses Leader hanya lihat">View Only</span>`
-              : `<button type="button" class="btn btn-sm" id="btnOpenMpMgmt">${C.ICONS.users}<span>Manajemen MP</span></button>
-                 <button type="button" class="btn btn-sm btn-orange" id="btnOpenBulkEdit" title="Edit Absensi">${C.ICONS.edit}<span>Edit Absensi</span></button>`
-            }
-            <button type="button" class="btn btn-sm" id="btnExportCsv" title="Export Excel" aria-label="Export Excel">${C.ICONS.excel}<span>Export Excel</span></button>
+            <button type="button" class="btn-ghost-nav" id="btnExportCsv" title="Export Excel" aria-label="Export Excel">${C.ICONS.excel}<span>Export</span></button>
           </div>
         </header>
+
+        <div class="workspace-subbar">
+          <nav class="nav-tabs" aria-label="Tampilan">
+            <button type="button" class="nav-tab active" data-view="grid" id="tabBtnGrid">Sheet Grid</button>
+            <button type="button" class="nav-tab" data-view="charts" id="tabBtnCharts">Insights &amp; Grafik</button>
+            <button type="button" class="nav-tab" data-view="dossier" id="tabBtnDossier">Dossier MP</button>
+            <a href="${C.appUrl(`line.html?line=${lineCode}&module=abs&view=resume${IS_LEADER ? '&mode=leader' : ''}`)}" class="nav-tab" id="tabBtnResume">Resume</a>
+          </nav>
+          ${!IS_LEADER ? `
+            <div class="subbar-actions">
+              <button type="button" class="btn-subbar-edit" id="btnOpenBulkEdit" title="Edit Absensi">${C.ICONS.edit}<span>Edit Absensi</span></button>
+            </div>
+          ` : ''}
+        </div>
       ` : ''}
 
       <section class="app-toolbar" id="mainToolbar">
@@ -210,17 +404,30 @@
       </section>
 
       <main class="view-pane" id="viewGrid">
+        <div id="gridSyncBanner" class="grid-sync-strip hidden" role="status" aria-live="polite">
+          <div class="grid-sync-left">
+            <span class="grid-load-spinner" aria-hidden="true"></span>
+            <span id="gridSyncText">Memuat data Absensi terbaru...</span>
+          </div>
+          <div class="grid-sync-right">
+            <div class="grid-sync-mini-track">
+              <div class="grid-sync-mini-fill" id="gridSyncMiniFill" style="width:30%;"></div>
+            </div>
+            <span class="grid-sync-pct mono" id="gridSyncPct">30%</span>
+          </div>
+        </div>
         <div class="view-scroll custom-scroll" id="gridScrollContainer">
           <table class="sheet-table" id="attendanceTable">
             <thead id="tableHeader"></thead>
             <tbody id="tableBody"></tbody>
             <tfoot id="tableFooter"></tfoot>
           </table>
+          <div id="gridLoadingState" class="grid-loading-state hidden"></div>
           <div id="gridEmptyState" class="empty-state hidden">
             <div class="empty-state-title">Belum ada data Manpower di Line ${C.escapeHtml(ACTIVE_LINE)}</div>
             <div class="empty-state-desc">${IS_LEADER
               ? 'Belum ada data absensi atau daftar manpower yang tercatat untuk line ini.'
-              : 'Data manpower sedang dimuat atau belum tersedia di line ini. Gunakan Manajemen MP untuk menambah operator.'}</div>
+              : 'Data manpower belum tersedia di line ini. Gunakan Manajemen MP untuk menambah operator.'}</div>
           </div>
         </div>
 
@@ -509,6 +716,7 @@
                   <option value="Shift A">Shift A</option>
                   <option value="Shift B">Shift B</option>
                   <option value="Non-shift">Non-shift</option>
+                  <option value="ALL">All Shift</option>
                 </select>
               </div>
               <div class="field-col" style="flex:1;min-width:170px;">
@@ -812,6 +1020,7 @@
     const hasCachedMaster = Array.isArray(masterManpowerPool) && masterManpowerPool.length > 0;
 
     if (syncBtn) syncBtn.disabled = true;
+    beginLoadStage(hasCachedMaster ? 'data' : 'master', hasCachedMaster ? 55 : 25);
 
     const flushTask = (typeof C.flushPendingSyncQueue === 'function')
       ? C.flushPendingSyncQueue({ force: true, silent: true }).catch(() => null)
@@ -820,7 +1029,7 @@
     const runSync = flushTask.then(() => {
       const masterTask = (!showFeedback && hasCachedMaster)
         ? Promise.resolve(masterManpowerPool)
-        : C.fetchMasterManpowerFromGsheets();
+        : C.fetchMasterManpowerFromGsheets({ forceGsheet: Boolean(showFeedback) });
 
       return masterTask
         .then(pulled => {
@@ -828,10 +1037,13 @@
             masterManpowerPool = pulled;
             initDefaultLineManpower([]);
             populateSectionDropdowns();
+            setLoadStage('data', 60);
             renderTable();
             if (showFeedback) {
               C.showToast(`Master MP termuat (${lineManpowerList.length} MP Line ${ACTIVE_LINE} / ${masterManpowerPool.length} total). Menarik data absensi dari Supabase...`);
             }
+          } else {
+            setLoadStage('data', 60);
           }
           // Single lightweight fetch for active month; max 1 fallback to latest active month if empty
           return fetchAttendanceFromGoogleSheets(currentYear, currentMonth, false, true);
@@ -842,6 +1054,7 @@
           } else if (showFeedback) {
             C.showToast('Gagal mengambil Master MP dari Supabase. Menggunakan data tersimpan.');
           }
+          setLoadStage('data', 60);
           return fetchAttendanceFromGoogleSheets(currentYear, currentMonth, false, true);
         });
     }).finally(() => {
@@ -849,6 +1062,7 @@
       if (_initialSyncInFlight === runSync) {
         _initialSyncInFlight = null;
       }
+      endLoadStage();
     });
 
     if (!showFeedback) {
@@ -858,12 +1072,16 @@
   }
 
   function fetchAttendanceFromGoogleSheets(y, m, silent, autoDetectActiveMonth) {
+    beginLoadStage('data', 60);
+    let fetchSucceeded = false;
     return C.gsheetGet('abs', { action: 'getAttendance', year: y, month: m, line: ACTIVE_LINE }, SCRIPT_URL)
       .then(res => {
+        fetchSucceeded = true;
         const result = C.parseAttendanceResponse(res, y, m);
         const validPayload = Boolean(res && (res.status === 'success' || res.data || res.attendance));
         if (result.totalEntries > 0) {
           replaceParsedAttendance(y, m, result.parsed);
+          loadedCloudMonths.add(getMonthKey(y, m));
           C.setActiveGsheetMonth(ACTIVE_LINE, y, m);
           if (result.activeNiks && result.activeNiks.length > 0 && masterManpowerPool.length > 0) {
             initDefaultLineManpower(result.activeNiks);
@@ -888,12 +1106,14 @@
 
         // If requested month has 0 records on initial load, probe GSheets default active sheet (no year/month)
         if (autoDetectActiveMonth) {
+          setLoadStage('fallback', 80);
           return C.gsheetGet('abs', { action: 'getAttendance', line: ACTIVE_LINE }, SCRIPT_URL)
             .then(fallbackRes => {
               const fb = C.parseAttendanceResponse(fallbackRes);
               if (fb.totalEntries > 0 && fb.year && fb.month) {
                 const prevLabel = `${C.MONTH_LABELS[m - 1]} ${y}`;
                 replaceParsedAttendance(fb.year, fb.month, fb.parsed);
+                loadedCloudMonths.add(getMonthKey(fb.year, fb.month));
                 C.setActiveGsheetMonth(ACTIVE_LINE, fb.year, fb.month);
                 if (fb.activeNiks && fb.activeNiks.length > 0 && masterManpowerPool.length > 0) {
                   initDefaultLineManpower(fb.activeNiks);
@@ -931,6 +1151,7 @@
               }
               if (validPayload) {
                 replaceParsedAttendance(y, m, {});
+                loadedCloudMonths.add(getMonthKey(y, m));
                 if (!silent && y === currentYear && m === currentMonth) renderTable();
               }
               return result;
@@ -941,6 +1162,7 @@
             });
         } else if (validPayload) {
           replaceParsedAttendance(y, m, {});
+          loadedCloudMonths.add(getMonthKey(y, m));
           notifyParent({
             type: 'attendanceUpdated',
             sourceModule: 'abs',
@@ -959,9 +1181,16 @@
         return result;
       })
       .catch(err => {
-        if (err && err.htmlError) {
+        if (err && (err.htmlError || (!silent && err.message))) {
           C.showToast(err.message);
         }
+      })
+      .finally(() => {
+        if (fetchSucceeded) {
+          loadedCloudMonths.add(getMonthKey(y, m));
+          loadedCloudMonths.add(getMonthKey(currentYear, currentMonth));
+        }
+        endLoadStage();
       });
   }
 
@@ -1026,9 +1255,9 @@
         document.getElementById('monthPickerPopover').classList.add('hidden');
         notifyParent({ type: 'monthChanged', module: 'abs', year: currentYear, month: currentMonth });
         pendingGridEntrance = true;
+        fetchAttendanceFromGoogleSheets(currentYear, currentMonth);
         renderTable();
         if (activeView === 'charts') renderDashboardCharts();
-        fetchAttendanceFromGoogleSheets(currentYear, currentMonth);
       });
       container.appendChild(btn);
     });
@@ -1067,17 +1296,49 @@
 
     const table = document.getElementById('attendanceTable');
     const emptyEl = document.getElementById('gridEmptyState');
+    const loadEl = document.getElementById('gridLoadingState');
+    const syncBanner = document.getElementById('gridSyncBanner');
     const thead = document.getElementById('tableHeader');
     const tbody = document.getElementById('tableBody');
     const tfoot = document.getElementById('tableFooter');
 
+    const isLoadingAny = syncLoadingDepth > 0;
+    const monthCachedOrSynced = hasMonthRecords(currentYear, currentMonth) || loadedCloudMonths.has(getMonthKey(currentYear, currentMonth));
+    const needBlockingLoader = isLoadingAny && (lineManpowerList.length === 0 || !monthCachedOrSynced);
+
+    if (needBlockingLoader) {
+      table.classList.add('hidden');
+      emptyEl.classList.add('hidden');
+      if (syncBanner) syncBanner.classList.add('hidden');
+      if (loadEl) {
+        loadEl.innerHTML = buildGridLoadingHtml(daysInMonth);
+        loadEl.classList.remove('hidden');
+        syncLoadingIndicators();
+      }
+      const fb = document.getElementById('floatingTodayBtn');
+      if (fb) fb.classList.add('is-hidden');
+      return;
+    }
+
+    if (loadEl) loadEl.classList.add('hidden');
+
     if (lineManpowerList.length === 0) {
       table.classList.add('hidden');
+      if (syncBanner) syncBanner.classList.add('hidden');
       emptyEl.classList.remove('hidden');
       return;
     }
     table.classList.remove('hidden');
     emptyEl.classList.add('hidden');
+
+    if (syncBanner) {
+      if (isLoadingAny) {
+        syncBanner.classList.remove('hidden');
+        syncLoadingIndicators();
+      } else {
+        syncBanner.classList.add('hidden');
+      }
+    }
 
     const shouldAnimate = (pendingGridEntrance || (lastRenderedMpCount === 0 && mpList.length > 0)) && mpList.length > 0;
     pendingGridEntrance = false;
@@ -1210,8 +1471,8 @@
       currentMonth = today.getMonth() + 1;
       updateMonthPickerLabel();
       pendingGridEntrance = true;
-      renderTable();
       fetchAttendanceFromGoogleSheets(currentYear, currentMonth);
+      renderTable();
     }
     setTimeout(() => {
       C.scrollToTodayCenter(document.getElementById('gridScrollContainer'), today.getDate());
@@ -1373,7 +1634,25 @@
     }
 
     if (inputModeType === 'HKW' && !document.getElementById('modalShift').value) {
-      container.innerHTML = `<div class="empty-state" style="padding:36px;"><div class="empty-state-title">Pilih Shift Terlebih Dahulu</div><div class="empty-state-desc">Filter tabel utama masih All Shift. Silakan pilih Shift di atas untuk menampilkan daftar manpower.</div></div>`;
+      container.innerHTML = `<div class="empty-state" style="padding:36px;">
+        <div class="empty-state-title">Pilih Shift Terlebih Dahulu</div>
+        <div class="empty-state-desc">Filter tabel utama masih All Shift. Klik salah satu shift di bawah untuk langsung menampilkan daftar manpower.</div>
+        <div class="quick-shift-picker" role="group" aria-label="Pilih Shift Cepat">
+          <button type="button" class="quick-shift-btn" data-quick-shift="Shift A">A</button>
+          <button type="button" class="quick-shift-btn" data-quick-shift="Shift B">B</button>
+          <button type="button" class="quick-shift-btn" data-quick-shift="Non-shift">NS</button>
+          <button type="button" class="quick-shift-btn is-all" data-quick-shift="ALL">All Shift</button>
+        </div>
+      </div>`;
+      container.querySelectorAll('[data-quick-shift]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const sel = document.getElementById('modalShift');
+          if (sel) {
+            sel.value = btn.dataset.quickShift || '';
+            renderModalMpList();
+          }
+        });
+      });
       chkAll.checked = false;
       countLabel.textContent = '0 Manpower';
       renderAbsentSideModalCard();
@@ -2470,7 +2749,25 @@
       currentBulkDates = [];
       currentBulkMps = [];
       if (saveBtn) saveBtn.disabled = true;
-      wrap.innerHTML = `<div class="empty-state" style="padding:36px;"><div class="empty-state-title">Pilih Shift Terlebih Dahulu</div><div class="empty-state-desc">Filter tabel utama masih All Shift. Silakan pilih Shift di atas untuk menampilkan daftar manpower.</div></div>`;
+      wrap.innerHTML = `<div class="empty-state" style="padding:36px;">
+        <div class="empty-state-title">Pilih Shift Terlebih Dahulu</div>
+        <div class="empty-state-desc">Filter tabel utama masih All Shift. Klik salah satu shift di bawah untuk langsung menampilkan daftar manpower.</div>
+        <div class="quick-shift-picker" role="group" aria-label="Pilih Shift Cepat">
+          <button type="button" class="quick-shift-btn" data-quick-bulk-shift="Shift A">A</button>
+          <button type="button" class="quick-shift-btn" data-quick-bulk-shift="Shift B">B</button>
+          <button type="button" class="quick-shift-btn" data-quick-bulk-shift="Non-shift">NS</button>
+          <button type="button" class="quick-shift-btn is-all" data-quick-bulk-shift="ALL">All Shift</button>
+        </div>
+      </div>`;
+      wrap.querySelectorAll('[data-quick-bulk-shift]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const sel = document.getElementById('bulkShiftFilter');
+          if (sel) {
+            sel.value = btn.dataset.quickBulkShift || '';
+            renderBulkEditTable();
+          }
+        });
+      });
       updateBulkAnchorLabel();
       return;
     }
@@ -3100,6 +3397,7 @@
 
   function bindEvents() {
     document.querySelectorAll('.nav-tab').forEach(btn => {
+      if (!btn.dataset.view) return;
       btn.addEventListener('click', () => switchView(btn.dataset.view));
     });
 
@@ -3799,9 +4097,22 @@
           delete monthDataCache[getMonthKey(msg.year, msg.month)];
         }
         scheduleMessageRender({ sections: true, modals: true });
+      } else if (msg.type === 'cloudSyncStarted') {
+        loadedCloudMonths.clear();
+        if (!parentSyncToken) {
+          parentSyncToken = true;
+          beginLoadStage('master', 25);
+        }
+        renderTable();
+      } else if (msg.type === 'cloudSyncFinished') {
+        if (parentSyncToken) {
+          parentSyncToken = false;
+          endLoadStage();
+        }
       } else if (msg.type === 'forceRefreshedFromCloud') {
         if (messageRenderTimer) { clearTimeout(messageRenderTimer); messageRenderTimer = null; }
         monthDataCache = {};
+        loadedCloudMonths.clear();
         if (Array.isArray(msg.masterPool) && msg.masterPool.length > 0) {
           C.saveMasterPool(msg.masterPool);
         }
@@ -3810,6 +4121,7 @@
         }
         if (msg.year && msg.month && msg.attendanceStore) {
           C.saveMonthStore('attendance', ACTIVE_LINE, msg.year, msg.month, msg.attendanceStore);
+          loadedCloudMonths.add(getMonthKey(msg.year, msg.month));
           if (msg.year !== currentYear || msg.month !== currentMonth) {
             currentYear = Number(msg.year);
             currentMonth = Number(msg.month);
@@ -3822,13 +4134,19 @@
             if (de) de.value = `${currentYear}-${C.pad2(currentMonth)}-${C.pad2(daysInNew)}`;
           }
         }
+        loadedCloudMonths.add(getMonthKey(currentYear, currentMonth));
         masterManpowerPool = C.getMasterPool();
         lineManpowerList = C.loadLineRoster(ACTIVE_LINE);
         populateSectionDropdowns();
         pendingGridEntrance = true;
-        renderTable();
-        if (activeView === 'charts') renderDashboardCharts();
-        if (activeView === 'dossier') renderDossierTable();
+        if (parentSyncToken) {
+          parentSyncToken = false;
+          endLoadStage();
+        } else {
+          renderTable();
+          if (activeView === 'charts') renderDashboardCharts();
+          if (activeView === 'dossier') renderDossierTable();
+        }
         const modalEl = document.getElementById('attendanceModal');
         if (modalEl && !modalEl.classList.contains('hidden')) renderModalMpList();
         const bulkEl = document.getElementById('bulkEditModal');
@@ -3864,6 +4182,9 @@
       btn.classList.add('is-spinning');
       if (labelEl) labelEl.textContent = 'Menarik...';
     }
+    loadedCloudMonths.clear();
+    beginLoadStage('master', 25);
+    renderTable();
     try {
       monthDataCache = {};
       const res = await C.forceRefreshLineFromGsheets(ACTIVE_LINE, currentYear, currentMonth, { module: 'abs' });
@@ -3875,6 +4196,7 @@
         pickerYear = currentYear;
         updateMonthPickerLabel();
       }
+      loadedCloudMonths.add(getMonthKey(currentYear, currentMonth));
       populateSectionDropdowns();
       pendingGridEntrance = true;
       renderTable();
@@ -3893,6 +4215,7 @@
         btn.classList.remove('is-spinning');
         if (labelEl) labelEl.textContent = prevText;
       }
+      endLoadStage();
     }
   }
 
@@ -3940,8 +4263,8 @@
     bindEvents();
     notifyParent({ type: 'monthChanged', module: 'abs', year: currentYear, month: currentMonth });
     C.mountSyncBanner(ACTIVE_LINE, reloadFromUnifiedStorage);
-    renderTable();
     syncFromGoogleSheetsMaster(false);
+    renderTable();
   }
 
   if (document.readyState === 'loading') {

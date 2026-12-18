@@ -567,10 +567,10 @@
         </div>
 
         <div class="header-right">
-          ${showHomeBtn ? `<a href="${C.appUrl('index.html')}" class="btn">${C.ICONS.home}<span>Portal</span></a>` : ''}
-          <button type="button" class="btn" id="btnPullDossierGsheets" title="Tarik ulang Master MP (GSheets) &amp; data Absensi + Achievement dari Supabase">${C.ICONS.refresh}<span>Sync Cloud</span></button>
-          <button type="button" class="btn" id="btnExportAllSummary" title="Export Ringkasan Excel Semua MP">${C.ICONS.excel}<span>Export Semua</span></button>
-          <button type="button" class="btn btn-primary" id="btnExportSelectedMp" title="Export Dossier MP Terpilih">${C.ICONS.excel}<span>Export MP</span></button>
+          ${showHomeBtn ? `<a href="${C.appUrl('index.html')}" class="btn btn-sm">${C.ICONS.home}<span>Portal</span></a><span class="header-divider"></span>` : ''}
+          <button type="button" class="btn btn-sm" id="btnPullDossierGsheets" title="Tarik ulang Master MP (GSheets) &amp; data Absensi + Achievement dari Supabase">${C.ICONS.refresh}<span>Sync</span></button>
+          <button type="button" class="btn btn-sm" id="btnExportAllSummary" title="Export Ringkasan Excel Semua MP">${C.ICONS.excel}<span>Export Semua</span></button>
+          <button type="button" class="btn btn-sm btn-primary" id="btnExportSelectedMp" title="Export Dossier MP Terpilih">${C.ICONS.excel}<span>Export MP</span></button>
         </div>
       </header>
 
@@ -1251,52 +1251,1203 @@
     });
   }
 
-  function exportSelectedMpExcel() {
+  let dossierExcelJsPromise = null;
+
+  function ensureExcelJs() {
+    if (window.ExcelJS) return Promise.resolve(window.ExcelJS);
+    if (dossierExcelJsPromise) return dossierExcelJsPromise;
+    dossierExcelJsPromise = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = C.appUrl('assets/js/exceljs.min.js');
+      script.async = true;
+      script.onload = () => {
+        if (window.ExcelJS) resolve(window.ExcelJS);
+        else reject(new Error('Pustaka ExcelJS gagal diinisialisasi.'));
+      };
+      script.onerror = () => {
+        dossierExcelJsPromise = null;
+        reject(new Error('Gagal memuat pustaka ExcelJS.'));
+      };
+      document.head.appendChild(script);
+    });
+    return dossierExcelJsPromise;
+  }
+
+  function computeMonthlySummaryRows(rows) {
+    const map = {};
+    (rows || []).forEach(r => {
+      const ym = String(r.iso || '').slice(0, 7);
+      if (!ym) return;
+      if (!map[ym]) {
+        map[ym] = {
+          ym, h: 0, eff: 0, s: 0, i: 0, c: 0, a: 0, offLibur: 0,
+          totalOut: 0, totalWos: 0, totalDt: 0, achDays: 0,
+          pctSum: 0, pctCnt: 0, green: 0, orange: 0, red: 0
+        };
+      }
+      const o = map[ym];
+      const st = r.attStatus;
+      if (st === 'H') { o.h++; o.eff++; }
+      else if (st === 'S') { o.s++; o.eff++; }
+      else if (st === 'I') { o.i++; o.eff++; }
+      else if (st === 'C') { o.c++; o.eff++; }
+      else if (st === 'A') { o.a++; o.eff++; }
+      else if (st === 'OFF' || st === 'LIBUR') { o.offLibur++; }
+
+      if (r.hasAch) {
+        o.achDays++;
+        o.totalOut += Number(r.out || 0);
+        o.totalWos += Number(r.wos || 0);
+        o.totalDt += Number(r.dt || 0);
+        if (r.combinedPct !== null && r.combinedPct !== undefined) {
+          o.pctSum += Number(r.combinedPct);
+          o.pctCnt++;
+        }
+        if (r.tier === 'green') o.green++;
+        else if (r.tier === 'orange') o.orange++;
+        else if (r.tier === 'red') o.red++;
+      }
+    });
+
+    return Object.keys(map).sort().map(ym => {
+      const o = map[ym];
+      const attPct = o.eff > 0 ? Math.round((o.h / o.eff) * 1000) / 10 : 0;
+      const denom = o.achDays || o.h || 0;
+      return {
+        ym,
+        h: o.h,
+        s: o.s,
+        i: o.i,
+        c: o.c,
+        a: o.a,
+        offLibur: o.offLibur,
+        attPct,
+        totalOut: o.totalOut,
+        totalWos: o.totalWos,
+        totalDt: o.totalDt,
+        avgOut: denom > 0 ? Math.round(o.totalOut / denom) : 0,
+        avgTargetPct: o.pctCnt > 0 ? Math.round(o.pctSum / o.pctCnt) : null,
+        green: o.green,
+        orange: o.orange,
+        red: o.red
+      };
+    });
+  }
+
+  function canvasToPngBase64(canvas) {
+    try {
+      const dataUrl = canvas.toDataURL('image/png');
+      const idx = dataUrl.indexOf(',');
+      return idx >= 0 ? dataUrl.slice(idx + 1) : dataUrl;
+    } catch (_e) {
+      return '';
+    }
+  }
+
+  function createCanvas2d(width, height) {
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, width, height);
+    return { canvas, ctx };
+  }
+
+  function drawRoundRect(ctx, x, y, w, h, r) {
+    const radius = Math.max(0, Math.min(r, w / 2, h / 2));
+    ctx.beginPath();
+    ctx.moveTo(x + radius, y);
+    ctx.lineTo(x + w - radius, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+    ctx.lineTo(x + w, y + h - radius);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+    ctx.lineTo(x + radius, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+    ctx.lineTo(x, y + radius);
+    ctx.quadraticCurveTo(x, y, x + radius, y);
+    ctx.closePath();
+  }
+
+  function renderCorrChartPng(rows) {
+    const W = 1280;
+    const H = 440;
+    const { canvas, ctx } = createCanvas2d(W, H);
+
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(1, 1, W - 2, H - 2);
+
+    ctx.fillStyle = '#0f172a';
+    ctx.font = 'bold 22px Inter, Arial, sans-serif';
+    ctx.fillText('Grafik Korelasi Kronologis: Kehadiran vs Pencapaian Produksi Harian', 26, 36);
+
+    if (!rows || rows.length === 0) {
+      ctx.fillStyle = '#64748b';
+      ctx.font = '18px Inter, Arial, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('Belum ada data kronologis pada rentang tanggal yang dipilih.', W / 2, H / 2);
+      return canvasToPngBase64(canvas);
+    }
+
+    const usePct = rows.some(r => r.combinedPct !== null);
+    const maxVal = usePct
+      ? Math.max(120, ...rows.map(r => r.combinedPct || 0))
+      : Math.max(10, ...rows.map(r => r.out || 0));
+
+    // Legend top-right
+    const legendItems = usePct
+      ? [
+          { label: 'Capai (>=91%)', color: '#15803d' },
+          { label: 'Mendekati (71-90%)', color: '#d97706' },
+          { label: 'Di Bawah (<=70%)', color: '#dc2626' },
+          { label: 'Target 100%', color: '#059669', dashed: true }
+        ]
+      : [{ label: 'Output Harian', color: '#2563eb' }];
+
+    let lx = 26;
+    ctx.font = 'bold 13px Inter, Arial, sans-serif';
+    legendItems.forEach(item => {
+      if (item.dashed) {
+        ctx.strokeStyle = item.color;
+        ctx.lineWidth = 2.5;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(lx, 58);
+        ctx.lineTo(lx + 18, 58);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      } else {
+        ctx.fillStyle = item.color;
+        ctx.fillRect(lx, 51, 14, 14);
+      }
+      ctx.fillStyle = '#334155';
+      ctx.fillText(item.label, lx + 22, 63);
+      lx += ctx.measureText(item.label).width + 46;
+    });
+
+    const padL = 78;
+    const padR = 26;
+    const padT = 84;
+    const barAreaH = 236;
+    const stripY = padT + barAreaH + 18;
+    const stripH = 28;
+    const cw = W - padL - padR;
+
+    const yOf = (v) => padT + barAreaH - (Math.max(0, v) / maxVal) * barAreaH;
+
+    // Gridlines
+    ctx.font = '13px monospace';
+    ctx.textAlign = 'right';
+    for (let i = 0; i <= 4; i++) {
+      const val = Math.round((maxVal / 4) * i);
+      const y = yOf(val);
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(W - padR, y);
+      ctx.stroke();
+      ctx.fillStyle = '#64748b';
+      ctx.fillText(usePct ? `${val}%` : val.toLocaleString('en-US'), padL - 10, y + 4);
+    }
+
+    if (usePct && maxVal >= 100) {
+      const y100 = yOf(100);
+      ctx.strokeStyle = '#059669';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([7, 5]);
+      ctx.beginPath();
+      ctx.moveTo(padL, y100);
+      ctx.lineTo(W - padR, y100);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#475569';
+    ctx.font = 'bold 12px Inter, Arial, sans-serif';
+    ctx.fillText('ABSENSI', 18, stripY + 19);
+
+    const step = cw / rows.length;
+    const barW = Math.max(4, Math.min(28, step * 0.68));
+    const attColors = {
+      H: '#059669', I: '#2563eb', S: '#d97706', C: '#7e22ce',
+      A: '#dc2626', OFF: '#94a3b8', LIBUR: '#64748b'
+    };
+    const skip = Math.max(1, Math.ceil(rows.length / 18));
+
+    rows.forEach((r, idx) => {
+      const cx = padL + idx * step + step / 2;
+      const val = usePct ? (r.combinedPct || 0) : (r.out || 0);
+      if (val > 0) {
+        const bh = Math.max(3, (val / maxVal) * barAreaH);
+        const bx = cx - barW / 2;
+        const by = padT + barAreaH - bh;
+        ctx.fillStyle = r.tier === 'green' ? '#15803d'
+          : (r.tier === 'orange' ? '#d97706'
+          : (r.tier === 'red' ? '#dc2626' : '#2563eb'));
+        drawRoundRect(ctx, bx, by, barW, bh, 3);
+        ctx.fill();
+      }
+
+      const stColor = attColors[r.attStatus] || '#e2e8f0';
+      const sx = cx - Math.max(4, step * 0.78) / 2;
+      const sw = Math.max(4, step * 0.78);
+      ctx.fillStyle = stColor;
+      drawRoundRect(ctx, sx, stripY, sw, stripH, 3);
+      ctx.fill();
+
+      if (step >= 18 && r.attStatus) {
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 11px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(r.attStatus === 'LIBUR' ? 'L' : (r.attStatus === 'OFF' ? 'O' : r.attStatus), cx, stripY + 18);
+      }
+
+      if (idx % skip === 0 || idx === rows.length - 1) {
+        ctx.fillStyle = '#475569';
+        ctx.font = '12px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(r.label, cx, stripY + stripH + 22);
+      }
+    });
+
+    ctx.textAlign = 'left';
+    return canvasToPngBase64(canvas);
+  }
+
+  function renderAttDonutPng(summary) {
+    const W = 680;
+    const H = 380;
+    const { canvas, ctx } = createCanvas2d(W, H);
+
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(1, 1, W - 2, H - 2);
+
+    ctx.fillStyle = '#0f172a';
+    ctx.font = 'bold 20px Inter, Arial, sans-serif';
+    ctx.fillText('Komposisi Status Kehadiran', 24, 36);
+
+    const items = [
+      { label: 'Hadir (H)', value: summary.hadir || 0, color: '#059669' },
+      { label: 'Izin (I)', value: summary.izin || 0, color: '#2563eb' },
+      { label: 'Sakit (S)', value: summary.sakit || 0, color: '#d97706' },
+      { label: 'Cuti (C)', value: summary.cuti || 0, color: '#7e22ce' },
+      { label: 'Alpha (A)', value: summary.alpha || 0, color: '#dc2626' },
+      { label: 'OFF / Libur', value: (summary.off || 0) + (summary.libur || 0), color: '#94a3b8' }
+    ].filter(it => it.value > 0);
+
+    const total = items.reduce((s, it) => s + it.value, 0);
+    if (total === 0) {
+      ctx.fillStyle = '#64748b';
+      ctx.font = '16px Inter, Arial, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('Belum ada data absensi tercatat.', W / 2, H / 2);
+      return canvasToPngBase64(canvas);
+    }
+
+    const cx = 165;
+    const cy = 212;
+    const r = 92;
+    let startAng = -Math.PI / 2;
+
+    items.forEach(it => {
+      const sliceAng = (it.value / total) * Math.PI * 2;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, startAng, startAng + sliceAng);
+      ctx.strokeStyle = it.color;
+      ctx.lineWidth = 36;
+      ctx.stroke();
+      startAng += sliceAng;
+    });
+
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#0f172a';
+    ctx.font = 'bold 28px monospace';
+    ctx.fillText(`${summary.attPct}%`, cx, cy - 2);
+    ctx.fillStyle = '#64748b';
+    ctx.font = '13px Inter, Arial, sans-serif';
+    ctx.fillText(`${total} Hari Tercatat`, cx, cy + 20);
+
+    // Legend on right
+    ctx.textAlign = 'left';
+    let ly = 110;
+    items.forEach(it => {
+      const pct = Math.round((it.value / total) * 100);
+      ctx.fillStyle = it.color;
+      drawRoundRect(ctx, 320, ly - 13, 16, 16, 3);
+      ctx.fill();
+
+      ctx.fillStyle = '#334155';
+      ctx.font = 'bold 15px Inter, Arial, sans-serif';
+      ctx.fillText(it.label, 346, ly);
+
+      ctx.fillStyle = '#0f172a';
+      ctx.font = 'bold 15px monospace';
+      ctx.textAlign = 'right';
+      ctx.fillText(`${it.value} hr (${pct}%)`, W - 28, ly);
+      ctx.textAlign = 'left';
+      ly += 40;
+    });
+
+    return canvasToPngBase64(canvas);
+  }
+
+  function renderLineSeriesPng(cfg) {
+    const W = 680;
+    const H = 380;
+    const { canvas, ctx } = createCanvas2d(W, H);
+
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(1, 1, W - 2, H - 2);
+
+    ctx.fillStyle = '#0f172a';
+    ctx.font = 'bold 20px Inter, Arial, sans-serif';
+    ctx.fillText(cfg.title || 'Grafik Tren', 24, 36);
+
+    const labels = cfg.labels || [];
+    const series = cfg.series || [];
+
+    if (labels.length === 0) {
+      ctx.fillStyle = '#64748b';
+      ctx.font = '16px Inter, Arial, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(cfg.emptyText || 'Belum ada data.', W / 2, H / 2);
+      return canvasToPngBase64(canvas);
+    }
+
+    // Legend
+    let lx = 24;
+    ctx.font = 'bold 13px Inter, Arial, sans-serif';
+    series.forEach(s => {
+      ctx.fillStyle = s.color;
+      ctx.fillRect(lx, 50, 14, 14);
+      ctx.fillStyle = '#334155';
+      ctx.fillText(s.label, lx + 20, 62);
+      lx += ctx.measureText(s.label).width + 44;
+    });
+    if (cfg.targetLine !== undefined) {
+      ctx.strokeStyle = '#059669';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      ctx.moveTo(lx, 57);
+      ctx.lineTo(lx + 18, 57);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#059669';
+      ctx.fillText(`Target ${cfg.targetLine}${cfg.yUnit || ''}`, lx + 22, 62);
+    }
+
+    let maxVal = cfg.yMax || 0;
+    if (!maxVal) {
+      series.forEach(s => s.data.forEach(v => { if (v > maxVal) maxVal = v; }));
+      maxVal = maxVal > 0 ? Math.ceil(maxVal * 1.15) : 10;
+    }
+
+    const padL = 74;
+    const padR = 28;
+    const padT = 82;
+    const padB = 46;
+    const cw = W - padL - padR;
+    const ch = H - padT - padB;
+    const yOf = (v) => padT + ch - (Math.max(0, v) / maxVal) * ch;
+    const xOf = (i) => labels.length === 1 ? padL + cw / 2 : padL + (i / (labels.length - 1)) * cw;
+
+    // Grid
+    ctx.font = '12px monospace';
+    ctx.textAlign = 'right';
+    for (let i = 0; i <= 4; i++) {
+      const v = Math.round((maxVal / 4) * i);
+      const y = yOf(v);
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(W - padR, y);
+      ctx.stroke();
+      ctx.fillStyle = '#64748b';
+      ctx.fillText(`${v.toLocaleString('en-US')}${cfg.yUnit || ''}`, padL - 8, y + 4);
+    }
+
+    if (cfg.targetLine !== undefined) {
+      const ty = yOf(cfg.targetLine);
+      ctx.strokeStyle = '#059669';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.moveTo(padL, ty);
+      ctx.lineTo(W - padR, ty);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // X Labels
+    ctx.textAlign = 'center';
+    const skip = Math.max(1, Math.ceil(labels.length / 10));
+    labels.forEach((lbl, i) => {
+      if (i % skip === 0 || i === labels.length - 1) {
+        ctx.fillStyle = '#475569';
+        ctx.fillText(lbl, xOf(i), H - 16);
+      }
+    });
+
+    // Series
+    series.forEach(s => {
+      if (s.fill && s.data.length > 0) {
+        ctx.beginPath();
+        ctx.moveTo(xOf(0), padT + ch);
+        s.data.forEach((v, i) => ctx.lineTo(xOf(i), yOf(v)));
+        ctx.lineTo(xOf(s.data.length - 1), padT + ch);
+        ctx.closePath();
+        ctx.fillStyle = s.fill;
+        ctx.globalAlpha = 0.14;
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+
+      ctx.beginPath();
+      s.data.forEach((v, i) => {
+        if (i === 0) ctx.moveTo(xOf(i), yOf(v));
+        else ctx.lineTo(xOf(i), yOf(v));
+      });
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = 3;
+      ctx.stroke();
+
+      s.data.forEach((v, i) => {
+        const px = xOf(i);
+        const py = yOf(v);
+        ctx.beginPath();
+        ctx.arc(px, py, 4.5, 0, Math.PI * 2);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+        ctx.strokeStyle = s.color;
+        ctx.lineWidth = 2.4;
+        ctx.stroke();
+
+        if (labels.length <= 12) {
+          ctx.fillStyle = s.color;
+          ctx.font = 'bold 11px monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText(`${v}${cfg.yUnit || ''}`, px, py - 10);
+        }
+      });
+    });
+
+    return canvasToPngBase64(canvas);
+  }
+
+  function renderDowntimeBarPng(achRows) {
+    const W = 680;
+    const H = 380;
+    const { canvas, ctx } = createCanvas2d(W, H);
+
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(1, 1, W - 2, H - 2);
+
+    ctx.fillStyle = '#0f172a';
+    ctx.font = 'bold 20px Inter, Arial, sans-serif';
+    ctx.fillText('Tren Downtime Harian (Menit)', 24, 36);
+
+    if (!achRows || achRows.length === 0) {
+      ctx.fillStyle = '#64748b';
+      ctx.font = '16px Inter, Arial, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('Belum ada data produksi & downtime.', W / 2, H / 2);
+      return canvasToPngBase64(canvas);
+    }
+
+    const vals = achRows.map(r => Number(r.dt || 0));
+    const maxVal = Math.max(10, Math.ceil(Math.max(...vals, 1) * 1.18));
+    const avgDt = vals.length > 0 ? Math.round((vals.reduce((s, v) => s + v, 0) / vals.length) * 10) / 10 : 0;
+
+    ctx.fillStyle = '#dc2626';
+    ctx.fillRect(24, 50, 14, 14);
+    ctx.fillStyle = '#334155';
+    ctx.font = 'bold 13px Inter, Arial, sans-serif';
+    ctx.fillText('Downtime (m)', 44, 62);
+    ctx.fillStyle = '#64748b';
+    ctx.fillText(`Rata-rata: ${avgDt} m/hr`, 160, 62);
+
+    const padL = 68;
+    const padR = 26;
+    const padT = 82;
+    const padB = 46;
+    const cw = W - padL - padR;
+    const ch = H - padT - padB;
+    const yOf = (v) => padT + ch - (Math.max(0, v) / maxVal) * ch;
+
+    ctx.font = '12px monospace';
+    ctx.textAlign = 'right';
+    for (let i = 0; i <= 4; i++) {
+      const v = Math.round((maxVal / 4) * i);
+      const y = yOf(v);
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(W - padR, y);
+      ctx.stroke();
+      ctx.fillStyle = '#64748b';
+      ctx.fillText(`${v}m`, padL - 8, y + 4);
+    }
+
+    const groupW = cw / achRows.length;
+    const barW = Math.max(5, Math.min(28, groupW * 0.65));
+    const skip = Math.max(1, Math.ceil(achRows.length / 12));
+
+    achRows.forEach((r, idx) => {
+      const val = Number(r.dt || 0);
+      const cx = padL + idx * groupW + groupW / 2;
+      if (val > 0) {
+        const bh = Math.max(3, (val / maxVal) * ch);
+        ctx.fillStyle = '#dc2626';
+        drawRoundRect(ctx, cx - barW / 2, padT + ch - bh, barW, bh, 3);
+        ctx.fill();
+      }
+      if (idx % skip === 0 || idx === achRows.length - 1) {
+        ctx.fillStyle = '#475569';
+        ctx.textAlign = 'center';
+        ctx.fillText(r.label, cx, H - 16);
+      }
+    });
+
+    if (avgDt > 0) {
+      const ay = yOf(avgDt);
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.8;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      ctx.moveTo(padL, ay);
+      ctx.lineTo(W - padR, ay);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    return canvasToPngBase64(canvas);
+  }
+
+  function buildSelectedMpChartImages(rows, summary, monthlyRows) {
+    const ascRows = (rows || []).slice();
+    const achRows = ascRows.filter(r => r.hasAch);
+    return {
+      corrChart: renderCorrChartPng(ascRows),
+      attDonut: renderAttDonutPng(summary),
+      attTrend: renderLineSeriesPng({
+        title: 'Tren % Kehadiran Bulanan',
+        emptyText: 'Belum ada data absensi bulanan.',
+        labels: monthlyRows.map(m => m.ym),
+        yMax: 100,
+        yUnit: '%',
+        targetLine: 95,
+        series: [{
+          label: '% Hadir',
+          color: '#059669',
+          fill: '#059669',
+          data: monthlyRows.map(m => m.attPct)
+        }]
+      }),
+      outWosTrend: renderLineSeriesPng({
+        title: 'Tren Harian Output & WOS',
+        emptyText: 'Belum ada data output / WOS harian.',
+        labels: achRows.map(r => r.label),
+        series: [
+          { label: 'Output', color: '#2563eb', fill: '#2563eb', data: achRows.map(r => Number(r.out || 0)) },
+          { label: 'WOS', color: '#059669', data: achRows.map(r => Number(r.wos || 0)) }
+        ]
+      }),
+      dtBar: renderDowntimeBarPng(achRows)
+    };
+  }
+
+  function buildSelectedMpWorkbook(ExcelJS, payload, chartPngs) {
+    const raw = payload || {};
+    const mp = raw.mp || {};
+    const canonLine = raw.canonLine || mp.line || '-';
+    const startIso = raw.startIso || '';
+    const endIso = raw.endIso || '';
+    const rows = Array.isArray(raw.rows) ? raw.rows : [];
+    const summary = raw.summary || {};
+    const monthlyRows = Array.isArray(raw.monthlyRows) ? raw.monthlyRows : [];
+    const tenure = Object.assign({ formatted: '-', bucketLabel: '-', bucketKey: 'gt1y' }, raw.tenure || {});
+    const idInfo = Object.assign({ mpId: mp.mpId || mp.nik || '-', history: [] }, raw.idInfo || {});
+    const transfers = Array.isArray(raw.transfers) ? raw.transfers : [];
+    const targetCfg = Object.assign({ matrix: {} }, raw.targetCfg || {});
+    const effTgt = Object.assign({ baseOutput: 0, baseWos: 0, ratioPct: 100, effOutput: 0, effWos: 0 }, raw.effTgt || {});
+    const wb = new ExcelJS.Workbook();
+    wb.creator = 'Monitoring Produksi — Dossier Terpadu';
+    wb.created = new Date();
+
+    const thinBorder = {
+      top: { style: 'thin', color: { argb: 'FFD6DEE8' } },
+      left: { style: 'thin', color: { argb: 'FFD6DEE8' } },
+      bottom: { style: 'thin', color: { argb: 'FFD6DEE8' } },
+      right: { style: 'thin', color: { argb: 'FFD6DEE8' } }
+    };
+    const styleBox = (cell, opts) => {
+      const o = opts || {};
+      cell.border = thinBorder;
+      cell.font = o.font || { size: 10, color: { argb: 'FF0F172A' } };
+      if (o.fill) cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: o.fill } };
+      cell.alignment = o.alignment || { vertical: 'middle', horizontal: 'left', wrapText: true };
+      if (o.numFmt) cell.numFmt = o.numFmt;
+    };
+
+    /* ================= SHEET 1: PROFIL, KPI & GRAFIK ================= */
+    const ws1 = wb.addWorksheet('Profil, KPI & Grafik');
+    [22, 22, 16, 16, 16, 22, 22, 16, 16, 16].forEach((w, idx) => {
+      ws1.getColumn(idx + 1).width = w;
+    });
+
+    ws1.mergeCells('A1:J1');
+    const s1Title = ws1.getCell('A1');
+    s1Title.value = `DOSSIER TERPADU MANPOWER — ${mp.name} (${mp.nik})`;
+    s1Title.font = { bold: true, size: 14, color: { argb: 'FFFFFFFF' } };
+    s1Title.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+    s1Title.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    ws1.getRow(1).height = 28;
+
+    ws1.mergeCells('A2:J2');
+    const s1Sub = ws1.getCell('A2');
+    s1Sub.value = `Periode: ${C.formatDisplayDate(startIso)} s/d ${C.formatDisplayDate(endIso)} (${summary.totalDaysRange} hr kalender) · Line ${canonLine} · Section ${mp.section || '-'} · Diexport ${new Date().toLocaleString('id-ID')}`;
+    s1Sub.font = { italic: true, size: 10, color: { argb: 'FF475569' } };
+    s1Sub.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+    s1Sub.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    ws1.getRow(2).height = 20;
+
+    ws1.getRow(3).height = 8;
+
+    // Section A: Profile Header
+    ws1.mergeCells('A4:J4');
+    const secAHdr = ws1.getCell('A4');
+    secAHdr.value = 'A. IDENTITAS & PROFIL LENGKAP MANPOWER';
+    secAHdr.font = { bold: true, size: 11, color: { argb: 'FFFFFFFF' } };
+    secAHdr.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E40AF' } };
+    secAHdr.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    ws1.getRow(4).height = 22;
+
+    const nikHistText = (idInfo.history || []).length > 0
+      ? idInfo.history.map(h => `${h.oldNik} -> ${h.newNik} (${h.changeDate || '-'})`).join('; ')
+      : 'Belum ada perubahan NIK';
+    const transferBrief = transfers.length > 0
+      ? `${transfers.length} catatan (terakhir: ${transfers[transfers.length - 1].fromLine || '-'} -> ${transfers[transfers.length - 1].toLine || '-'})`
+      : 'Belum ada catatan mutasi';
+
+    const profilePairs = [
+      ['Nama Lengkap', mp.name || '-', 'NIK Aktif', mp.nik || '-'],
+      ['MP ID Entitas', idInfo.mpId || mp.mpId || mp.nik || '-', 'Kategori / Proses', String(mp.proses || mp.kategori || 'DIRECT').toUpperCase()],
+      ['Line Saat Ini', canonLine || '-', 'Section / Stasiun', mp.section || '-'],
+      ['Shift Kerja', mp.shift || '-', 'Tanggal Bergabung', mp.joinDate ? C.formatDisplayDate(mp.joinDate) : '-'],
+      ['Masa Kerja', `${tenure.formatted} (${tenure.bucketLabel})`, 'NIK Sebelumnya', mp.oldNik || (idInfo.history && idInfo.history[0] ? idInfo.history[0].oldNik : '-')],
+      ['Riwayat Perubahan NIK', nikHistText, 'Riwayat Mutasi Line', transferBrief]
+    ];
+
+    profilePairs.forEach((pair, idx) => {
+      const rNo = 5 + idx;
+      ws1.getRow(rNo).height = 20;
+      ws1.mergeCells(`B${rNo}:E${rNo}`);
+      ws1.mergeCells(`G${rNo}:J${rNo}`);
+      const cA = ws1.getCell(`A${rNo}`);
+      const cB = ws1.getCell(`B${rNo}`);
+      const cF = ws1.getCell(`F${rNo}`);
+      const cG = ws1.getCell(`G${rNo}`);
+      cA.value = pair[0];
+      cB.value = pair[1];
+      cF.value = pair[2];
+      cG.value = pair[3];
+      styleBox(cA, { font: { bold: true, size: 9.5, color: { argb: 'FF334155' } }, fill: 'FFF8FAFC' });
+      styleBox(cB, { font: { bold: idx === 0, size: 10, color: { argb: 'FF0F172A' } } });
+      styleBox(cF, { font: { bold: true, size: 9.5, color: { argb: 'FF334155' } }, fill: 'FFF8FAFC' });
+      styleBox(cG, { font: { bold: idx === 0, size: 10, color: { argb: 'FF0F172A' } } });
+    });
+
+    ws1.getRow(11).height = 8;
+
+    // Section B: Full KPI Summary
+    ws1.mergeCells('A12:J12');
+    const secBHdr = ws1.getCell('A12');
+    secBHdr.value = 'B. RINGKASAN KPI KEHADIRAN & PENCAPAIAN PRODUKSI';
+    secBHdr.font = { bold: true, size: 11, color: { argb: 'FFFFFFFF' } };
+    secBHdr.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F766E' } };
+    secBHdr.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    ws1.getRow(12).height = 22;
+
+    const kpiRows = [
+      ['% Kehadiran Efektif', `${summary.attPct}%`, 'Hari Hadir (H)', summary.hadir, 'Hari Tercatat', `${summary.attRecordedDays} / ${summary.totalDaysRange} hr`],
+      ['Sakit (S)', summary.sakit, 'Izin (I)', summary.izin, 'Cuti (C) / Alpha (A)', `${summary.cuti} C / ${summary.alpha} A`],
+      ['Hari OFF / Libur', `${summary.off} OFF / ${summary.libur} Libur`, 'Streak Hadir Berjalan', `${summary.currentStreakHadir} hari`, 'Streak Hadir Maksimum', `${summary.maxStreakHadir} hari`],
+      ['Total Output', summary.totalOut, 'Avg Output / Hr Hadir', summary.avgOutPerHadir, 'Hari Produksi Aktif', summary.achActiveDays],
+      ['Total WOS', summary.totalWos, 'Avg WOS / Hr Hadir', summary.avgWosPerHadir, 'Total Downtime (m)', `${summary.totalDt} m (avg ${summary.avgDtPerHadir}m)`],
+      ['Rata-rata % Target', summary.avgTargetPct !== null ? `${summary.avgTargetPct}%` : 'Belum ada Target', 'Indeks Konsistensi', `${summary.consistencyIdx}%`, 'Evaluasi (H/O/M)', `Hijau ${summary.greenDays} · Oranye ${summary.orangeDays} · Merah ${summary.redDays}`]
+    ];
+
+    kpiRows.forEach((rowArr, idx) => {
+      const rNo = 13 + idx;
+      ws1.getRow(rNo).height = 20;
+      ws1.mergeCells(`B${rNo}:C${rNo}`);
+      ws1.mergeCells(`E${rNo}:F${rNo}`);
+      ws1.mergeCells(`H${rNo}:J${rNo}`);
+      const cells = [
+        [ws1.getCell(`A${rNo}`), rowArr[0], true],
+        [ws1.getCell(`B${rNo}`), rowArr[1], false],
+        [ws1.getCell(`D${rNo}`), rowArr[2], true],
+        [ws1.getCell(`E${rNo}`), rowArr[3], false],
+        [ws1.getCell(`G${rNo}`), rowArr[4], true],
+        [ws1.getCell(`H${rNo}`), rowArr[5], false]
+      ];
+      cells.forEach(([cell, val, isLbl]) => {
+        cell.value = val;
+        if (isLbl) {
+          styleBox(cell, { font: { bold: true, size: 9.5, color: { argb: 'FF334155' } }, fill: 'FFF8FAFC' });
+        } else {
+          styleBox(cell, {
+            font: { bold: true, size: 10, color: { argb: 'FF0F172A' } },
+            alignment: { vertical: 'middle', horizontal: typeof val === 'number' ? 'right' : 'left' },
+            numFmt: typeof val === 'number' ? '#,##0' : undefined
+          });
+        }
+      });
+    });
+
+    ws1.getRow(19).height = 8;
+
+    // Section C: Target Config & Tenure Matrix
+    ws1.mergeCells('A20:J20');
+    const secCHdr = ws1.getCell('A20');
+    secCHdr.value = `C. KONFIGURASI TARGET PROSES & MATRIX MASA KERJA (${mp.section || '-'})`;
+    secCHdr.font = { bold: true, size: 11, color: { argb: 'FFFFFFFF' } };
+    secCHdr.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFB45309' } };
+    secCHdr.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    ws1.getRow(20).height = 22;
+
+    ws1.getRow(21).height = 20;
+    ws1.mergeCells('B21:C21');
+    ws1.mergeCells('E21:F21');
+    ws1.mergeCells('H21:J21');
+    ws1.getCell('A21').value = 'Target Dasar Section';
+    ws1.getCell('B21').value = `Output ${effTgt.baseOutput.toLocaleString()} / WOS ${effTgt.baseWos.toLocaleString()}`;
+    ws1.getCell('D21').value = 'Rasio Masa Kerja MP';
+    ws1.getCell('E21').value = `${effTgt.ratioPct}% (${tenure.bucketLabel})`;
+    ws1.getCell('G21').value = 'Target Efektif MP';
+    ws1.getCell('H21').value = `Output ${effTgt.effOutput.toLocaleString()} / WOS ${effTgt.effWos.toLocaleString()}`;
+    [['A21', true], ['B21', false], ['D21', true], ['E21', false], ['G21', true], ['H21', false]].forEach(([ref, isL]) => {
+      styleBox(ws1.getCell(ref), {
+        font: { bold: true, size: isL ? 9.5 : 10, color: { argb: isL ? 'FF334155' : 'FF0F172A' } },
+        fill: isL ? 'FFF8FAFC' : 'FFFEF3C7'
+      });
+    });
+
+    const secMat = (targetCfg.matrix && targetCfg.matrix[mp.section || '-']) || {};
+    const buckets = C.TENURE_BUCKETS || [];
+    const matHdrRow = ws1.getRow(22);
+    matHdrRow.height = 20;
+    ['Kategori Masa Kerja', ...buckets.map(b => b.label), 'Status Aktif MP', '', '', ''].forEach((val, idx) => {
+      if (idx > 9) return;
+      const cell = matHdrRow.getCell(idx + 1);
+      cell.value = val;
+      styleBox(cell, {
+        font: { bold: true, size: 9, color: { argb: 'FF0F172A' } },
+        fill: 'FFE2E8F0',
+        alignment: { vertical: 'middle', horizontal: idx === 0 ? 'left' : 'center' }
+      });
+    });
+    ws1.mergeCells('G22:J22');
+
+    const matPctRow = ws1.getRow(23);
+    matPctRow.height = 20;
+    ws1.mergeCells('G23:J23');
+    matPctRow.getCell(1).value = '% & Target Efektif (Out/WOS)';
+    styleBox(matPctRow.getCell(1), { font: { bold: true, size: 9, color: { argb: 'FF334155' } }, fill: 'FFF8FAFC' });
+    buckets.forEach((b, idx) => {
+      const pct = secMat[b.key] !== undefined ? Number(secMat[b.key]) : Number(b.defaultPct || 100);
+      const isCur = b.key === tenure.bucketKey;
+      const cell = matPctRow.getCell(2 + idx);
+      const oVal = Math.round(effTgt.baseOutput * (pct / 100));
+      const wVal = Math.round(effTgt.baseWos * (pct / 100));
+      cell.value = `${pct}% (${oVal}/${wVal})`;
+      styleBox(cell, {
+        font: { bold: isCur, size: 9, color: { argb: isCur ? 'FF15803D' : 'FF334155' } },
+        fill: isCur ? 'FFDCFCE7' : 'FFFFFFFF',
+        alignment: { vertical: 'middle', horizontal: 'center' }
+      });
+    });
+    matPctRow.getCell(7).value = `Bucket Aktif: ${tenure.bucketLabel} (${effTgt.ratioPct}%)`;
+    styleBox(matPctRow.getCell(7), { font: { bold: true, size: 9.5, color: { argb: 'FF15803D' } }, fill: 'FFDCFCE7', alignment: { vertical: 'middle', horizontal: 'center' } });
+
+    ws1.getRow(24).height = 10;
+
+    // Section D: Embedded High-Res Charts
+    ws1.mergeCells('A25:J25');
+    const secDHdr = ws1.getCell('A25');
+    secDHdr.value = 'D. GRAFIK ANALISA KORELASI, KEHADIRAN & PERFORMA PRODUKSI';
+    secDHdr.font = { bold: true, size: 11, color: { argb: 'FFFFFFFF' } };
+    secDHdr.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+    secDHdr.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    ws1.getRow(25).height = 22;
+
+    if (chartPngs && chartPngs.corrChart) {
+      const idCorr = wb.addImage({ base64: chartPngs.corrChart, extension: 'png' });
+      ws1.addImage(idCorr, {
+        tl: { col: 0, row: 26 },
+        ext: { width: 980, height: 336 }
+      });
+    }
+    if (chartPngs && chartPngs.attDonut) {
+      const idDonut = wb.addImage({ base64: chartPngs.attDonut, extension: 'png' });
+      ws1.addImage(idDonut, {
+        tl: { col: 0, row: 45 },
+        ext: { width: 480, height: 268 }
+      });
+    }
+    if (chartPngs && chartPngs.attTrend) {
+      const idTrend = wb.addImage({ base64: chartPngs.attTrend, extension: 'png' });
+      ws1.addImage(idTrend, {
+        tl: { col: 5, row: 45 },
+        ext: { width: 480, height: 268 }
+      });
+    }
+    if (chartPngs && chartPngs.outWosTrend) {
+      const idOut = wb.addImage({ base64: chartPngs.outWosTrend, extension: 'png' });
+      ws1.addImage(idOut, {
+        tl: { col: 0, row: 60 },
+        ext: { width: 480, height: 268 }
+      });
+    }
+    if (chartPngs && chartPngs.dtBar) {
+      const idDt = wb.addImage({ base64: chartPngs.dtBar, extension: 'png' });
+      ws1.addImage(idDt, {
+        tl: { col: 5, row: 60 },
+        ext: { width: 480, height: 268 }
+      });
+    }
+
+    /* ================= SHEET 2: LOG KRONOLOGIS HARIAN ================= */
+    const ws2 = wb.addWorksheet('Log Kronologis Harian', {
+      views: [{ state: 'frozen', xSplit: 0, ySplit: 3 }]
+    });
+    [14, 8, 13, 22, 13, 13, 14, 17, 17, 12, 12, 13, 22].forEach((w, idx) => {
+      ws2.getColumn(idx + 1).width = w;
+    });
+
+    ws2.mergeCells('A1:M1');
+    const s2Title = ws2.getCell('A1');
+    s2Title.value = `LOG KRONOLOGIS HARIAN — ${mp.name} (${mp.nik})`;
+    s2Title.font = { bold: true, size: 13, color: { argb: 'FFFFFFFF' } };
+    s2Title.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+    s2Title.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    ws2.getRow(1).height = 26;
+
+    ws2.mergeCells('A2:M2');
+    const s2Sub = ws2.getCell('A2');
+    s2Sub.value = `Line ${canonLine} · Section ${mp.section || '-'} · Shift ${mp.shift || '-'} · Periode ${startIso} s/d ${endIso} (${rows.length} hari tercatat)`;
+    s2Sub.font = { italic: true, size: 9.5, color: { argb: 'FF475569' } };
+    s2Sub.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+    s2Sub.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    ws2.getRow(2).height = 19;
+
+    const logHeaders = [
+      'Tanggal', 'Hari', 'Kode Absensi', 'Status Absensi',
+      'Output', 'WOS', 'Downtime (m)',
+      'Target Efektif Out', 'Target Efektif WOS',
+      '% Output', '% WOS', '% Gabungan', 'Evaluasi Target'
+    ];
+    const hdrRow2 = ws2.addRow(logHeaders);
+    hdrRow2.height = 24;
+    hdrRow2.eachCell((cell, col) => {
+      styleBox(cell, {
+        font: { bold: true, size: 9.5, color: { argb: 'FFFFFFFF' } },
+        fill: 'FF1E293B',
+        alignment: { vertical: 'middle', horizontal: col >= 5 && col <= 12 ? 'right' : 'center', wrapText: true }
+      });
+    });
+
+    const ascRows = (rows || []).slice();
+    ascRows.forEach((r) => {
+      const tierText = r.tier === 'green' ? 'Tercapai (>=91%)'
+        : (r.tier === 'orange' ? 'Mendekati (71-90%)'
+        : (r.tier === 'red' ? 'Di Bawah (<=70%)'
+        : (r.attStatus && r.attStatus !== 'H' ? 'Tidak Produksi' : '-')));
+      const exRow = ws2.addRow([
+        r.iso,
+        r.dayName,
+        r.attStatus || '-',
+        statusLabelText(r.attStatus),
+        r.hasAch ? Number(r.out || 0) : null,
+        r.hasAch ? Number(r.wos || 0) : null,
+        r.hasAch ? Number(r.dt || 0) : null,
+        r.effOutput > 0 ? r.effOutput : null,
+        r.effWos > 0 ? r.effWos : null,
+        r.outPct !== null && r.outPct !== undefined ? Number(r.outPct) : null,
+        r.wosPct !== null && r.wosPct !== undefined ? Number(r.wosPct) : null,
+        r.combinedPct !== null && r.combinedPct !== undefined ? Number(r.combinedPct) : null,
+        tierText
+      ]);
+      exRow.height = 19;
+      exRow.eachCell((cell, col) => {
+        const isNum = col >= 5 && col <= 9;
+        const isPct = col >= 10 && col <= 12;
+        const fontObj = { size: 9.5, color: { argb: 'FF0F172A' } };
+        if (col === 3 || col === 4) {
+          fontObj.bold = true;
+          if (r.attStatus === 'H') fontObj.color = { argb: 'FF15803D' };
+          else if (r.attStatus === 'A') fontObj.color = { argb: 'FFB91C1C' };
+          else if (r.attStatus === 'S') fontObj.color = { argb: 'FFB45309' };
+          else if (r.attStatus === 'I') fontObj.color = { argb: 'FF1D4ED8' };
+        } else if (col === 12 || col === 13) {
+          fontObj.bold = true;
+          if (r.tier === 'green') fontObj.color = { argb: 'FF15803D' };
+          else if (r.tier === 'orange') fontObj.color = { argb: 'FFC2410C' };
+          else if (r.tier === 'red') fontObj.color = { argb: 'FFB91C1C' };
+        }
+        styleBox(cell, {
+          font: fontObj,
+          alignment: { vertical: 'middle', horizontal: (isNum || isPct) ? 'right' : (col <= 3 ? 'center' : 'left') },
+          numFmt: isPct ? '0"%"' : (isNum ? '#,##0' : undefined)
+        });
+      });
+    });
+
+    const logTotRow = ws2.addRow([
+      'TOTAL / AVG',
+      `${ascRows.length} hr`,
+      `${summary.attPct}%`,
+      `${summary.hadir}H · ${summary.sakit}S · ${summary.izin}I · ${summary.cuti}C · ${summary.alpha}A`,
+      summary.totalOut,
+      summary.totalWos,
+      summary.totalDt,
+      effTgt.effOutput > 0 ? effTgt.effOutput : null,
+      effTgt.effWos > 0 ? effTgt.effWos : null,
+      null,
+      null,
+      summary.avgTargetPct !== null ? summary.avgTargetPct : null,
+      `Hijau ${summary.greenDays} / Oranye ${summary.orangeDays} / Merah ${summary.redDays}`
+    ]);
+    logTotRow.height = 23;
+    logTotRow.eachCell((cell, col) => {
+      styleBox(cell, {
+        font: { bold: true, size: 9.5, color: { argb: 'FF0F172A' } },
+        fill: 'FFE2E8F0',
+        alignment: { vertical: 'middle', horizontal: (col >= 5 && col <= 12) ? 'right' : (col <= 3 ? 'center' : 'left') },
+        numFmt: (col >= 10 && col <= 12) ? '0"%"' : ((col >= 5 && col <= 9) ? '#,##0' : undefined)
+      });
+    });
+
+    ws2.autoFilter = {
+      from: { row: 3, column: 1 },
+      to: { row: Math.max(3, 3 + ascRows.length), column: 13 }
+    };
+
+    /* ================= SHEET 3: REKAP BULANAN & RIWAYAT ================= */
+    const ws3 = wb.addWorksheet('Rekap Bulanan & Riwayat');
+    [14, 10, 10, 10, 10, 10, 12, 11, 15, 14, 15, 14, 13, 18].forEach((w, idx) => {
+      ws3.getColumn(idx + 1).width = w;
+    });
+
+    ws3.mergeCells('A1:N1');
+    const s3Title = ws3.getCell('A1');
+    s3Title.value = `REKAP BULANAN, RIWAYAT NIK & MUTASI — ${mp.name} (${mp.nik})`;
+    s3Title.font = { bold: true, size: 13, color: { argb: 'FFFFFFFF' } };
+    s3Title.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+    s3Title.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+    ws3.getRow(1).height = 26;
+
+    ws3.addRow([]);
+    const mTitle = ws3.addRow(['1. REKAP BULANAN KEHADIRAN & PRODUKSI']);
+    ws3.mergeCells(`A${mTitle.number}:N${mTitle.number}`);
+    mTitle.getCell(1).font = { bold: true, size: 11, color: { argb: 'FFFFFFFF' } };
+    mTitle.getCell(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E40AF' } };
+    mTitle.height = 22;
+
+    const mHead = ws3.addRow([
+      'Bulan', 'Hadir', 'Sakit', 'Izin', 'Cuti', 'Alpha', 'OFF/Libur',
+      '% Hadir', 'Total Output', 'Total WOS', 'Total DT (m)', 'Avg Out/Hr', 'Avg % Target', 'Hijau / Oranye / Merah'
+    ]);
+    mHead.height = 22;
+    mHead.eachCell((cell, col) => {
+      styleBox(cell, {
+        font: { bold: true, size: 9.5, color: { argb: 'FF0F172A' } },
+        fill: 'FFE2E8F0',
+        alignment: { vertical: 'middle', horizontal: col === 1 || col === 14 ? 'center' : 'right' }
+      });
+    });
+
+    if (monthlyRows.length === 0) {
+      const emptyM = ws3.addRow(['Belum ada rekap bulanan pada periode ini.']);
+      ws3.mergeCells(`A${emptyM.number}:N${emptyM.number}`);
+      styleBox(emptyM.getCell(1), { font: { italic: true, size: 9.5, color: { argb: 'FF64748B' } }, alignment: { vertical: 'middle', horizontal: 'center' } });
+    } else {
+      monthlyRows.forEach(m => {
+        const r = ws3.addRow([
+          m.ym, m.h, m.s, m.i, m.c, m.a, m.offLibur,
+          m.attPct, m.totalOut, m.totalWos, m.totalDt, m.avgOut,
+          m.avgTargetPct !== null ? m.avgTargetPct : null,
+          `${m.green} / ${m.orange} / ${m.red}`
+        ]);
+        r.height = 20;
+        r.eachCell((cell, col) => {
+          const isPct = col === 8 || col === 13;
+          styleBox(cell, {
+            font: { size: 9.5, bold: col === 1 || isPct, color: { argb: 'FF0F172A' } },
+            alignment: { vertical: 'middle', horizontal: col === 1 || col === 14 ? 'center' : 'right' },
+            numFmt: col === 8 ? '0.0"%"' : (col === 13 ? '0"%"' : (col >= 2 && col <= 12 ? '#,##0' : undefined))
+          });
+        });
+      });
+    }
+
+    ws3.addRow([]);
+    const nTitle = ws3.addRow(['2. RIWAYAT PERUBAHAN NIK']);
+    ws3.mergeCells(`A${nTitle.number}:H${nTitle.number}`);
+    nTitle.getCell(1).font = { bold: true, size: 11, color: { argb: 'FFFFFFFF' } };
+    nTitle.getCell(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F766E' } };
+    nTitle.height = 22;
+
+    const nHead = ws3.addRow(['No', 'MP ID', 'NIK Lama', 'NIK Baru', 'Tanggal Perubahan', 'Keterangan', '', '']);
+    ws3.mergeCells(`F${nHead.number}:H${nHead.number}`);
+    nHead.height = 20;
+    nHead.eachCell((cell, col) => {
+      if (col > 8) return;
+      styleBox(cell, {
+        font: { bold: true, size: 9.5, color: { argb: 'FF0F172A' } },
+        fill: 'FFE2E8F0',
+        alignment: { vertical: 'middle', horizontal: col === 1 ? 'center' : 'left' }
+      });
+    });
+
+    const nikHist = idInfo.history || [];
+    if (nikHist.length === 0) {
+      const er = ws3.addRow(['Belum ada perubahan NIK tercatat untuk MP ini.']);
+      ws3.mergeCells(`A${er.number}:H${er.number}`);
+      styleBox(er.getCell(1), { font: { italic: true, size: 9.5, color: { argb: 'FF64748B' } }, alignment: { vertical: 'middle', horizontal: 'center' } });
+    } else {
+      nikHist.forEach((h, i) => {
+        const r = ws3.addRow([i + 1, idInfo.mpId || mp.mpId || mp.nik, h.oldNik || '-', h.newNik || '-', h.changeDate || '-', h.reason || 'Perubahan / Perpanjangan Kontrak', '', '']);
+        ws3.mergeCells(`F${r.number}:H${r.number}`);
+        r.height = 20;
+        r.eachCell((cell, col) => {
+          if (col > 8) return;
+          styleBox(cell, {
+            font: { size: 9.5, color: { argb: 'FF0F172A' } },
+            alignment: { vertical: 'middle', horizontal: col === 1 ? 'center' : 'left' }
+          });
+        });
+      });
+    }
+
+    ws3.addRow([]);
+    const tTitle = ws3.addRow(['3. RIWAYAT MUTASI LINE & SECTION']);
+    ws3.mergeCells(`A${tTitle.number}:J${tTitle.number}`);
+    tTitle.getCell(1).font = { bold: true, size: 11, color: { argb: 'FFFFFFFF' } };
+    tTitle.getCell(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFB45309' } };
+    tTitle.height = 22;
+
+    const tHead = ws3.addRow(['No', 'Tanggal', 'Jenis Mutasi', 'Dari Line', 'Dari Section', 'Ke Line', 'Ke Section', 'Hari Dipindah (Abs / Ach)', '', '']);
+    ws3.mergeCells(`H${tHead.number}:J${tHead.number}`);
+    tHead.height = 20;
+    tHead.eachCell((cell, col) => {
+      if (col > 10) return;
+      styleBox(cell, {
+        font: { bold: true, size: 9.5, color: { argb: 'FF0F172A' } },
+        fill: 'FFE2E8F0',
+        alignment: { vertical: 'middle', horizontal: col === 1 ? 'center' : 'left' }
+      });
+    });
+
+    if (!transfers || transfers.length === 0) {
+      const er = ws3.addRow(['Belum ada riwayat mutasi Line / Section untuk MP ini.']);
+      ws3.mergeCells(`A${er.number}:J${er.number}`);
+      styleBox(er.getCell(1), { font: { italic: true, size: 9.5, color: { argb: 'FF64748B' } }, alignment: { vertical: 'middle', horizontal: 'center' } });
+    } else {
+      transfers.forEach((tr, i) => {
+        const dtStr = tr.timestamp ? C.formatDisplayDate(String(tr.timestamp).slice(0, 10)) : '-';
+        const movedInfo = `${Number(tr.movedAttendanceDays || 0)} Abs / ${Number(tr.movedAchievementDays || 0)} Ach`;
+        const r = ws3.addRow([
+          i + 1,
+          dtStr,
+          tr.transferType || tr.type || 'MUTASI',
+          tr.fromLine || tr.line || '-',
+          tr.fromSection || '-',
+          tr.toLine || '-',
+          tr.toSection || '-',
+          movedInfo, '', ''
+        ]);
+        ws3.mergeCells(`H${r.number}:J${r.number}`);
+        r.height = 20;
+        r.eachCell((cell, col) => {
+          if (col > 10) return;
+          styleBox(cell, {
+            font: { size: 9.5, color: { argb: 'FF0F172A' } },
+            alignment: { vertical: 'middle', horizontal: col === 1 ? 'center' : 'left' }
+          });
+        });
+      });
+    }
+
+    return wb;
+  }
+
+  async function exportSelectedMpExcel() {
     const mp = getSelectedMp();
     if (!mp) return C.showToast('Pilih MP terlebih dahulu.');
-    const startIso = document.getElementById('dtStartDate').value;
-    const endIso = document.getElementById('dtEndDate').value;
-    const { rows, summary } = C.buildUnifiedMpChronology(mp, mp.line, startIso, endIso);
-    const tenure = C.calculateTenure(mp.joinDate);
-    const idInfo = C.getIdentityInfo(mp);
+    const btn = document.getElementById('btnExportSelectedMp');
+    const lbl = btn ? btn.querySelector('span') : null;
+    const prevText = lbl ? lbl.textContent : 'Export MP';
+    if (btn) {
+      if (btn.disabled) return;
+      btn.disabled = true;
+      if (lbl) lbl.textContent = 'Menyiapkan...';
+    }
 
-    const histStr = (idInfo.history || []).map(h => `${h.oldNik} -> ${h.newNik} (${h.changeDate})`).join('; ') || '-';
+    try {
+      const startIso = document.getElementById('dtStartDate').value;
+      const endIso = document.getElementById('dtEndDate').value;
+      const canonLine = C.resolveMpCanonicalLine(mp) || mp.line;
 
-    let html = `
-      <table>
-        <tr><th>Nama MP</th><td>${C.escapeHtml(mp.name)}</td><th>NIK Aktif</th><td>${C.escapeHtml(mp.nik)}</td></tr>
-        <tr><th>Line / Section</th><td>${C.escapeHtml(mp.line)} / ${C.escapeHtml(mp.section)}</td><th>Shift</th><td>${C.escapeHtml(mp.shift)}</td></tr>
-        <tr><th>Join Date / Masa Kerja</th><td>${C.escapeHtml(mp.joinDate || '-')} (${C.escapeHtml(tenure.formatted)})</td><th>Riwayat NIK</th><td>${C.escapeHtml(histStr)}</td></tr>
-        <tr><th>Kehadiran</th><td>${summary.attPct}% (${summary.hadir}H / ${summary.sakit}S / ${summary.izin}I / ${summary.cuti}C / ${summary.alpha}A)</td><th>Rata-rata Output / WOS / % Target</th><td>${summary.avgOutPerHadir} / ${summary.avgWosPerHadir} / ${summary.avgTargetPct !== null ? summary.avgTargetPct + '%' : '-'}</td></tr>
-      </table>
-      <br>
-      <table>
-        <thead>
-          <tr><th>Tanggal</th><th>Hari</th><th>Status Absensi</th><th>Output</th><th>WOS</th><th>Downtime (m)</th><th>Target Efektif Out</th><th>Target Efektif WOS</th><th>% Pencapaian</th></tr>
-        </thead>
-        <tbody>
-          ${rows.map(r => `
-            <tr>
-              <td>${C.escapeHtml(r.iso)}</td>
-              <td>${C.escapeHtml(r.dayName)}</td>
-              <td>${C.escapeHtml(statusLabelText(r.attStatus))}</td>
-              <td>${r.hasAch ? r.out : ''}</td>
-              <td>${r.hasAch ? r.wos : ''}</td>
-              <td>${r.hasAch ? r.dt : ''}</td>
-              <td>${r.effOutput || ''}</td>
-              <td>${r.effWos || ''}</td>
-              <td>${r.combinedPct !== null ? r.combinedPct + '%' : ''}</td>
-            </tr>
-          `).join('')}
-        </tbody>
-      </table>
-    `;
+      // Ensure full date range is synced from Supabase before building Excel
+      if (canonLine) {
+        await pullLineRangeDataFromGsheets(canonLine, startIso, endIso, false).catch(() => null);
+      }
 
-    C.exportHtmlTableToExcel(
-      `Dossier Terpadu — ${mp.name} (${mp.nik}) [${startIso} s/d ${endIso}]`,
-      html,
-      `Dossier_Terpadu_${mp.nik}_${startIso}_${endIso}.xls`
-    );
+      const ExcelJS = await ensureExcelJs();
+      const { rows, summary } = C.buildUnifiedMpChronology(mp, canonLine, startIso, endIso);
+      const tenure = C.calculateTenure(mp.joinDate);
+      const idInfo = C.getIdentityInfo(mp);
+      const transfers = C.getMpTransfers(mp);
+      const targetCfg = C.loadLineTargetConfig(canonLine);
+      const effTgt = C.computeEffectiveTargetForMp(canonLine, mp);
+      const monthlyRows = computeMonthlySummaryRows(rows);
+      const chartPngs = buildSelectedMpChartImages(rows, summary, monthlyRows);
+
+      const wb = buildSelectedMpWorkbook(ExcelJS, {
+        mp, canonLine, startIso, endIso, rows, summary, monthlyRows,
+        tenure, idInfo, transfers, targetCfg, effTgt
+      }, chartPngs);
+
+      const buf = await wb.xlsx.writeBuffer();
+      const blob = new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+      const url = URL.createObjectURL(blob);
+      const safeName = String(mp.name || 'MP').replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `Dossier_Terpadu_${mp.nik}_${safeName}_${startIso}_${endIso}.xlsx`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      C.showToast(`Export Dossier lengkap + grafik (${mp.name}) berhasil diunduh (.xlsx).`);
+    } catch (err) {
+      C.showToast((err && err.message) || 'Gagal mengexport Dossier MP.');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        if (lbl) lbl.textContent = prevText;
+      }
+    }
   }
 
   function exportAllSummaryExcel() {
@@ -1469,8 +2620,8 @@
         document.getElementById('dtShiftFilter').value = 'ALL';
         const searchEl = document.getElementById('dtMpSearch');
         if (searchEl) searchEl.value = '';
-        populateSections();
-        renderDirectoryList();
+        populateSectionDropdown();
+        renderDirectory();
         renderDetailPanel();
       });
     }
@@ -1552,6 +2703,11 @@
     }
     pullMasterFromGsheets(false);
   }
+
+  window.__DossierTerpaduExport = {
+    computeMonthlySummaryRows,
+    buildSelectedMpWorkbook
+  };
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', init);
