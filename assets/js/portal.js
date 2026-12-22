@@ -93,7 +93,10 @@
   const launcherSearch = document.getElementById('launcherSearch');
   const btnPortalSyncGsheets = document.getElementById('btnPortalSyncGsheets');
   const portalSyncLabel = document.getElementById('portalSyncLabel');
+  const btnPortalBackupFirebase = document.getElementById('btnPortalBackupFirebase');
+  const portalBackupFbLabel = document.getElementById('portalBackupFbLabel');
   let portalSyncBusy = false;
+  let portalBackupFbBusy = false;
   let portalSyncProgress = { pct: 0, label: 'Memuat daftar Manpower & data Line...' };
 
   const LM_DAY_NAMES = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
@@ -605,6 +608,9 @@
       )
     );
     btnPortalSyncGsheets.classList.toggle('hidden', hideForRestricted);
+    if (btnPortalBackupFirebase) {
+      btnPortalBackupFirebase.classList.toggle('hidden', hideForRestricted);
+    }
   }
 
   function renderSidebar() {
@@ -798,7 +804,7 @@
     }
   }
 
-  async function runPortalFullGsheetsSync(reloadFrame) {
+  async function runPortalFullGsheetsSync(reloadFrame, forceCloud = false) {
     const C = window.MonitoringCommon;
     if (!C || typeof C.syncAllLinesFromGsheets !== 'function' || portalSyncBusy) return;
     portalSyncBusy = true;
@@ -830,7 +836,7 @@
           }
           renderLineMonitoring(launcherSearch ? launcherSearch.value : '');
         }
-      });
+      }, { force: Boolean(forceCloud) });
       portalSyncProgress = { pct: 100, label: 'Selesai' };
       if (portalSyncLabel) {
         portalSyncLabel.textContent = `Tersinkron (${res.masterCount} MP)`;
@@ -862,7 +868,49 @@
   });
 
   if (btnPortalSyncGsheets) {
-    btnPortalSyncGsheets.addEventListener('click', () => runPortalFullGsheetsSync(true));
+    btnPortalSyncGsheets.addEventListener('click', () => runPortalFullGsheetsSync(true, true));
+  }
+
+  async function runPortalFirebaseBackup() {
+    const fb = window.FirebaseBucketSync;
+    if (!fb || typeof fb.backupFullDatasetFromBestSource !== 'function' || portalBackupFbBusy) return;
+    portalBackupFbBusy = true;
+    if (btnPortalBackupFirebase) btnPortalBackupFirebase.disabled = true;
+    if (portalBackupFbLabel) portalBackupFbLabel.textContent = 'Menyiapkan Backup...';
+    try {
+      const res = await fb.backupFullDatasetFromBestSource({
+        months: [
+          { year: 2026, month: 11 },
+          { year: 2026, month: 12 }
+        ],
+        onProgress: (p) => {
+          if (!portalBackupFbLabel || !p) return;
+          if (p.phase === 'master') {
+            portalBackupFbLabel.textContent = 'Backup Master MP...';
+          } else if (p.phase === 'line') {
+            portalBackupFbLabel.textContent = `Backup ${p.step}/${p.totalSteps} (${p.line})...`;
+          }
+        }
+      });
+      if (portalBackupFbLabel) {
+        portalBackupFbLabel.textContent = `Backup OK (${res.masterCount || 0} MP)`;
+      }
+      setTimeout(() => {
+        if (portalBackupFbLabel && !portalBackupFbBusy) portalBackupFbLabel.textContent = 'Backup Firebase';
+      }, 4500);
+    } catch (_err) {
+      if (portalBackupFbLabel) portalBackupFbLabel.textContent = 'Backup Gagal — Coba Lagi';
+      setTimeout(() => {
+        if (portalBackupFbLabel && !portalBackupFbBusy) portalBackupFbLabel.textContent = 'Backup Firebase';
+      }, 4500);
+    } finally {
+      portalBackupFbBusy = false;
+      if (btnPortalBackupFirebase) btnPortalBackupFirebase.disabled = false;
+    }
+  }
+
+  if (btnPortalBackupFirebase) {
+    btnPortalBackupFirebase.addEventListener('click', runPortalFirebaseBackup);
   }
 
   if (lmCheckDateInput) {
@@ -883,7 +931,7 @@
   }
 
   if (btnLmRefresh) {
-    btnLmRefresh.addEventListener('click', () => runPortalFullGsheetsSync(false));
+    btnLmRefresh.addEventListener('click', () => runPortalFullGsheetsSync(false, true));
   }
 
   if (btnSidebarHomeMonitoring) {
@@ -934,11 +982,11 @@
       }
     }, {
       mode: 'master',
-      intervalMs: 180000,
+      intervalMs: 900000,
       forceCloudPoll: true
     });
   }
   if (window.MonitoringCommon && !window.MonitoringCommon.getActiveGsheetMonth()) {
-    runPortalFullGsheetsSync(false);
+    runPortalFullGsheetsSync(false, false);
   }
 })();

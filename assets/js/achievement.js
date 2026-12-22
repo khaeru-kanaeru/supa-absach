@@ -1946,9 +1946,10 @@
     C.replaceAttendanceStoreFromGsheets(ACTIVE_LINE, y, m, parsed || {});
   }
 
-  function syncGatekeeperAttendanceMonth(y, m) {
+  function syncGatekeeperAttendanceMonth(y, m, options) {
     const mk = getMonthKey(y, m);
-    return C.gsheetGet('abs', { action: 'getAttendance', year: y, month: m, line: ACTIVE_LINE }, C.DEFAULT_GSHEET_ABS_URL)
+    const force = Boolean(options && options.force);
+    return C.gsheetGet('abs', { action: 'getAttendance', year: y, month: m, line: ACTIVE_LINE }, C.DEFAULT_GSHEET_ABS_URL, { force })
       .then(attRes => {
         const parsed = C.parseAttendanceResponse(attRes, y, m);
         syncedAttMonths.add(mk);
@@ -1978,6 +1979,7 @@
     if (!showFeedback && _initialSyncInFlight) {
       return _initialSyncInFlight;
     }
+    const forceSync = Boolean(showFeedback);
     const syncBtn = document.getElementById('btnForceRefreshLine') || document.getElementById('btnSyncGsheets');
     const hasCachedMaster = Array.isArray(masterManpowerPool) && masterManpowerPool.length > 0;
 
@@ -1985,28 +1987,28 @@
     beginLoadStage(hasCachedMaster ? 'data' : 'master', hasCachedMaster ? 52 : 25);
 
     const flushTask = (typeof C.flushPendingSyncQueue === 'function')
-      ? C.flushPendingSyncQueue({ force: true, silent: true }).catch(() => null)
+      ? C.flushPendingSyncQueue({ force: forceSync, silent: true }).catch(() => null)
       : Promise.resolve(null);
 
     const runMonthSync = () => {
       // Single lightweight fetch for active month; max 1 fallback to latest active month if empty
-      return fetchAchievementsFromGoogleSheets(currentYear, currentMonth, false, true).then(() => {
+      return fetchAchievementsFromGoogleSheets(currentYear, currentMonth, false, true, { force: forceSync }).then(() => {
         const activeMk = getMonthKey(currentYear, currentMonth);
-        if (syncedAttMonths.has(activeMk)) {
+        if (!forceSync && syncedAttMonths.has(activeMk)) {
           return null;
         }
         setLoadStage('att_gate', 82);
         return Promise.race([
-          syncGatekeeperAttendanceMonth(currentYear, currentMonth),
+          syncGatekeeperAttendanceMonth(currentYear, currentMonth, { force: forceSync }),
           new Promise((resolve) => setTimeout(() => resolve(null), 18000))
         ]);
       });
     };
 
     const runSync = flushTask.then(() => {
-      const masterTask = (!showFeedback && hasCachedMaster)
+      const masterTask = (!forceSync && hasCachedMaster)
         ? Promise.resolve(masterManpowerPool)
-        : C.fetchMasterManpowerFromGsheets({ forceGsheet: Boolean(showFeedback) });
+        : C.fetchMasterManpowerFromGsheets({ forceGsheet: forceSync, force: forceSync });
 
       return masterTask
         .then(pulled => {
@@ -2048,10 +2050,11 @@
     return runSync;
   }
 
-  function fetchAchievementsFromGoogleSheets(y, m, silent, autoDetectActiveMonth) {
+  function fetchAchievementsFromGoogleSheets(y, m, silent, autoDetectActiveMonth, options) {
+    const force = Boolean(options && options.force);
     beginLoadStage('data', 58);
     let fetchSucceeded = false;
-    return C.gsheetGet('ach', { action: 'getAchievements', year: y, month: m, line: ACTIVE_LINE }, SCRIPT_URL)
+    return C.gsheetGet('ach', { action: 'getAchievements', year: y, month: m, line: ACTIVE_LINE }, SCRIPT_URL, { force })
       .then(res => {
         fetchSucceeded = true;
         const result = C.parseAchievementResponse(res, y, m);
@@ -2082,8 +2085,8 @@
           return result;
         }
 
-        // If requested month is empty on initial load, perform at most ONE fallback to latest active month in Supabase
-        if (autoDetectActiveMonth) {
+        // If requested month is empty on initial load, perform at most ONE fallback to latest active month (skip when quota-restricted)
+        if (autoDetectActiveMonth && !(res && res.quotaRestricted)) {
           setLoadStage('fallback', 76);
           const applyDiscovered = (discoveredY, discoveredM, achData, hasAttEntries) => {
             const prevLabel = `${C.MONTH_LABELS[m - 1]} ${y}`;
@@ -2136,15 +2139,18 @@
             return achData;
           };
 
-          return C.gsheetGet('ach', { action: 'getAchievements', line: ACTIVE_LINE }, SCRIPT_URL)
-            .then(r => C.parseAchievementResponse(r))
-            .catch(() => ({ parsed: { OUTPUT: {}, WOS: {}, DOWNTIME: {} }, activeNiks: [], totalEntries: 0, year: null, month: null }))
-            .then(achFb => {
+          return C.gsheetGet('ach', { action: 'getAchievements', line: ACTIVE_LINE }, SCRIPT_URL, { force })
+            .then(r => ({ raw: r, parsed: C.parseAchievementResponse(r) }))
+            .catch(() => ({ raw: null, parsed: { parsed: { OUTPUT: {}, WOS: {}, DOWNTIME: {} }, activeNiks: [], totalEntries: 0, year: null, month: null } }))
+            .then(({ raw: achRaw, parsed: achFb }) => {
               if (achFb.totalEntries > 0 && achFb.year && achFb.month) {
                 return applyDiscovered(achFb.year, achFb.month, achFb, false);
               }
+              if (achRaw && achRaw.quotaRestricted) {
+                return result;
+              }
               // Only if achievements table has no active month for this line, check latest attendance month once
-              return C.gsheetGet('abs', { action: 'getAttendance', line: ACTIVE_LINE }, C.DEFAULT_GSHEET_ABS_URL)
+              return C.gsheetGet('abs', { action: 'getAttendance', line: ACTIVE_LINE }, C.DEFAULT_GSHEET_ABS_URL, { force })
                 .then(r => C.parseAttendanceResponse(r))
                 .catch(() => ({ parsed: {}, activeNiks: [], totalEntries: 0, year: null, month: null }))
                 .then(absFb => {
@@ -2185,8 +2191,9 @@
         return result;
       })
       .catch(err => {
+        console.error(`[Achievement] Gagal mengambil data ${ACTIVE_LINE} ${y}-${C.pad2(m)}:`, err);
         if (err && (err.htmlError || (!silent && err.message))) {
-          C.showToast(err.message);
+          C.showToast(err.message, { level: 'error', error: err });
         }
       })
       .finally(() => {

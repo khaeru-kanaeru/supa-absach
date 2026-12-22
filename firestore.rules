@@ -16,7 +16,7 @@ service cloud.firestore {
     }
 
     function isValidId(id) {
-      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
     function isValidLineId(lineId) {
@@ -32,16 +32,77 @@ service cloud.firestore {
       ];
     }
 
+    function isValidLineName(lineName) {
+      return lineName is string && lineName.size() >= 2 && lineName.size() <= 32 && lineName in [
+        'ACCESSORIES',
+        'CAT',
+        'CRIMPING',
+        'CUTTING',
+        'JOINTING',
+        'MVVS',
+        'SMV',
+        'WIRE COLLECT'
+      ];
+    }
+
     function expectedLineNameForId(lineId) {
       return lineId == 'WIRE_COLLECT' ? 'WIRE COLLECT' : lineId;
+    }
+
+    function isValidYmId(ymId) {
+      return ymId is string
+        && ymId.size() == 7
+        && ymId.matches('^20[2-9][0-9]_(0[1-9]|1[0-2])$');
+    }
+
+    function isValidLineMonthBucketId(bucketId) {
+      return isValidId(bucketId)
+        && bucketId.size() <= 40
+        && bucketId.matches('^(ACCESSORIES|CAT|CRIMPING|CUTTING|JOINTING|MVVS|SMV|WIRE_COLLECT)_20[2-9][0-9]_(0[1-9]|1[0-2])$');
+    }
+
+    function expectedLinePrefix(lineName) {
+      return lineName == 'WIRE COLLECT' ? 'WIRE_COLLECT' : lineName;
+    }
+
+    function twoDigitMonth(m) {
+      return m < 10 ? ('0' + string(m)) : string(m);
+    }
+
+    function matchesLineMonthBucketId(bucketId, lineName, year, month) {
+      return isValidLineName(lineName)
+        && year is int
+        && year >= 2020
+        && year <= 2099
+        && month is int
+        && month >= 1
+        && month <= 12
+        && bucketId == (expectedLinePrefix(lineName) + '_' + string(year) + '_' + twoDigitMonth(month));
+    }
+
+    function matchesYmId(ymId, year, month) {
+      return year is int
+        && year >= 2020
+        && year <= 2099
+        && month is int
+        && month >= 1
+        && month <= 12
+        && ymId == (string(year) + '_' + twoDigitMonth(month));
+    }
+
+    function isValidMetaStrings(data) {
+      return data.source is string
+        && data.source.size() >= 1
+        && data.source.size() <= 40
+        && data.updatedBy is string
+        && data.updatedBy.size() >= 1
+        && data.updatedBy.size() <= 80;
     }
 
     function isValidLineTarget(data, lineId) {
       return data.keys().hasAll(['line', 'main', 'matrix', 'updatedAt', 'version'])
         && data.keys().hasOnly(['line', 'main', 'matrix', 'updatedAt', 'updatedBy', 'version'])
-        && data.line is string
-        && data.line.size() >= 2
-        && data.line.size() <= 32
+        && isValidLineName(data.line)
         && data.line == expectedLineNameForId(lineId)
         && data.main is map
         && data.main.size() <= 100
@@ -53,24 +114,251 @@ service cloud.firestore {
         && (!data.keys().hasAny(['updatedBy']) || (data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 80));
     }
 
+    function isValidManifest(data) {
+      return data.keys().hasAll([
+          'schemaVersion', 'masterVersion', 'targetsVersion', 'logsVersion',
+          'bucketVersions', 'activeYm', 'lastSource', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'schemaVersion', 'masterVersion', 'targetsVersion', 'logsVersion',
+          'bucketVersions', 'activeYm', 'lastSource', 'updatedAt', 'updatedBy'
+        ])
+        && data.schemaVersion == 1
+        && data.masterVersion is number && data.masterVersion >= 0
+        && data.targetsVersion is number && data.targetsVersion >= 0
+        && data.logsVersion is number && data.logsVersion >= 0
+        && data.bucketVersions is map && data.bucketVersions.size() <= 400
+        && data.activeYm is map && data.activeYm.size() <= 16
+        && data.lastSource is string && data.lastSource.size() >= 1 && data.lastSource.size() <= 40
+        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 80
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMasterBucket(data) {
+      return data.keys().hasAll([
+          'schemaVersion', 'version', 'count', 'records', 'nikHistory',
+          'source', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'schemaVersion', 'version', 'count', 'records', 'nikHistory',
+          'source', 'updatedAt', 'updatedBy'
+        ])
+        && data.schemaVersion == 1
+        && data.version is number && data.version >= 1
+        && data.count is number && data.count >= 0 && data.count <= 3000
+        && data.records is map && data.records.size() <= 3000
+        && data.nikHistory is map && data.nikHistory.size() <= 1000
+        && isValidMetaStrings(data)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTargetsBucket(data) {
+      return data.keys().hasAll(['schemaVersion', 'version', 'lines', 'source', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['schemaVersion', 'version', 'lines', 'source', 'updatedAt', 'updatedBy'])
+        && data.schemaVersion == 1
+        && data.version is number && data.version >= 1
+        && data.lines is map && data.lines.size() <= 16
+        && isValidMetaStrings(data)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLogsBucket(data) {
+      return data.keys().hasAll(['schemaVersion', 'version', 'exclusions', 'orphanAlerts', 'source', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['schemaVersion', 'version', 'exclusions', 'orphanAlerts', 'source', 'updatedAt', 'updatedBy'])
+        && data.schemaVersion == 1
+        && data.version is number && data.version >= 1
+        && data.exclusions is map && data.exclusions.size() <= 1500
+        && data.orphanAlerts is map && data.orphanAlerts.size() <= 500
+        && isValidMetaStrings(data)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAttendanceBucket(data, bucketId) {
+      return data.keys().hasAll(['line', 'year', 'month', 'version', 'entryCount', 'data', 'source', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['line', 'year', 'month', 'version', 'entryCount', 'data', 'source', 'updatedAt', 'updatedBy'])
+        && matchesLineMonthBucketId(bucketId, data.line, data.year, data.month)
+        && data.version is number && data.version >= 1
+        && data.entryCount is number && data.entryCount >= 0 && data.entryCount <= 60000
+        && data.data is map && data.data.size() <= 2000
+        && isValidMetaStrings(data)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAchievementBucket(data, bucketId) {
+      return data.keys().hasAll([
+          'line', 'year', 'month', 'version', 'entryCount',
+          'OUTPUT', 'WOS', 'DOWNTIME', 'STATUS', 'source', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'line', 'year', 'month', 'version', 'entryCount',
+          'OUTPUT', 'WOS', 'DOWNTIME', 'STATUS', 'WC_PP_META', 'source', 'updatedAt', 'updatedBy'
+        ])
+        && matchesLineMonthBucketId(bucketId, data.line, data.year, data.month)
+        && data.version is number && data.version >= 1
+        && data.entryCount is number && data.entryCount >= 0 && data.entryCount <= 120000
+        && data.OUTPUT is map && data.OUTPUT.size() <= 2000
+        && data.WOS is map && data.WOS.size() <= 2000
+        && data.DOWNTIME is map && data.DOWNTIME.size() <= 2000
+        && data.STATUS is map && data.STATUS.size() <= 2000
+        && (!data.keys().hasAny(['WC_PP_META']) || (data.WC_PP_META is map && data.WC_PP_META.size() <= 10))
+        && isValidMetaStrings(data)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMonthBundleBucket(data, ymId) {
+      return data.keys().hasAll(['year', 'month', 'version', 'attendance', 'achievements', 'source', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['year', 'month', 'version', 'attendance', 'achievements', 'source', 'updatedAt', 'updatedBy'])
+        && matchesYmId(ymId, data.year, data.month)
+        && data.version is number && data.version >= 1
+        && data.attendance is map && data.attendance.size() <= 16
+        && data.achievements is map && data.achievements.size() <= 16
+        && isValidMetaStrings(data)
+        && data.updatedAt is timestamp;
+    }
+
     // Startup connectivity check document
     match /test/{docId} {
       allow get: if isValidId(docId) && docId == 'connection';
       allow list, write: if false;
     }
 
-    // Shared Line Target configuration across all devices
+    // Existing shared Line Target configuration (kept intact for compatibility)
     match /line_targets/{lineId} {
       allow get: if isValidLineId(lineId);
       allow list: if false;
       allow create: if isValidLineId(lineId)
         && isValidLineTarget(incoming(), lineId)
         && incoming().updatedAt == request.time;
-      allow update: if isValidLineId(lineId)
-        && isValidLineTarget(incoming(), lineId)
+      allow update: if isValidLineTarget(incoming(), lineId)
+        && isValidLineId(lineId)
         && incoming().updatedAt == request.time
         && incoming().line == existing().line
         && incoming().diff(existing()).affectedKeys().hasOnly(['main', 'matrix', 'updatedAt', 'updatedBy', 'version']);
+      allow delete: if false;
+    }
+
+    // 1-Read Manifest: checks versions of all buckets before reading anything else
+    match /meta/{docId} {
+      allow get: if isValidId(docId) && docId == 'manifest';
+      allow list: if false;
+      allow create: if isValidId(docId) && docId == 'manifest'
+        && isValidManifest(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isValidManifest(incoming())
+        && isValidId(docId) && docId == 'manifest'
+        && incoming().updatedAt == request.time
+        && incoming().schemaVersion == existing().schemaVersion
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'masterVersion', 'targetsVersion', 'logsVersion', 'bucketVersions',
+          'activeYm', 'lastSource', 'updatedAt', 'updatedBy'
+        ]);
+      allow delete: if false;
+    }
+
+    // Single-doc Master MP bucket (1 read for all 428+ employees)
+    match /buckets_master/{docId} {
+      allow get: if isValidId(docId) && docId == 'current';
+      allow list: if false;
+      allow create: if isValidId(docId) && docId == 'current'
+        && isValidMasterBucket(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isValidMasterBucket(incoming())
+        && isValidId(docId) && docId == 'current'
+        && incoming().updatedAt == request.time
+        && incoming().schemaVersion == existing().schemaVersion
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'version', 'count', 'records', 'nikHistory', 'source', 'updatedAt', 'updatedBy'
+        ]);
+      allow delete: if false;
+    }
+
+    // Single-doc Targets bucket (1 read for all 8 lines)
+    match /buckets_targets/{docId} {
+      allow get: if isValidId(docId) && docId == 'all';
+      allow list: if false;
+      allow create: if isValidId(docId) && docId == 'all'
+        && isValidTargetsBucket(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isValidTargetsBucket(incoming())
+        && isValidId(docId) && docId == 'all'
+        && incoming().updatedAt == request.time
+        && incoming().schemaVersion == existing().schemaVersion
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'version', 'lines', 'source', 'updatedAt', 'updatedBy'
+        ]);
+      allow delete: if false;
+    }
+
+    // Single-doc Exclusions & Orphan Alerts bucket (1 read)
+    match /buckets_logs/{docId} {
+      allow get: if isValidId(docId) && docId == 'current';
+      allow list: if false;
+      allow create: if isValidId(docId) && docId == 'current'
+        && isValidLogsBucket(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isValidLogsBucket(incoming())
+        && isValidId(docId) && docId == 'current'
+        && incoming().updatedAt == request.time
+        && incoming().schemaVersion == existing().schemaVersion
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'version', 'exclusions', 'orphanAlerts', 'source', 'updatedAt', 'updatedBy'
+        ]);
+      allow delete: if false;
+    }
+
+    // Single-doc Attendance bucket per line per month (1 read per line-month)
+    match /buckets_attendance/{bucketId} {
+      allow get: if isValidLineMonthBucketId(bucketId);
+      allow list: if false;
+      allow create: if isValidLineMonthBucketId(bucketId)
+        && isValidAttendanceBucket(incoming(), bucketId)
+        && incoming().updatedAt == request.time;
+      allow update: if isValidAttendanceBucket(incoming(), bucketId)
+        && isValidLineMonthBucketId(bucketId)
+        && incoming().updatedAt == request.time
+        && incoming().line == existing().line
+        && incoming().year == existing().year
+        && incoming().month == existing().month
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'version', 'entryCount', 'data', 'source', 'updatedAt', 'updatedBy'
+        ]);
+      allow delete: if false;
+    }
+
+    // Single-doc Achievement bucket per line per month (1 read per line-month)
+    match /buckets_achievements/{bucketId} {
+      allow get: if isValidLineMonthBucketId(bucketId);
+      allow list: if false;
+      allow create: if isValidLineMonthBucketId(bucketId)
+        && isValidAchievementBucket(incoming(), bucketId)
+        && incoming().updatedAt == request.time;
+      allow update: if isValidAchievementBucket(incoming(), bucketId)
+        && isValidLineMonthBucketId(bucketId)
+        && incoming().updatedAt == request.time
+        && incoming().line == existing().line
+        && incoming().year == existing().year
+        && incoming().month == existing().month
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'version', 'entryCount', 'OUTPUT', 'WOS', 'DOWNTIME', 'STATUS', 'WC_PP_META', 'source', 'updatedAt', 'updatedBy'
+        ]);
+      allow delete: if false;
+    }
+
+    // Single-doc All-8-Lines Month Bundle bucket (1 read for Portal / Resume ALL view)
+    match /buckets_month_bundle/{ymId} {
+      allow get: if isValidYmId(ymId);
+      allow list: if false;
+      allow create: if isValidYmId(ymId)
+        && isValidMonthBundleBucket(incoming(), ymId)
+        && incoming().updatedAt == request.time;
+      allow update: if isValidMonthBundleBucket(incoming(), ymId)
+        && isValidYmId(ymId)
+        && incoming().updatedAt == request.time
+        && incoming().year == existing().year
+        && incoming().month == existing().month
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'version', 'attendance', 'achievements', 'source', 'updatedAt', 'updatedBy'
+        ]);
       allow delete: if false;
     }
   }

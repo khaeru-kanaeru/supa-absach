@@ -162,8 +162,266 @@ function fetchWithTimeout(input, init, timeoutMs = 20000) {
   });
 }
 
-let _preferServerReadProxyUntil = 0;
+const MANPOWER_SELECT_COLS = 'nik,mp_id,name,line,section,shift,proses,join_date,old_nik,nik_change_date,explicit_line';
+const LINE_TARGET_SELECT_COLS = 'line,section,target_output,target_wos,pct_lt1m,pct_1_3m,pct_4_6m,pct_6_12m,pct_gt1y,version,updated_at,updated_by';
+const QUOTA_COOLDOWN_KEY = '__sb_quota_cooldown_v1';
+const QUOTA_COOLDOWN_MS = 10 * 60 * 1000;
+const CACHE_TTL_STATIC_MS = 10 * 60 * 1000;
+const CACHE_TTL_ACTIVE_MONTH_MS = 5 * 60 * 1000;
+const CACHE_TTL_HISTORY_MONTH_MS = 60 * 60 * 1000;
+const SB_CACHE_KEYS = {
+  manpower: '__sb_cache_manpower_v1',
+  targets: '__sb_cache_targets_v1',
+  exclusions: '__sb_cache_exclusions_v1',
+  orphanAlerts: '__sb_cache_orphan_alerts_v1',
+  latestYm: '__sb_cache_latest_ym_v1',
+  ymFresh: '__sb_cache_ym_fresh_v1'
+};
+
+let _preferServerReadProxyUntil = Date.now() + 10 * 60 * 1000;
 let _serverReadProxyUnavailableUntil = 0;
+let _memoryQuotaCooldownUntil = 0;
+const _memoryReadCache = new Map();
+
+const PRIMARY_DATA_SOURCE = 'firebase';
+
+function getFbBucketSync() {
+  if (typeof window !== 'undefined' && window.FirebaseBucketSync) {
+    return window.FirebaseBucketSync;
+  }
+  return null;
+}
+
+function isFirebasePrimary() {
+  return PRIMARY_DATA_SOURCE === 'firebase' && Boolean(getFbBucketSync());
+}
+
+function isQuotaError(errOrRes) {
+  if (!errOrRes) return false;
+  if (errOrRes.isQuotaError || errOrRes.quotaRestricted) return true;
+  const status = Number(errOrRes.status || errOrRes.statusCode || 0);
+  if (status === 402) return true;
+  const msg = String(
+    (typeof errOrRes === 'string' ? errOrRes : (errOrRes.message || errOrRes.error || errOrRes.details || ''))
+  ).toLowerCase();
+  return (
+    msg.includes('402') ||
+    msg.includes('payment required') ||
+    msg.includes('exceed_egress_quota') ||
+    msg.includes('exceed_realtime_message_count_quota') ||
+    msg.includes('spend cap') ||
+    msg.includes('quota')
+  );
+}
+
+function isNonRetryableHttpError(errOrRes) {
+  if (!errOrRes) return false;
+  if (isQuotaError(errOrRes)) return true;
+  const status = Number(errOrRes.status || errOrRes.statusCode || 0);
+  if (status >= 400 && status < 500) return true;
+  const code = String(errOrRes.code || '').trim();
+  if (code === '42501' || code.startsWith('PGRST')) return true;
+  return false;
+}
+
+function getQuotaCooldownUntil() {
+  let stored = 0;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      stored = Number(window.localStorage.getItem(QUOTA_COOLDOWN_KEY) || 0) || 0;
+    }
+  } catch (_e) { /* ignore */ }
+  return Math.max(_memoryQuotaCooldownUntil, stored);
+}
+
+function isQuotaCooldownActive() {
+  if (isFirebasePrimary()) return false;
+  return Date.now() < getQuotaCooldownUntil();
+}
+
+function markQuotaCooldown(durationMs = QUOTA_COOLDOWN_MS) {
+  const until = Date.now() + Math.max(60000, Number(durationMs) || QUOTA_COOLDOWN_MS);
+  if (until > _memoryQuotaCooldownUntil) {
+    _memoryQuotaCooldownUntil = until;
+  }
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(QUOTA_COOLDOWN_KEY, String(until));
+    }
+  } catch (_e) { /* ignore */ }
+}
+
+function clearQuotaCooldown() {
+  _memoryQuotaCooldownUntil = 0;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(QUOTA_COOLDOWN_KEY);
+    }
+  } catch (_e) { /* ignore */ }
+}
+
+function safeReadCacheEnvelope(key) {
+  const mem = _memoryReadCache.get(key);
+  if (mem && typeof mem === 'object' && 'data' in mem) {
+    return mem;
+  }
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(key);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && 'data' in parsed) {
+        _memoryReadCache.set(key, parsed);
+        return parsed;
+      }
+    }
+  } catch (_e) { /* ignore */ }
+  return null;
+}
+
+function readFreshCache(key) {
+  const env = safeReadCacheEnvelope(key);
+  if (!env) return null;
+  if (Number(env.expiresAt || 0) > Date.now()) {
+    return env.data;
+  }
+  return null;
+}
+
+function readStaleCache(key) {
+  const env = safeReadCacheEnvelope(key);
+  return env && 'data' in env ? env.data : null;
+}
+
+function writeCache(key, data, ttlMs = CACHE_TTL_STATIC_MS) {
+  const now = Date.now();
+  const env = { ts: now, expiresAt: now + Math.max(5000, Number(ttlMs) || CACHE_TTL_STATIC_MS), data };
+  _memoryReadCache.set(key, env);
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const serialized = JSON.stringify(env);
+      try {
+        window.localStorage.setItem(key, serialized);
+      } catch (_quotaErr) {
+        // Evict older __sb_cache_* keys if localStorage is full
+        Object.values(SB_CACHE_KEYS).forEach((ck) => {
+          if (ck !== key) {
+            try { window.localStorage.removeItem(ck); } catch (_e2) { /* ignore */ }
+          }
+        });
+        try { window.localStorage.setItem(key, serialized); } catch (_e3) { /* ignore */ }
+      }
+    }
+  } catch (_e) { /* ignore */ }
+}
+
+function removeCacheKey(key) {
+  _memoryReadCache.delete(key);
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(key);
+    }
+  } catch (_e) { /* ignore */ }
+}
+
+function getMonthFreshnessTtlMs(year, month) {
+  const now = new Date();
+  const curYm = now.getFullYear() * 12 + (now.getMonth() + 1);
+  const reqYm = Number(year || 0) * 12 + Number(month || 0);
+  if (reqYm > 0 && reqYm < curYm) {
+    return CACHE_TTL_HISTORY_MONTH_MS;
+  }
+  return CACHE_TTL_ACTIVE_MONTH_MS;
+}
+
+function isMonthStoreFresh(kind, canonLine, year, month) {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return false;
+    const raw = window.localStorage.getItem(SB_CACHE_KEYS.ymFresh);
+    if (!raw) return false;
+    const map = JSON.parse(raw);
+    const k = `${kind}|${canonLine}|${Number(year)}|${Number(month)}`;
+    return Number(map && map[k] || 0) > Date.now();
+  } catch (_e) {
+    return false;
+  }
+}
+
+function markMonthStoreFresh(kind, canonLine, year, month) {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    const raw = window.localStorage.getItem(SB_CACHE_KEYS.ymFresh);
+    const map = raw ? JSON.parse(raw) : {};
+    const now = Date.now();
+    // Prune expired keys
+    Object.keys(map).forEach((mk) => {
+      if (Number(map[mk] || 0) <= now) delete map[mk];
+    });
+    const k = `${kind}|${canonLine}|${Number(year)}|${Number(month)}`;
+    map[k] = now + getMonthFreshnessTtlMs(year, month);
+    window.localStorage.setItem(SB_CACHE_KEYS.ymFresh, JSON.stringify(map));
+  } catch (_e) { /* ignore */ }
+}
+
+function clearMonthStoreFresh(kind, canonLine, year, month) {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    const raw = window.localStorage.getItem(SB_CACHE_KEYS.ymFresh);
+    if (!raw) return;
+    const map = JSON.parse(raw);
+    const k = `${kind}|${canonLine}|${Number(year)}|${Number(month)}`;
+    if (k in map) {
+      delete map[k];
+      window.localStorage.setItem(SB_CACHE_KEYS.ymFresh, JSON.stringify(map));
+    }
+  } catch (_e) { /* ignore */ }
+}
+
+function readLocalMonthPayload(prefix, canonLine, year, month) {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const key = `${prefix}_${String(canonLine || '').replace(/\s+/g, '_')}_${Number(year)}_${pad2(Number(month))}`;
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && parsed.__meta && 'data' in parsed) {
+      return parsed.data;
+    }
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+function invalidateSupabaseReadCaches(opts) {
+  const o = opts || {};
+  const actions = Array.isArray(o.actions) ? o.actions : (o.action ? [o.action] : []);
+  actions.forEach((act) => {
+    const a = String(act || '').toLowerCase();
+    if (a === 'manpower') removeCacheKey(SB_CACHE_KEYS.manpower);
+    if (a === 'line_targets') removeCacheKey(SB_CACHE_KEYS.targets);
+    if (a === 'exclusions') removeCacheKey(SB_CACHE_KEYS.exclusions);
+    if (a === 'orphan_alerts') removeCacheKey(SB_CACHE_KEYS.orphanAlerts);
+    if (a === 'latest_ym') removeCacheKey(SB_CACHE_KEYS.latestYm);
+    if (a === 'attendance' && o.line && o.year && o.month) {
+      clearMonthStoreFresh('att', o.line, o.year, o.month);
+    }
+    if (a === 'achievements' && o.line && o.year && o.month) {
+      clearMonthStoreFresh('ach', o.line, o.year, o.month);
+    }
+  });
+
+  if (canUseServerReadProxy()) {
+    try {
+      void fetch(`${getProxyBasePrefix()}/api/supabase-cache-invalidate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(o),
+        keepalive: true
+      }).catch(() => {});
+    } catch (_e) { /* ignore */ }
+  }
+}
 
 function canUseServerReadProxy() {
   if (typeof fetch !== 'function') return false;
@@ -202,7 +460,15 @@ async function fetchViaServerReadProxy(params, timeoutMs = 20000) {
     throw new Error(`Respons proxy Supabase tidak valid (HTTP ${res.status}).`);
   }
   if (!res.ok || !json || json.ok === false) {
-    throw new Error((json && json.error) || `Proxy Supabase mengembalikan HTTP ${res.status}`);
+    const msg = (json && json.error) || `Proxy Supabase mengembalikan HTTP ${res.status}`;
+    const err = new Error(msg);
+    err.status = res.status;
+    err.isQuotaError = Boolean(res.status === 402 || (json && json.quotaRestricted) || isQuotaError(msg));
+    if (err.isQuotaError) markQuotaCooldown();
+    throw err;
+  }
+  if (json.quotaRestricted) {
+    markQuotaCooldown();
   }
   return json;
 }
@@ -228,35 +494,40 @@ function raceWithTimeout(promise, ms, label) {
   });
 }
 
-async function executeReadWithFallback(proxyParams, directFn, label) {
-  const proxyAllowed = canUseServerReadProxy();
-  const preferProxy = proxyAllowed && Date.now() < _preferServerReadProxyUntil;
+async function executeReadWithFallback(proxyParams, directFn, label, options) {
+  const force = Boolean(options && options.force);
+  if (force) {
+    clearQuotaCooldown();
+  } else if (isQuotaCooldownActive()) {
+    const cooldownErr = new Error('Kuota Supabase sedang terbatas (HTTP 402). Menggunakan data cache lokal.');
+    cooldownErr.status = 402;
+    cooldownErr.isQuotaError = true;
+    throw cooldownErr;
+  }
 
-  if (preferProxy) {
+  const proxyAllowed = canUseServerReadProxy();
+  if (proxyAllowed) {
     try {
-      return await fetchViaServerReadProxy(proxyParams, 22000);
+      const reqParams = force ? { ...(proxyParams || {}), force: '1' } : proxyParams;
+      return await fetchViaServerReadProxy(reqParams, 20000);
     } catch (proxyErr) {
-      if (!proxyErr || !proxyErr.proxyUnavailable) {
-        // Temporary proxy hiccup -> fall through to direct
+      if (isQuotaError(proxyErr)) {
+        markQuotaCooldown();
+        throw proxyErr;
+      }
+      if (proxyErr && !proxyErr.proxyUnavailable && Number(proxyErr.status) >= 400 && Number(proxyErr.status) < 500) {
+        throw proxyErr;
       }
     }
   }
 
-  // Try direct Supabase first; if server proxy is available, fail over rapidly (6s) when browser ISP stalls
-  const firstDirectTimeout = proxyAllowed ? 6000 : 20000;
   try {
-    return await raceWithTimeout(directFn(), firstDirectTimeout, label);
+    return await raceWithTimeout(directFn(), 20000, label);
   } catch (directErr) {
-    if (proxyAllowed) {
-      try {
-        const proxyData = await fetchViaServerReadProxy(proxyParams, 22000);
-        _preferServerReadProxyUntil = Date.now() + 10 * 60 * 1000;
-        return proxyData;
-      } catch (_proxyErr) {
-        // If proxy failed or unavailable, attempt one final direct retry with generous timeout
-      }
+    if (isQuotaError(directErr)) {
+      markQuotaCooldown();
     }
-    return await raceWithTimeout(directFn(), 22000, label);
+    throw directErr;
   }
 }
 
@@ -345,7 +616,13 @@ function getSupabaseClient() {
       storageKey: 'sb-monitoring-nopersist'
     },
     global: {
-      fetch: (input, init) => fetchWithTimeout(input, init, 20000),
+      fetch: async (input, init) => {
+        const res = await fetchWithTimeout(input, init, 20000);
+        if (res && res.status === 402) {
+          markQuotaCooldown();
+        }
+        return res;
+      },
       headers: {
         'x-client-info': 'production-monitoring-web'
       }
@@ -362,7 +639,7 @@ function getSupabaseClient() {
 
 /**
  * Fetches all matching rows across PostgREST 1,000-row page limits using deterministic pagination
- * with automatic per-page retry and parallel tail-page fetching when total count is available.
+ * with automatic per-page retry (skipping non-retryable 4xx/402 errors) and parallel tail-page fetching.
  * `buildQuery(from, to, isFirstPage)` must return a Supabase query builder with `.range(from, to)` applied.
  */
 async function fetchAllPagedRows(buildQuery, pageSize = 1000) {
@@ -373,8 +650,16 @@ async function fetchAllPagedRows(buildQuery, pageSize = 1000) {
         const res = await buildQuery(from, to, isFirstPage);
         if (!res || !res.error) return res || { data: [], error: null, count: null };
         lastError = res.error;
+        if (isNonRetryableHttpError(lastError)) {
+          if (isQuotaError(lastError)) markQuotaCooldown();
+          return { data: null, error: lastError, count: null };
+        }
       } catch (err) {
         lastError = err;
+        if (isNonRetryableHttpError(lastError)) {
+          if (isQuotaError(lastError)) markQuotaCooldown();
+          return { data: null, error: lastError, count: null };
+        }
       }
       if (attempt === 0) {
         await new Promise((r) => setTimeout(r, 350));
@@ -443,6 +728,11 @@ function formatSupabaseError(error, contextLabel) {
     : String(error || 'Unknown Supabase error');
   const wrapped = new Error(`[Supabase ${contextLabel}] ${msg}`);
   wrapped.cause = error;
+  if (isQuotaError(error) || isQuotaError(msg)) {
+    wrapped.isQuotaError = true;
+    wrapped.status = 402;
+    markQuotaCooldown();
+  }
   return wrapped;
 }
 
@@ -640,57 +930,49 @@ async function pullMasterManpowerFromGoogleSheets() {
   return _gsheetMasterPullInFlight;
 }
 
-async function syncManpowerListToSupabaseSilently(mpList) {
-  try {
-    const supabase = getSupabaseClient();
-    if (!supabase || !Array.isArray(mpList) || mpList.length === 0) return;
-    const { tables } = getRuntimeConfig();
-    const dedupMap = new Map();
-    mpList.map(mapManpowerToDbRow).filter(Boolean).forEach((row) => {
-      dedupMap.set(row.nik, row);
-    });
-    const dbRows = Array.from(dedupMap.values());
-    if (dbRows.length === 0) return;
-
-    const chunkSize = 500;
-    for (let i = 0; i < dbRows.length; i += chunkSize) {
-      const chunk = dbRows.slice(i, i + chunkSize);
-      await supabase.from(tables.manpower).upsert(chunk, { onConflict: 'nik' });
-    }
-    // Note: Pruning stale NIKs is intentionally skipped during routine reads to prevent full-table scans.
-    // Deletion of removed MPs is performed explicitly via overwriteMasterManpower() from Distribusi MP.
-  } catch (_e) {
-    // non-fatal background mirror
-  }
-}
-
-function scheduleBackgroundGsheetMasterRefresh() {
-  if (_gsheetMasterPullInFlight) return;
-  if (Date.now() - _lastGsheetMasterSyncAt < 120000) return;
-  if (Date.now() - _lastLocalMasterWriteAt < 15000) return;
-  void pullMasterManpowerFromGoogleSheets()
-    .then((gsheetMps) => {
-      if (Array.isArray(gsheetMps) && gsheetMps.length > 0) {
-        return syncManpowerListToSupabaseSilently(gsheetMps);
-      }
-      return null;
-    })
-    .catch(() => null);
-}
-
 async function fetchMasterManpower(options) {
   const opts = options || {};
   const forceGsheet = Boolean(opts.forceGsheet || opts.force);
-  if (!forceGsheet && _masterFetchInFlight) {
-    return _masterFetchInFlight;
+  if (!forceGsheet) {
+    const cachedMps = readFreshCache(SB_CACHE_KEYS.manpower);
+    if (Array.isArray(cachedMps) && cachedMps.length > 0) {
+      return cachedMps;
+    }
+    if (_masterFetchInFlight) {
+      return _masterFetchInFlight;
+    }
   }
 
   const runFetch = async () => {
-    const withinLocalWriteCooldown = !forceGsheet && (Date.now() - _lastLocalMasterWriteAt < 15000);
+    // 100% Firebase-primary read: 1 manifest read check -> 0 reads if unchanged, 1 bucket read if updated
+    if (isFirebasePrimary()) {
+      const fbSync = getFbBucketSync();
+      try {
+        const mf = typeof fbSync.fetchManifest === 'function'
+          ? await fbSync.fetchManifest({ force: forceGsheet }).catch(() => null)
+          : null;
+        const fbRes = await fbSync.fetchMasterBucket({
+          force: false,
+          expectedVersion: mf ? mf.masterVersion : 0
+        });
+        if (fbRes && fbRes.ok && Array.isArray(fbRes.data) && fbRes.data.length > 0) {
+          writeCache(SB_CACHE_KEYS.manpower, fbRes.data, CACHE_TTL_STATIC_MS);
+          return fbRes.data;
+        }
+      } catch (_fbErr) { /* fall through to stale cache / GSheet */ }
+      const staleMps = readStaleCache(SB_CACHE_KEYS.manpower);
+      if (Array.isArray(staleMps) && staleMps.length > 0) return staleMps;
+      const gsheetMps = await pullMasterManpowerFromGoogleSheets();
+      if (gsheetMps.length > 0) {
+        writeCache(SB_CACHE_KEYS.manpower, gsheetMps, CACHE_TTL_STATIC_MS);
+        return gsheetMps;
+      }
+      return [];
+    }
 
-    // Read Supabase manpower table first (paginated across PostgREST 1,000-row limit, with server proxy fallback)
     const supabase = getSupabaseClient();
     let sbMps = [];
+    let quotaErr = null;
     if (supabase) {
       try {
         const { tables } = getRuntimeConfig();
@@ -700,7 +982,7 @@ async function fetchMasterManpower(options) {
             const { data, error } = await fetchAllPagedRows((from, to, isFirst) =>
               supabase
                 .from(tables.manpower)
-                .select('*', isFirst ? { count: 'exact' } : undefined)
+                .select(MANPOWER_SELECT_COLS, isFirst ? { count: 'exact' } : undefined)
                 .order('line', { ascending: true })
                 .order('shift', { ascending: true })
                 .order('name', { ascending: true })
@@ -710,39 +992,61 @@ async function fetchMasterManpower(options) {
             if (error) throw formatSupabaseError(error, 'fetchMasterManpower');
             return { rows: data || [] };
           },
-          'Master MP'
+          'Master MP',
+          { force: forceGsheet }
         );
         if (result && Array.isArray(result.rows)) {
           sbMps = result.rows.map(mapDbRowToManpower).filter(Boolean);
         }
-      } catch (_e) {
+      } catch (err) {
+        if (isQuotaError(err)) quotaErr = err;
         sbMps = [];
       }
     }
 
-    // Fast path: when Supabase already has Master MP and caller didn't explicitly force a blocking GSheet pull,
-    // return Supabase rows immediately (~200ms) and refresh GSheets in background so UI never stalls at 92%!
-    if (!forceGsheet && sbMps.length > 0) {
-      if (!withinLocalWriteCooldown) {
-        scheduleBackgroundGsheetMasterRefresh();
+    if (sbMps.length > 0) {
+      writeCache(SB_CACHE_KEYS.manpower, sbMps, CACHE_TTL_STATIC_MS);
+      return sbMps;
+    }
+
+    // Check stale browser cache before falling back to Google Sheets when not forced
+    if (!forceGsheet) {
+      const staleMps = readStaleCache(SB_CACHE_KEYS.manpower);
+      if (Array.isArray(staleMps) && staleMps.length > 0) {
+        return staleMps;
       }
-      return sbMps;
     }
 
-    // Right after a local write (e.g. Distribusi MP or Jadikan Indirect), prefer fresh Supabase state
-    if (withinLocalWriteCooldown && sbMps.length > 0) {
-      return sbMps;
+    // 1-read Firestore MasterBucket fallback (when Supabase is 402/restricted or unreachable)
+    const fbSync = getFbBucketSync();
+    if (fbSync && typeof fbSync.fetchMasterBucket === 'function') {
+      try {
+        const manifest = typeof fbSync.fetchManifest === 'function'
+          ? await fbSync.fetchManifest({ force: false }).catch(() => null)
+          : null;
+        const fbRes = await fbSync.fetchMasterBucket({
+          force: forceGsheet,
+          expectedVersion: manifest ? manifest.masterVersion : 0
+        });
+        if (fbRes && fbRes.ok && Array.isArray(fbRes.data) && fbRes.data.length > 0) {
+          writeCache(SB_CACHE_KEYS.manpower, fbRes.data, CACHE_TTL_STATIC_MS);
+          return fbRes.data;
+        }
+      } catch (_fbErr) {
+        // continue to Google Sheets fallback
+      }
     }
 
-    // Explicit forceGsheet OR empty Supabase table: pull from Google Sheets (9s timeout) -> mirror into Supabase
+    // Read-only fallback from Google Sheets (never writes back to Supabase during read!)
     const gsheetMps = await pullMasterManpowerFromGoogleSheets();
     if (gsheetMps.length > 0) {
-      await syncManpowerListToSupabaseSilently(gsheetMps);
+      writeCache(SB_CACHE_KEYS.manpower, gsheetMps, CACHE_TTL_STATIC_MS);
       return gsheetMps;
     }
 
-    if (sbMps.length > 0) {
-      return sbMps;
+    if (quotaErr) {
+      const staleMps = readStaleCache(SB_CACHE_KEYS.manpower);
+      if (Array.isArray(staleMps) && staleMps.length > 0) return staleMps;
     }
 
     return [];
@@ -759,6 +1063,25 @@ async function fetchMasterManpower(options) {
 }
 
 async function overwriteMasterManpower(records, nikHistoryMap) {
+  if (isFirebasePrimary()) {
+    const fbSync = getFbBucketSync();
+    _lastLocalMasterWriteAt = Date.now();
+    const list = Array.isArray(records) ? records : [];
+    const res = await fbSync.writeMasterBucket(list, nikHistoryMap || {}, {
+      source: 'app',
+      updatedBy: 'Distribusi MP'
+    });
+    invalidateSupabaseReadCaches({ actions: ['manpower'], clearQuota: true });
+    void sendGsheetBackupWrite('master', {
+      action: 'overwriteMaster',
+      source: 'distribusi_mp',
+      timestamp: new Date().toISOString(),
+      data: list,
+      nikHistory: nikHistoryMap || {}
+    }).catch(() => {});
+    return { ok: true, count: res.count || list.length, firebaseSynced: true };
+  }
+
   const supabase = getSupabaseClient();
   if (!supabase) throw createUnconfiguredError();
   const { tables } = getRuntimeConfig();
@@ -838,6 +1161,14 @@ async function overwriteMasterManpower(records, nikHistoryMap) {
     }
   }
 
+  invalidateSupabaseReadCaches({ actions: ['manpower'], clearQuota: true });
+
+  // Non-blocking compact backup to Firebase Firestore MasterBucket
+  const fbSync = getFbBucketSync();
+  if (fbSync && typeof fbSync.scheduleMasterBackup === 'function') {
+    fbSync.scheduleMasterBackup(records, nikHistoryMap || {});
+  }
+
   // 2. Also forward Master MP overwrite to Google Sheets Master MP endpoint
   let gsheetResult = { ok: false };
   try {
@@ -857,6 +1188,29 @@ async function overwriteMasterManpower(records, nikHistoryMap) {
 }
 
 async function updateSingleManpowerAndSync(mpRecord, fullMasterList, nikHistoryMap) {
+  if (isFirebasePrimary()) {
+    const fbSync = getFbBucketSync();
+    const row = mapManpowerToDbRow(mpRecord);
+    if (!row) throw new Error('Data MP tidak valid untuk diperbarui.');
+    _lastLocalMasterWriteAt = Date.now();
+    const list = Array.isArray(fullMasterList) && fullMasterList.length > 0 ? fullMasterList : [mpRecord];
+    await fbSync.writeMasterBucket(list, nikHistoryMap || {}, {
+      source: 'app',
+      updatedBy: 'Monitoring Line MP Update'
+    });
+    invalidateSupabaseReadCaches({ actions: ['manpower'], clearQuota: true });
+    if (Array.isArray(fullMasterList) && fullMasterList.length > 0) {
+      void sendGsheetBackupWrite('master', {
+        action: 'overwriteMaster',
+        source: 'line_mp_update',
+        timestamp: new Date().toISOString(),
+        data: fullMasterList,
+        nikHistory: nikHistoryMap || {}
+      }).catch(() => {});
+    }
+    return { ok: true, nik: row.nik, proses: row.proses, line: row.line, firebaseSynced: true };
+  }
+
   const supabase = getSupabaseClient();
   if (!supabase) throw createUnconfiguredError();
   const { tables } = getRuntimeConfig();
@@ -871,7 +1225,13 @@ async function updateSingleManpowerAndSync(mpRecord, fullMasterList, nikHistoryM
     throw formatSupabaseError(error, 'updateSingleManpowerAndSync');
   }
 
+  invalidateSupabaseReadCaches({ actions: ['manpower'], clearQuota: true });
+
   if (Array.isArray(fullMasterList) && fullMasterList.length > 0) {
+    const fbSync = getFbBucketSync();
+    if (fbSync && typeof fbSync.scheduleMasterBackup === 'function') {
+      fbSync.scheduleMasterBackup(fullMasterList, nikHistoryMap || {});
+    }
     void sendGsheetBackupWrite('master', {
       action: 'overwriteMaster',
       source: 'line_mp_update',
@@ -887,36 +1247,99 @@ async function updateSingleManpowerAndSync(mpRecord, fullMasterList, nikHistoryM
 /* ============================================================================
  * 1B. ORPHAN MP ("TIDAK MEMILIKI LINE LAIN") ALERTS IN public.mp_transfer_logs
  * ============================================================================ */
-async function fetchOrphanMpAlerts() {
+let _orphanAlertsInFlight = null;
+async function fetchOrphanMpAlerts(options) {
+  const force = Boolean(options && options.force);
+  if (!force) {
+    const cached = readFreshCache(SB_CACHE_KEYS.orphanAlerts);
+    if (Array.isArray(cached)) return cached;
+    if (_orphanAlertsInFlight) return _orphanAlertsInFlight;
+  }
+
+  if (isFirebasePrimary()) {
+    const fbSync = getFbBucketSync();
+    const job = (async () => {
+      try {
+        const mf = await fbSync.fetchManifest({ force }).catch(() => null);
+        const fbLogs = await fbSync.fetchLogsBucket({ force: false, expectedVersion: mf ? mf.logsVersion : 0 });
+        const list = (fbLogs && fbLogs.ok && Array.isArray(fbLogs.orphanAlerts)) ? fbLogs.orphanAlerts : [];
+        writeCache(SB_CACHE_KEYS.orphanAlerts, list, CACHE_TTL_STATIC_MS);
+        return list;
+      } catch (_e) {
+        return readStaleCache(SB_CACHE_KEYS.orphanAlerts) || [];
+      }
+    })().finally(() => {
+      if (_orphanAlertsInFlight === job) _orphanAlertsInFlight = null;
+    });
+    if (!force) _orphanAlertsInFlight = job;
+    return job;
+  }
+
   const supabase = getSupabaseClient();
-  if (!supabase) return [];
+  if (!supabase) return readStaleCache(SB_CACHE_KEYS.orphanAlerts) || [];
   const { tables } = getRuntimeConfig();
 
-  const { data, error } = await fetchAllPagedRows((from, to) =>
-    supabase
-      .from(tables.transferLogs)
-      .select('id, transfer_type, mp_id, nik, name, from_line, to_line, from_section, to_section, approved_via_audit, created_at')
-      .eq('transfer_type', 'ORPHAN_NO_LINE')
-      .eq('approved_via_audit', false)
-      .order('created_at', { ascending: false })
-      .order('id', { ascending: true })
-      .range(from, to)
-  );
+  const job = (async () => {
+    try {
+      const res = await executeReadWithFallback(
+        { action: 'orphan_alerts' },
+        async () => {
+          const { data, error } = await fetchAllPagedRows((from, to) =>
+            supabase
+              .from(tables.transferLogs)
+              .select('id, transfer_type, mp_id, nik, name, from_line, to_line, from_section, to_section, approved_via_audit, created_at')
+              .eq('transfer_type', 'ORPHAN_NO_LINE')
+              .eq('approved_via_audit', false)
+              .order('created_at', { ascending: false })
+              .order('id', { ascending: true })
+              .range(from, to)
+          );
+          if (error) throw formatSupabaseError(error, 'fetchOrphanMpAlerts');
+          return { rows: data || [] };
+        },
+        'Orphan Alerts',
+        { force }
+      );
+      const mapped = ((res && res.rows) || []).map((row) => ({
+        id: row.id,
+        nik: String(row.nik || '').trim(),
+        mpId: row.mp_id ? String(row.mp_id).trim() : String(row.nik || '').trim(),
+        name: String(row.name || row.nik || '').trim(),
+        removedFromLine: canonicalLineName(row.from_line) || String(row.from_line || '').trim(),
+        section: String(row.from_section || '-').trim(),
+        shift: String(row.to_section || 'Shift A').trim(),
+        createdAt: row.created_at || new Date().toISOString()
+      })).filter((item) => Boolean(item.nik));
+      writeCache(SB_CACHE_KEYS.orphanAlerts, mapped, CACHE_TTL_STATIC_MS);
+      return mapped;
+    } catch (_e) {
+      const fbSync = getFbBucketSync();
+      if (fbSync && typeof fbSync.fetchLogsBucket === 'function') {
+        try {
+          const fbLogs = await fbSync.fetchLogsBucket({ force: false });
+          if (fbLogs && fbLogs.ok && Array.isArray(fbLogs.orphanAlerts)) {
+            writeCache(SB_CACHE_KEYS.orphanAlerts, fbLogs.orphanAlerts, CACHE_TTL_STATIC_MS);
+            return fbLogs.orphanAlerts;
+          }
+        } catch (_fbErr) { /* ignore */ }
+      }
+      return readStaleCache(SB_CACHE_KEYS.orphanAlerts) || [];
+    }
+  })().finally(() => {
+    if (_orphanAlertsInFlight === job) _orphanAlertsInFlight = null;
+  });
 
-  if (error || !Array.isArray(data)) return [];
-  return data.map((row) => ({
-    id: row.id,
-    nik: String(row.nik || '').trim(),
-    mpId: row.mp_id ? String(row.mp_id).trim() : String(row.nik || '').trim(),
-    name: String(row.name || row.nik || '').trim(),
-    removedFromLine: canonicalLineName(row.from_line) || String(row.from_line || '').trim(),
-    section: String(row.from_section || '-').trim(),
-    shift: String(row.to_section || 'Shift A').trim(),
-    createdAt: row.created_at || new Date().toISOString()
-  })).filter((item) => Boolean(item.nik));
+  if (!force) _orphanAlertsInFlight = job;
+  return job;
 }
 
 async function upsertOrphanMpAlert(alertObj) {
+  if (isFirebasePrimary()) {
+    const fbSync = getFbBucketSync();
+    const res = await fbSync.upsertOrphanAlertBucket(alertObj);
+    invalidateSupabaseReadCaches({ actions: ['orphan_alerts', 'exclusions'] });
+    return res;
+  }
   const supabase = getSupabaseClient();
   if (!supabase) return { ok: false, skipped: true };
   const { tables } = getRuntimeConfig();
@@ -943,12 +1366,22 @@ async function upsertOrphanMpAlert(alertObj) {
     .from(tables.transferLogs)
     .upsert([row], { onConflict: 'id' });
   if (error) {
+    if (isQuotaError(error)) markQuotaCooldown();
     return { ok: false, error: error.message };
   }
+  invalidateSupabaseReadCaches({ actions: ['orphan_alerts', 'exclusions'] });
+  const fbSync = getFbBucketSync();
+  if (fbSync && typeof fbSync.scheduleLogsBackup === 'function') fbSync.scheduleLogsBackup();
   return { ok: true, id: row.id };
 }
 
 async function resolveOrphanMpAlert(nik, resolvedToLine) {
+  if (isFirebasePrimary()) {
+    const fbSync = getFbBucketSync();
+    const res = await fbSync.resolveOrphanAlertBucket(nik);
+    invalidateSupabaseReadCaches({ actions: ['orphan_alerts', 'exclusions'] });
+    return res;
+  }
   const supabase = getSupabaseClient();
   if (!supabase) return { ok: false, skipped: true };
   const { tables } = getRuntimeConfig();
@@ -965,8 +1398,12 @@ async function resolveOrphanMpAlert(nik, resolvedToLine) {
     .eq('id', `ORPHAN_${cleanNik}`);
 
   if (error) {
+    if (isQuotaError(error)) markQuotaCooldown();
     return { ok: false, error: error.message };
   }
+  invalidateSupabaseReadCaches({ actions: ['orphan_alerts', 'exclusions'] });
+  const fbSync = getFbBucketSync();
+  if (fbSync && typeof fbSync.scheduleLogsBackup === 'function') fbSync.scheduleLogsBackup();
   return { ok: true, nik: cleanNik };
 }
 
@@ -980,36 +1417,99 @@ function normalizeNikKeySimple(nik) {
   return s;
 }
 
-async function fetchLineExclusions() {
+let _lineExclusionsInFlight = null;
+async function fetchLineExclusions(options) {
+  const force = Boolean(options && options.force);
+  if (!force) {
+    const cached = readFreshCache(SB_CACHE_KEYS.exclusions);
+    if (Array.isArray(cached)) return cached;
+    if (_lineExclusionsInFlight) return _lineExclusionsInFlight;
+  }
+
+  if (isFirebasePrimary()) {
+    const fbSync = getFbBucketSync();
+    const job = (async () => {
+      try {
+        const mf = await fbSync.fetchManifest({ force }).catch(() => null);
+        const fbLogs = await fbSync.fetchLogsBucket({ force: false, expectedVersion: mf ? mf.logsVersion : 0 });
+        const list = (fbLogs && fbLogs.ok && Array.isArray(fbLogs.exclusions)) ? fbLogs.exclusions : [];
+        writeCache(SB_CACHE_KEYS.exclusions, list, CACHE_TTL_STATIC_MS);
+        return list;
+      } catch (_e) {
+        return readStaleCache(SB_CACHE_KEYS.exclusions) || [];
+      }
+    })().finally(() => {
+      if (_lineExclusionsInFlight === job) _lineExclusionsInFlight = null;
+    });
+    if (!force) _lineExclusionsInFlight = job;
+    return job;
+  }
+
   const supabase = getSupabaseClient();
-  if (!supabase) return [];
+  if (!supabase) return readStaleCache(SB_CACHE_KEYS.exclusions) || [];
   const { tables } = getRuntimeConfig();
 
-  const { data, error } = await fetchAllPagedRows((from, to) =>
-    supabase
-      .from(tables.transferLogs)
-      .select('id, transfer_type, mp_id, nik, name, from_line, to_line, approved_via_audit, created_at')
-      .eq('transfer_type', 'LINE_EXCLUSION')
-      .eq('approved_via_audit', false)
-      .order('id', { ascending: true })
-      .range(from, to)
-  );
+  const job = (async () => {
+    try {
+      const res = await executeReadWithFallback(
+        { action: 'exclusions' },
+        async () => {
+          const { data, error } = await fetchAllPagedRows((from, to) =>
+            supabase
+              .from(tables.transferLogs)
+              .select('id, transfer_type, mp_id, nik, name, from_line, to_line, approved_via_audit, created_at')
+              .eq('transfer_type', 'LINE_EXCLUSION')
+              .eq('approved_via_audit', false)
+              .order('id', { ascending: true })
+              .range(from, to)
+          );
+          if (error) throw formatSupabaseError(error, 'fetchLineExclusions');
+          return { rows: data || [] };
+        },
+        'Line Exclusions',
+        { force }
+      );
+      const mapped = ((res && res.rows) || [])
+        .map((row) => ({
+          id: row.id,
+          line: canonicalLineName(row.from_line) || String(row.from_line || '').trim(),
+          mod: String(row.to_line || '').trim().toLowerCase() === 'ach' ? 'ach' : 'abs',
+          nik: String(row.nik || '').trim(),
+          mpId: row.mp_id ? String(row.mp_id).trim() : String(row.nik || '').trim(),
+          name: String(row.name || row.nik || '').trim(),
+          createdAt: row.created_at || ''
+        }))
+        .filter((item) => Boolean(item.line && item.nik));
+      writeCache(SB_CACHE_KEYS.exclusions, mapped, CACHE_TTL_STATIC_MS);
+      return mapped;
+    } catch (_e) {
+      const fbSync = getFbBucketSync();
+      if (fbSync && typeof fbSync.fetchLogsBucket === 'function') {
+        try {
+          const fbLogs = await fbSync.fetchLogsBucket({ force: false });
+          if (fbLogs && fbLogs.ok && Array.isArray(fbLogs.exclusions)) {
+            writeCache(SB_CACHE_KEYS.exclusions, fbLogs.exclusions, CACHE_TTL_STATIC_MS);
+            return fbLogs.exclusions;
+          }
+        } catch (_fbErr) { /* ignore */ }
+      }
+      return readStaleCache(SB_CACHE_KEYS.exclusions) || [];
+    }
+  })().finally(() => {
+    if (_lineExclusionsInFlight === job) _lineExclusionsInFlight = null;
+  });
 
-  if (error || !Array.isArray(data)) return [];
-  return data
-    .map((row) => ({
-      id: row.id,
-      line: canonicalLineName(row.from_line) || String(row.from_line || '').trim(),
-      mod: String(row.to_line || '').trim().toLowerCase() === 'ach' ? 'ach' : 'abs',
-      nik: String(row.nik || '').trim(),
-      mpId: row.mp_id ? String(row.mp_id).trim() : String(row.nik || '').trim(),
-      name: String(row.name || row.nik || '').trim(),
-      createdAt: row.created_at || ''
-    }))
-    .filter((item) => Boolean(item.line && item.nik));
+  if (!force) _lineExclusionsInFlight = job;
+  return job;
 }
 
 async function upsertLineExclusion(line, scope, mpObjOrNik) {
+  if (isFirebasePrimary()) {
+    const fbSync = getFbBucketSync();
+    const res = await fbSync.upsertExclusionBucket(line, scope, mpObjOrNik);
+    invalidateSupabaseReadCaches({ actions: ['exclusions'] });
+    return res;
+  }
   const supabase = getSupabaseClient();
   if (!supabase) return { ok: false, skipped: true };
   const { tables } = getRuntimeConfig();
@@ -1045,12 +1545,22 @@ async function upsertLineExclusion(line, scope, mpObjOrNik) {
     .upsert(rows, { onConflict: 'id' });
 
   if (error) {
+    if (isQuotaError(error)) markQuotaCooldown();
     return { ok: false, error: error.message };
   }
+  invalidateSupabaseReadCaches({ actions: ['exclusions'] });
+  const fbSync = getFbBucketSync();
+  if (fbSync && typeof fbSync.scheduleLogsBackup === 'function') fbSync.scheduleLogsBackup();
   return { ok: true, count: rows.length };
 }
 
 async function removeLineExclusion(line, scope, mpObjOrNik) {
+  if (isFirebasePrimary()) {
+    const fbSync = getFbBucketSync();
+    const res = await fbSync.removeExclusionBucket(line, scope, mpObjOrNik);
+    invalidateSupabaseReadCaches({ actions: ['exclusions'] });
+    return res;
+  }
   const supabase = getSupabaseClient();
   if (!supabase) return { ok: false, skipped: true };
   const { tables } = getRuntimeConfig();
@@ -1093,8 +1603,12 @@ async function removeLineExclusion(line, scope, mpObjOrNik) {
   }
 
   if (lastErr) {
+    if (isQuotaError(lastErr)) markQuotaCooldown();
     return { ok: false, error: lastErr.message };
   }
+  invalidateSupabaseReadCaches({ actions: ['exclusions'] });
+  const fbSync = getFbBucketSync();
+  if (fbSync && typeof fbSync.scheduleLogsBackup === 'function') fbSync.scheduleLogsBackup();
   return { ok: true };
 }
 
@@ -1127,12 +1641,30 @@ const _latestYmInFlight = new Map();
 const _attendanceMonthInFlight = new Map();
 const _achievementsMonthInFlight = new Map();
 
-async function resolveLatestYearMonthForTable(tableName, canonLine) {
+async function resolveLatestYearMonthForTable(tableName, canonLine, options) {
+  const force = Boolean(options && options.force);
+  if (isFirebasePrimary()) {
+    const fbSync = getFbBucketSync();
+    try {
+      const mf = await fbSync.fetchManifest({ force });
+      const ymStr = mf && mf.activeYm && mf.activeYm[canonLine];
+      const m = typeof ymStr === 'string' && ymStr.match(/^(\d{4})-(\d{2})$/);
+      if (m) return { year: Number(m[1]), month: Number(m[2]) };
+    } catch (_fbErr) { /* ignore */ }
+    const now = new Date();
+    return { year: now.getFullYear(), month: now.getMonth() + 1 };
+  }
+
   const supabase = getSupabaseClient();
   if (!supabase) throw createUnconfiguredError();
 
   const dedupeKey = `${tableName}|${canonLine}`;
-  if (_latestYmInFlight.has(dedupeKey)) {
+  const cachedMap = readStaleCache(SB_CACHE_KEYS.latestYm) || {};
+  if (!force && cachedMap[dedupeKey] && Number(cachedMap[dedupeKey].expiresAt || 0) > Date.now()) {
+    return cachedMap[dedupeKey].val;
+  }
+
+  if (!force && _latestYmInFlight.has(dedupeKey)) {
     return _latestYmInFlight.get(dedupeKey);
   }
 
@@ -1155,33 +1687,47 @@ async function resolveLatestYearMonthForTable(tableName, canonLine) {
       }
       return { year: null, month: null };
     },
-    `latest_ym:${tableName}`
-  ).then((res) => {
-    if (res && res.year && res.month) {
-      return { year: Number(res.year), month: Number(res.month) };
+    `latest_ym:${tableName}`,
+    { force }
+  ).catch(async (err) => {
+    const fbSync = getFbBucketSync();
+    if (fbSync && typeof fbSync.fetchManifest === 'function') {
+      try {
+        const mf = await fbSync.fetchManifest({ force: false });
+        const ymStr = mf && mf.activeYm && mf.activeYm[canonLine];
+        const m = typeof ymStr === 'string' && ymStr.match(/^(\d{4})-(\d{2})$/);
+        if (m) return { year: Number(m[1]), month: Number(m[2]) };
+      } catch (_fbErr) { /* ignore */ }
     }
-    return null;
+    throw err;
+  }).then((res) => {
+    const val = (res && res.year && res.month)
+      ? { year: Number(res.year), month: Number(res.month) }
+      : null;
+    const nextMap = readStaleCache(SB_CACHE_KEYS.latestYm) || {};
+    nextMap[dedupeKey] = { val, expiresAt: Date.now() + CACHE_TTL_ACTIVE_MONTH_MS };
+    writeCache(SB_CACHE_KEYS.latestYm, nextMap, CACHE_TTL_STATIC_MS);
+    return val;
   }).finally(() => {
     if (_latestYmInFlight.get(dedupeKey) === job) {
       _latestYmInFlight.delete(dedupeKey);
     }
   });
 
-  _latestYmInFlight.set(dedupeKey, job);
+  if (!force) _latestYmInFlight.set(dedupeKey, job);
   return job;
 }
 
-async function fetchAttendanceMonth(line, year, month) {
-  const supabase = getSupabaseClient();
-  if (!supabase) throw createUnconfiguredError();
-  const { tables } = getRuntimeConfig();
+async function fetchAttendanceMonth(line, year, month, options) {
   const canon = canonicalLineName(line) || String(line || '').trim();
+  const force = Boolean(options && options.force);
+  const { tables } = getRuntimeConfig();
 
   let targetY = year ? Number(year) : null;
   let targetM = month ? Number(month) : null;
 
   if (!targetY || !targetM) {
-    const latest = await resolveLatestYearMonthForTable(tables.attendance, canon);
+    const latest = await resolveLatestYearMonthForTable(tables.attendance, canon, { force });
     if (!latest) {
       const now = new Date();
       return mapAttendanceRowsToUiPayload(canon, now.getFullYear(), now.getMonth() + 1, []);
@@ -1190,8 +1736,55 @@ async function fetchAttendanceMonth(line, year, month) {
     targetM = latest.month;
   }
 
+  // 100% Firebase-primary read gated by meta/manifest version
+  if (isFirebasePrimary()) {
+    const fbSync = getFbBucketSync();
+    const lid = canon === 'WIRE COLLECT' ? 'WIRE_COLLECT' : canon;
+    const bktId = `${lid}_${targetY}_${pad2(targetM)}`;
+    const mf = await fbSync.fetchManifest({ force }).catch(() => null);
+    const expectedVer = Number((mf && mf.bucketVersions && mf.bucketVersions[`att_${bktId}`]) || 0);
+    const fbRes = await fbSync.fetchAttendanceBucket(canon, targetY, targetM, {
+      force: false,
+      expectedVersion: expectedVer
+    });
+    if (fbRes && fbRes.ok && fbRes.attendance && typeof fbRes.attendance === 'object') {
+      markMonthStoreFresh('att', canon, targetY, targetM);
+      return { ...fbRes, fromFirestoreBackup: true };
+    }
+    const staleAtt = readLocalMonthPayload('attendance', canon, targetY, targetM);
+    return {
+      ok: true,
+      status: 'success',
+      line: canon,
+      year: targetY,
+      month: targetM,
+      sheet: `ABSENSI_${targetY}_${pad2(targetM)}`,
+      attendance: staleAtt && typeof staleAtt === 'object' ? staleAtt : {},
+      fromFirestoreBackup: true
+    };
+  }
+
+  const supabase = getSupabaseClient();
+  if (!supabase) throw createUnconfiguredError();
+
+  if (!force && isMonthStoreFresh('att', canon, targetY, targetM)) {
+    const cachedAtt = readLocalMonthPayload('attendance', canon, targetY, targetM);
+    if (cachedAtt && typeof cachedAtt === 'object') {
+      return {
+        ok: true,
+        status: 'success',
+        line: canon,
+        year: targetY,
+        month: targetM,
+        sheet: `ABSENSI_${targetY}_${pad2(targetM)}`,
+        attendance: cachedAtt,
+        fromCache: true
+      };
+    }
+  }
+
   const dedupeKey = `${canon}|${targetY}|${targetM}`;
-  if (_attendanceMonthInFlight.has(dedupeKey)) {
+  if (!force && _attendanceMonthInFlight.has(dedupeKey)) {
     return _attendanceMonthInFlight.get(dedupeKey);
   }
 
@@ -1214,23 +1807,52 @@ async function fetchAttendanceMonth(line, year, month) {
       }
       return { rows: data || [] };
     },
-    `Absensi ${canon} ${targetY}-${pad2(targetM)}`
-  ).then((res) => mapAttendanceRowsToUiPayload(canon, targetY, targetM, (res && res.rows) || []))
-    .finally(() => {
-      if (_attendanceMonthInFlight.get(dedupeKey) === job) {
-        _attendanceMonthInFlight.delete(dedupeKey);
+    `Absensi ${canon} ${targetY}-${pad2(targetM)}`,
+    { force }
+  ).then((res) => {
+    markMonthStoreFresh('att', canon, targetY, targetM);
+    return mapAttendanceRowsToUiPayload(canon, targetY, targetM, (res && res.rows) || []);
+  }).catch(async (err) => {
+    // 1-read Firestore AttendanceBucket fallback when Supabase is 402/restricted or unreachable
+    const fbSync = getFbBucketSync();
+    if (fbSync && typeof fbSync.fetchAttendanceBucket === 'function') {
+      try {
+        const fbRes = await fbSync.fetchAttendanceBucket(canon, targetY, targetM, { force: false });
+        if (fbRes && fbRes.ok && fbRes.attendance && typeof fbRes.attendance === 'object') {
+          markMonthStoreFresh('att', canon, targetY, targetM);
+          return { ...fbRes, fromFirestoreBackup: true };
+        }
+      } catch (_fbErr) { /* continue to stale local cache */ }
+    }
+    if (isQuotaError(err) && !force) {
+      const staleAtt = readLocalMonthPayload('attendance', canon, targetY, targetM);
+      if (staleAtt && typeof staleAtt === 'object') {
+        return {
+          ok: true,
+          status: 'success',
+          line: canon,
+          year: targetY,
+          month: targetM,
+          sheet: `ABSENSI_${targetY}_${pad2(targetM)}`,
+          attendance: staleAtt,
+          fromCache: true,
+          stale: true,
+          quotaRestricted: true
+        };
       }
-    });
+    }
+    throw err;
+  }).finally(() => {
+    if (_attendanceMonthInFlight.get(dedupeKey) === job) {
+      _attendanceMonthInFlight.delete(dedupeKey);
+    }
+  });
 
-  _attendanceMonthInFlight.set(dedupeKey, job);
+  if (!force) _attendanceMonthInFlight.set(dedupeKey, job);
   return job;
 }
 
 async function saveBatchAttendance(payload) {
-  const supabase = getSupabaseClient();
-  if (!supabase) throw createUnconfiguredError();
-  const { tables } = getRuntimeConfig();
-
   const canon = canonicalLineName(payload?.line) || String(payload?.line || '').trim();
   const year = Number(payload?.year);
   const month = Number(payload?.month);
@@ -1242,6 +1864,47 @@ async function saveBatchAttendance(payload) {
   if (!canon || !year || !month) {
     throw new Error('Parameter line, year, atau month tidak lengkap untuk simpan absensi.');
   }
+
+  if (isFirebasePrimary()) {
+    const fbSync = getFbBucketSync();
+    const normalizedEntries = entries.map((item) => ({
+      ...item,
+      day: Number(item?.day || defaultDay)
+    }));
+    const res = await fbSync.applyAttendanceDelta(canon, year, month, normalizedEntries);
+    invalidateSupabaseReadCaches({ actions: ['attendance', 'latest_ym'], line: canon, year, month, clearQuota: true });
+    if (entries.length > 0) {
+      const resolvedDay = defaultDay || Number(entries[0]?.day) || null;
+      void sendGsheetBackupWrite('abs', {
+        action: 'saveBatchAttendance',
+        altAction: 'saveAttendance',
+        source: 'firebase_dual_write',
+        timestamp: new Date().toISOString(),
+        line: canon,
+        year,
+        month,
+        day: resolvedDay,
+        entries: normalizedEntries.map((item) => {
+          const stVal = String(item?.status ?? item?.value ?? item?.val ?? '').trim();
+          return {
+            nik: String(item?.nik || '').trim(),
+            name: item?.name ? String(item.name).trim() : '',
+            shift: item?.shift ? String(item.shift).trim() : 'Shift A',
+            section: item?.section ? String(item.section).trim() : '-',
+            status: stVal,
+            value: stVal,
+            mode: item?.mode ? String(item.mode).trim() : 'HKW',
+            day: item.day
+          };
+        })
+      }).catch(() => {});
+    }
+    return { ...res, firebaseSynced: true };
+  }
+
+  const supabase = getSupabaseClient();
+  if (!supabase) throw createUnconfiguredError();
+  const { tables } = getRuntimeConfig();
 
   const toUpsertMap = new Map();
   const toDeleteByDay = new Map();
@@ -1336,6 +1999,13 @@ async function saveBatchAttendance(payload) {
         };
       })
     });
+  }
+
+  invalidateSupabaseReadCaches({ actions: ['attendance', 'latest_ym'], line: canon, year, month, clearQuota: true });
+
+  const fbSync = getFbBucketSync();
+  if (fbSync && typeof fbSync.scheduleLineMonthBackup === 'function') {
+    fbSync.scheduleLineMonthBackup('att', canon, year, month);
   }
 
   return {
@@ -1439,17 +2109,16 @@ function mapAchievementRowsToUiPayload(canonLine, year, month, rows) {
   };
 }
 
-async function fetchAchievementsMonth(line, year, month) {
-  const supabase = getSupabaseClient();
-  if (!supabase) throw createUnconfiguredError();
-  const { tables } = getRuntimeConfig();
+async function fetchAchievementsMonth(line, year, month, options) {
   const canon = canonicalLineName(line) || String(line || '').trim();
+  const force = Boolean(options && options.force);
+  const { tables } = getRuntimeConfig();
 
   let targetY = year ? Number(year) : null;
   let targetM = month ? Number(month) : null;
 
   if (!targetY || !targetM) {
-    const latest = await resolveLatestYearMonthForTable(tables.achievements, canon);
+    const latest = await resolveLatestYearMonthForTable(tables.achievements, canon, { force });
     if (!latest) {
       const now = new Date();
       return mapAchievementRowsToUiPayload(canon, now.getFullYear(), now.getMonth() + 1, []);
@@ -1458,8 +2127,57 @@ async function fetchAchievementsMonth(line, year, month) {
     targetM = latest.month;
   }
 
+  // 100% Firebase-primary read gated by meta/manifest version
+  if (isFirebasePrimary()) {
+    const fbSync = getFbBucketSync();
+    const lid = canon === 'WIRE COLLECT' ? 'WIRE_COLLECT' : canon;
+    const bktId = `${lid}_${targetY}_${pad2(targetM)}`;
+    const mf = await fbSync.fetchManifest({ force }).catch(() => null);
+    const expectedVer = Number((mf && mf.bucketVersions && mf.bucketVersions[`ach_${bktId}`]) || 0);
+    const fbRes = await fbSync.fetchAchievementBucket(canon, targetY, targetM, {
+      force: false,
+      expectedVersion: expectedVer
+    });
+    if (fbRes && fbRes.ok && fbRes.achievements && typeof fbRes.achievements === 'object') {
+      markMonthStoreFresh('ach', canon, targetY, targetM);
+      return { ...fbRes, fromFirestoreBackup: true };
+    }
+    const staleAch = readLocalMonthPayload('achievements', canon, targetY, targetM);
+    return {
+      ok: true,
+      success: true,
+      line: canon,
+      year: targetY,
+      month: targetM,
+      sheet: `ACHIEVEMENT_${targetY}_${pad2(targetM)}`,
+      achievements: staleAch && typeof staleAch === 'object'
+        ? staleAch
+        : { OUTPUT: {}, WOS: {}, DOWNTIME: {}, STATUS: {} },
+      fromFirestoreBackup: true
+    };
+  }
+
+  const supabase = getSupabaseClient();
+  if (!supabase) throw createUnconfiguredError();
+
+  if (!force && isMonthStoreFresh('ach', canon, targetY, targetM)) {
+    const cachedAch = readLocalMonthPayload('achievements', canon, targetY, targetM);
+    if (cachedAch && typeof cachedAch === 'object') {
+      return {
+        ok: true,
+        success: true,
+        line: canon,
+        year: targetY,
+        month: targetM,
+        sheet: `ACHIEVEMENT_${targetY}_${pad2(targetM)}`,
+        achievements: cachedAch,
+        fromCache: true
+      };
+    }
+  }
+
   const dedupeKey = `${canon}|${targetY}|${targetM}`;
-  if (_achievementsMonthInFlight.has(dedupeKey)) {
+  if (!force && _achievementsMonthInFlight.has(dedupeKey)) {
     return _achievementsMonthInFlight.get(dedupeKey);
   }
 
@@ -1486,23 +2204,52 @@ async function fetchAchievementsMonth(line, year, month) {
       }
       return { rows: data || [] };
     },
-    `Achievement ${canon} ${targetY}-${pad2(targetM)}`
-  ).then((res) => mapAchievementRowsToUiPayload(canon, targetY, targetM, (res && res.rows) || []))
-    .finally(() => {
-      if (_achievementsMonthInFlight.get(dedupeKey) === job) {
-        _achievementsMonthInFlight.delete(dedupeKey);
+    `Achievement ${canon} ${targetY}-${pad2(targetM)}`,
+    { force }
+  ).then((res) => {
+    markMonthStoreFresh('ach', canon, targetY, targetM);
+    return mapAchievementRowsToUiPayload(canon, targetY, targetM, (res && res.rows) || []);
+  }).catch(async (err) => {
+    // 1-read Firestore AchievementBucket fallback when Supabase is 402/restricted or unreachable
+    const fbSync = getFbBucketSync();
+    if (fbSync && typeof fbSync.fetchAchievementBucket === 'function') {
+      try {
+        const fbRes = await fbSync.fetchAchievementBucket(canon, targetY, targetM, { force: false });
+        if (fbRes && fbRes.ok && fbRes.achievements && typeof fbRes.achievements === 'object') {
+          markMonthStoreFresh('ach', canon, targetY, targetM);
+          return { ...fbRes, fromFirestoreBackup: true };
+        }
+      } catch (_fbErr) { /* continue to stale local cache */ }
+    }
+    if (isQuotaError(err) && !force) {
+      const staleAch = readLocalMonthPayload('achievements', canon, targetY, targetM);
+      if (staleAch && typeof staleAch === 'object') {
+        return {
+          ok: true,
+          success: true,
+          line: canon,
+          year: targetY,
+          month: targetM,
+          sheet: `ACHIEVEMENT_${targetY}_${pad2(targetM)}`,
+          achievements: staleAch,
+          fromCache: true,
+          stale: true,
+          quotaRestricted: true
+        };
       }
-    });
+    }
+    throw err;
+  }).finally(() => {
+    if (_achievementsMonthInFlight.get(dedupeKey) === job) {
+      _achievementsMonthInFlight.delete(dedupeKey);
+    }
+  });
 
-  _achievementsMonthInFlight.set(dedupeKey, job);
+  if (!force) _achievementsMonthInFlight.set(dedupeKey, job);
   return job;
 }
 
 async function saveBatchAchievements(payload) {
-  const supabase = getSupabaseClient();
-  if (!supabase) throw createUnconfiguredError();
-  const { tables } = getRuntimeConfig();
-
   const canon = canonicalLineName(payload?.line) || String(payload?.line || '').trim();
   const year = Number(payload?.year);
   const month = Number(payload?.month);
@@ -1514,6 +2261,45 @@ async function saveBatchAchievements(payload) {
   if (!canon || !year || !month) {
     throw new Error('Parameter line, year, atau month tidak lengkap untuk simpan achievement.');
   }
+
+  if (isFirebasePrimary()) {
+    const fbSync = getFbBucketSync();
+    const normalizedRecords = records.map((item) => ({
+      ...item,
+      day: Number(item?.day || defaultDay)
+    }));
+    const res = await fbSync.applyAchievementDelta(canon, year, month, normalizedRecords);
+    invalidateSupabaseReadCaches({ actions: ['achievements', 'latest_ym'], line: canon, year, month, clearQuota: true });
+    if (records.length > 0) {
+      const resolvedDay = defaultDay || Number(records[0]?.day) || null;
+      void sendGsheetBackupWrite('ach', {
+        action: 'saveBatchAchievements',
+        altAction: 'saveAchievements',
+        source: 'firebase_dual_write',
+        timestamp: new Date().toISOString(),
+        line: canon,
+        year,
+        month,
+        day: resolvedDay,
+        records: normalizedRecords.map((item) => ({
+          nik: String(item?.nik || '').trim(),
+          name: item?.name ? String(item.name).trim() : '',
+          shift: item?.shift ? String(item.shift).trim() : 'Shift A',
+          section: item?.section ? String(item.section).trim() : '-',
+          output: item?.output !== undefined && item?.output !== null && item?.output !== '' ? Number(item.output) || 0 : 0,
+          wos: item?.wos !== undefined && item?.wos !== null && item?.wos !== '' ? Number(item.wos) || 0 : 0,
+          downtime: item?.downtime !== undefined && item?.downtime !== null && item?.downtime !== '' ? Number(item.downtime) || 0 : 0,
+          status: String(item?.status || '').trim().toUpperCase(),
+          day: item.day
+        }))
+      }).catch(() => {});
+    }
+    return { ...res, firebaseSynced: true };
+  }
+
+  const supabase = getSupabaseClient();
+  if (!supabase) throw createUnconfiguredError();
+  const { tables } = getRuntimeConfig();
 
   const toUpsertMap = new Map();
   const toDeleteByDay = new Map();
@@ -1615,6 +2401,13 @@ async function saveBatchAchievements(payload) {
         };
       })
     });
+  }
+
+  invalidateSupabaseReadCaches({ actions: ['achievements', 'latest_ym'], line: canon, year, month, clearQuota: true });
+
+  const fbSync = getFbBucketSync();
+  if (fbSync && typeof fbSync.scheduleLineMonthBackup === 'function') {
+    fbSync.scheduleLineMonthBackup('ach', canon, year, month);
   }
 
   return {
@@ -1724,66 +2517,223 @@ function mapLineTargetRowsToConfig(canonLine, rows) {
   };
 }
 
-async function fetchLineTarget(line) {
+const _lineTargetInFlight = new Map();
+let _allLineTargetsInFlight = null;
+
+async function fetchLineTarget(line, options) {
   const canon = canonicalLineName(line);
   if (!CANONICAL_LINES.includes(canon)) return null;
-  const supabase = getSupabaseClient();
-  if (!supabase) return null;
-  const { tables } = getRuntimeConfig();
+  const force = Boolean(options && options.force);
 
-  const res = await executeReadWithFallback(
-    { action: 'line_targets', line: canon },
-    async () => {
-      const { data, error } = await supabase
-        .from(tables.lineTargets)
-        .select('*')
-        .eq('line', canon)
-        .order('section', { ascending: true });
-      if (error) {
-        throw formatSupabaseError(error, `fetchLineTarget:${canon}`);
-      }
-      return { rows: data || [] };
-    },
-    `Target ${canon}`
-  );
-
-  return mapLineTargetRowsToConfig(canon, (res && res.rows) || []);
-}
-
-async function fetchAllLineTargets() {
-  const supabase = getSupabaseClient();
-  if (!supabase) return {};
-  const { tables } = getRuntimeConfig();
-
-  const { data, error } = await fetchAllPagedRows((from, to) =>
-    supabase
-      .from(tables.lineTargets)
-      .select('*')
-      .order('line', { ascending: true })
-      .order('section', { ascending: true })
-      .range(from, to)
-  );
-
-  if (error) {
-    throw formatSupabaseError(error, 'fetchAllLineTargets');
+  if (!force) {
+    const cachedAll = readFreshCache(SB_CACHE_KEYS.targets);
+    if (cachedAll && cachedAll[canon]) {
+      return cachedAll[canon];
+    }
+    if (_lineTargetInFlight.has(canon)) {
+      return _lineTargetInFlight.get(canon);
+    }
   }
 
-  const rowsByLine = new Map();
-  (data || []).forEach((row) => {
-    const canon = canonicalLineName(row.line);
-    if (!canon) return;
-    if (!rowsByLine.has(canon)) rowsByLine.set(canon, []);
-    rowsByLine.get(canon).push(row);
+  if (isFirebasePrimary()) {
+    const all = await fetchAllLineTargets({ force });
+    return (all && all[canon]) || null;
+  }
+
+  const supabase = getSupabaseClient();
+  if (!supabase) {
+    const staleAll = readStaleCache(SB_CACHE_KEYS.targets);
+    return (staleAll && staleAll[canon]) || null;
+  }
+  const { tables } = getRuntimeConfig();
+
+  const job = (async () => {
+    try {
+      const res = await executeReadWithFallback(
+        { action: 'line_targets', line: canon },
+        async () => {
+          const { data, error } = await supabase
+            .from(tables.lineTargets)
+            .select(LINE_TARGET_SELECT_COLS)
+            .eq('line', canon)
+            .order('section', { ascending: true });
+          if (error) {
+            throw formatSupabaseError(error, `fetchLineTarget:${canon}`);
+          }
+          return { rows: data || [] };
+        },
+        `Target ${canon}`,
+        { force }
+      );
+      const parsed = mapLineTargetRowsToConfig(canon, (res && res.rows) || []);
+      const existing = readStaleCache(SB_CACHE_KEYS.targets) || {};
+      existing[canon] = parsed;
+      writeCache(SB_CACHE_KEYS.targets, existing, CACHE_TTL_STATIC_MS);
+      return parsed;
+    } catch (err) {
+      const fbSync = getFbBucketSync();
+      if (fbSync && typeof fbSync.fetchTargetsBucket === 'function') {
+        try {
+          const fbRes = await fbSync.fetchTargetsBucket({ force: false });
+          if (fbRes && fbRes.ok && fbRes.lines && fbRes.lines[canon]) {
+            const lineEntry = fbRes.lines[canon];
+            const parsed = {
+              exists: true,
+              line: canon,
+              main: lineEntry.main || {},
+              matrix: lineEntry.matrix || {},
+              version: Number(lineEntry.version || 1),
+              updatedAtIso: null,
+              updatedBy: 'Firebase Backup'
+            };
+            const existing = readStaleCache(SB_CACHE_KEYS.targets) || {};
+            existing[canon] = parsed;
+            writeCache(SB_CACHE_KEYS.targets, existing, CACHE_TTL_STATIC_MS);
+            return parsed;
+          }
+        } catch (_fbErr) { /* ignore */ }
+      }
+      const staleAll = readStaleCache(SB_CACHE_KEYS.targets);
+      if (staleAll && staleAll[canon]) return staleAll[canon];
+      if (isQuotaError(err)) return null;
+      throw err;
+    }
+  })().finally(() => {
+    if (_lineTargetInFlight.get(canon) === job) _lineTargetInFlight.delete(canon);
   });
 
-  const out = {};
-  CANONICAL_LINES.forEach((line) => {
-    const parsed = mapLineTargetRowsToConfig(line, rowsByLine.get(line) || []);
-    if (parsed.exists) {
-      out[line] = parsed;
+  if (!force) _lineTargetInFlight.set(canon, job);
+  return job;
+}
+
+async function fetchAllLineTargets(options) {
+  const force = Boolean(options && options.force);
+  if (!force) {
+    const cachedAll = readFreshCache(SB_CACHE_KEYS.targets);
+    if (cachedAll && typeof cachedAll === 'object' && Object.keys(cachedAll).length > 0) {
+      return cachedAll;
     }
+    if (_allLineTargetsInFlight) return _allLineTargetsInFlight;
+  }
+
+  if (isFirebasePrimary()) {
+    const fbSync = getFbBucketSync();
+    const job = (async () => {
+      try {
+        const mf = await fbSync.fetchManifest({ force }).catch(() => null);
+        const fbRes = await fbSync.fetchTargetsBucket({
+          force: false,
+          expectedVersion: mf ? mf.targetsVersion : 0
+        });
+        const out = {};
+        if (fbRes && fbRes.ok && fbRes.lines && typeof fbRes.lines === 'object') {
+          CANONICAL_LINES.forEach((line) => {
+            const entry = fbRes.lines[line];
+            if (entry && typeof entry === 'object') {
+              out[line] = {
+                exists: true,
+                line,
+                main: entry.main || {},
+                matrix: entry.matrix || {},
+                version: Number(entry.version || 1),
+                updatedAtIso: null,
+                updatedBy: 'Firebase Firestore'
+              };
+            }
+          });
+        }
+        writeCache(SB_CACHE_KEYS.targets, out, CACHE_TTL_STATIC_MS);
+        return out;
+      } catch (_e) {
+        return readStaleCache(SB_CACHE_KEYS.targets) || {};
+      }
+    })().finally(() => {
+      if (_allLineTargetsInFlight === job) _allLineTargetsInFlight = null;
+    });
+    if (!force) _allLineTargetsInFlight = job;
+    return job;
+  }
+
+  const supabase = getSupabaseClient();
+  if (!supabase) return readStaleCache(SB_CACHE_KEYS.targets) || {};
+  const { tables } = getRuntimeConfig();
+
+  const job = (async () => {
+    try {
+      const res = await executeReadWithFallback(
+        { action: 'line_targets' },
+        async () => {
+          const { data, error } = await fetchAllPagedRows((from, to) =>
+            supabase
+              .from(tables.lineTargets)
+              .select(LINE_TARGET_SELECT_COLS)
+              .order('line', { ascending: true })
+              .order('section', { ascending: true })
+              .range(from, to)
+          );
+          if (error) {
+            throw formatSupabaseError(error, 'fetchAllLineTargets');
+          }
+          return { rows: data || [] };
+        },
+        'All Line Targets',
+        { force }
+      );
+
+      const rowsByLine = new Map();
+      ((res && res.rows) || []).forEach((row) => {
+        const canon = canonicalLineName(row.line);
+        if (!canon) return;
+        if (!rowsByLine.has(canon)) rowsByLine.set(canon, []);
+        rowsByLine.get(canon).push(row);
+      });
+
+      const out = {};
+      CANONICAL_LINES.forEach((line) => {
+        const parsed = mapLineTargetRowsToConfig(line, rowsByLine.get(line) || []);
+        if (parsed.exists) {
+          out[line] = parsed;
+        }
+      });
+      writeCache(SB_CACHE_KEYS.targets, out, CACHE_TTL_STATIC_MS);
+      return out;
+    } catch (err) {
+      const fbSync = getFbBucketSync();
+      if (fbSync && typeof fbSync.fetchTargetsBucket === 'function') {
+        try {
+          const fbRes = await fbSync.fetchTargetsBucket({ force: false });
+          if (fbRes && fbRes.ok && fbRes.lines && typeof fbRes.lines === 'object' && Object.keys(fbRes.lines).length > 0) {
+            const out = {};
+            CANONICAL_LINES.forEach((line) => {
+              const entry = fbRes.lines[line];
+              if (entry && typeof entry === 'object') {
+                out[line] = {
+                  exists: true,
+                  line,
+                  main: entry.main || {},
+                  matrix: entry.matrix || {},
+                  version: Number(entry.version || 1),
+                  updatedAtIso: null,
+                  updatedBy: 'Firebase Backup'
+                };
+              }
+            });
+            writeCache(SB_CACHE_KEYS.targets, out, CACHE_TTL_STATIC_MS);
+            return out;
+          }
+        } catch (_fbErr) { /* ignore */ }
+      }
+      const staleAll = readStaleCache(SB_CACHE_KEYS.targets);
+      if (staleAll && typeof staleAll === 'object') return staleAll;
+      if (isQuotaError(err)) return {};
+      throw err;
+    }
+  })().finally(() => {
+    if (_allLineTargetsInFlight === job) _allLineTargetsInFlight = null;
   });
-  return out;
+
+  if (!force) _allLineTargetsInFlight = job;
+  return job;
 }
 
 async function saveLineTarget(line, cfg, meta) {
@@ -1791,16 +2741,22 @@ async function saveLineTarget(line, cfg, meta) {
   if (!CANONICAL_LINES.includes(canon)) {
     throw new Error(`Line tidak valid untuk target server: ${line}`);
   }
+  const cleanMain = sanitizeMainMap(cfg && cfg.main);
+  const cleanMatrix = sanitizeMatrixMap(cfg && cfg.matrix);
+  const updatedByRaw = (meta && meta.updatedBy) ? String(meta.updatedBy) : 'Monitoring Line';
+  const updatedBy = updatedByRaw.trim().slice(0, 80) || 'Monitoring Line';
+
+  if (isFirebasePrimary()) {
+    const fbSync = getFbBucketSync();
+    const res = await fbSync.saveSingleLineTarget(canon, cleanMain, cleanMatrix, { updatedBy });
+    invalidateSupabaseReadCaches({ actions: ['line_targets'], line: canon, clearQuota: true });
+    return { ...res, updatedBy, firebaseSynced: true };
+  }
+
   const supabase = getSupabaseClient();
   if (!supabase) throw createUnconfiguredError();
   const { tables } = getRuntimeConfig();
-
-  const cleanMain = sanitizeMainMap(cfg && cfg.main);
-  const cleanMatrix = sanitizeMatrixMap(cfg && cfg.matrix);
   const allSections = Array.from(new Set([...Object.keys(cleanMain), ...Object.keys(cleanMatrix)]));
-
-  const updatedByRaw = (meta && meta.updatedBy) ? String(meta.updatedBy) : 'Monitoring Line';
-  const updatedBy = updatedByRaw.trim().slice(0, 80) || 'Monitoring Line';
 
   const { data: existingRows } = await supabase
     .from(tables.lineTargets)
@@ -1853,6 +2809,13 @@ async function saveLineTarget(line, cfg, meta) {
       .in('section', removedSections);
   }
 
+  invalidateSupabaseReadCaches({ actions: ['line_targets'], line: canon, clearQuota: true });
+
+  const fbSync = getFbBucketSync();
+  if (fbSync && typeof fbSync.scheduleTargetsBackup === 'function') {
+    fbSync.scheduleTargetsBackup();
+  }
+
   return {
     ok: true,
     line: canon,
@@ -1869,18 +2832,19 @@ async function saveLineTarget(line, cfg, meta) {
 async function executeQuery(_target, params) {
   const p = params || {};
   const action = String(p.action || '').trim();
+  const force = Boolean(p.forceGsheet || p.force);
 
   if (action === 'getManpower') {
-    const data = await fetchMasterManpower({ forceGsheet: Boolean(p.forceGsheet || p.force) });
+    const data = await fetchMasterManpower({ forceGsheet: force });
     return { ok: true, status: 'success', data };
   }
 
   if (action === 'getAttendance') {
-    return fetchAttendanceMonth(p.line, p.year, p.month);
+    return fetchAttendanceMonth(p.line, p.year, p.month, { force });
   }
 
   if (action === 'getAchievements') {
-    return fetchAchievementsMonth(p.line, p.year, p.month);
+    return fetchAchievementsMonth(p.line, p.year, p.month, { force });
   }
 
   throw new Error(`Action query Supabase tidak dikenali: ${action || '(kosong)'}`);
@@ -1932,11 +2896,8 @@ function registerUnloadCleanup(cleanupFn) {
 function subscribeLineTarget(line, onUpdate, onError) {
   const canon = canonicalLineName(line);
   if (!CANONICAL_LINES.includes(canon)) return () => {};
-  const supabase = getSupabaseClient();
-  if (!supabase) return () => {};
-  const { tables } = getRuntimeConfig();
+  if (!isFirebasePrimary() && !getSupabaseClient()) return () => {};
 
-  // Clean up any previous subscription for the same line before creating a new channel
   const prevStop = _activeLineTargetStops.get(canon);
   if (typeof prevStop === 'function') {
     try { prevStop(); } catch (_e) { /* ignore */ }
@@ -1944,264 +2905,68 @@ function subscribeLineTarget(line, onUpdate, onError) {
   }
 
   let disposed = false;
-  let debounceTimer = null;
 
-  const pullAndEmit = async () => {
-    if (disposed) return;
+  // Single cache-respecting initial pull; cross-tab updates flow via BroadcastChannel / localStorage / SSE
+  // Supabase Realtime WebSockets are intentionally disabled to preserve Realtime message quota.
+  (async () => {
     try {
       const parsed = await fetchLineTarget(canon);
       if (!disposed && parsed && typeof onUpdate === 'function') {
-        onUpdate({ ...parsed, fromCache: false, hasPendingWrites: false });
+        onUpdate({ ...parsed, fromCache: true, hasPendingWrites: false });
       }
     } catch (err) {
       if (!disposed && typeof onError === 'function') {
         onError(err);
       }
     }
-  };
+  })();
 
-  // Initial fetch
-  pullAndEmit();
-
-  const channelName = `realtime_line_targets_${canon.replace(/\s+/g, '_')}`;
-  const hasSpaces = /\s/.test(canon);
-  const targetSubConfig = hasSpaces
-    ? { event: '*', schema: 'public', table: tables.lineTargets }
-    : { event: '*', schema: 'public', table: tables.lineTargets, filter: `line=eq.${canon}` };
-  const channel = supabase
-    .channel(channelName)
-    .on(
-      'postgres_changes',
-      targetSubConfig,
-      (payload) => {
-        if (disposed) return;
-        if (hasSpaces) {
-          const evLine = canonicalLineName(payload?.new?.line || payload?.old?.line);
-          if (evLine && evLine !== canon) return;
-        }
-        if (debounceTimer) clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(pullAndEmit, 1000);
-      }
-    )
-    .subscribe((status, err) => {
-      if (disposed) return;
-      if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-        if (typeof onError === 'function' && err) onError(err);
-        if (debounceTimer) clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(pullAndEmit, 3000);
-      }
-    });
-
-  let detachUnload = () => {};
   const stop = () => {
-    if (disposed) return;
     disposed = true;
-    detachUnload();
-    if (debounceTimer) clearTimeout(debounceTimer);
     if (_activeLineTargetStops.get(canon) === stop) {
       _activeLineTargetStops.delete(canon);
     }
-    try {
-      supabase.removeChannel(channel);
-    } catch (_e) { /* ignore */ }
   };
 
-  detachUnload = registerUnloadCleanup(stop);
   _activeLineTargetStops.set(canon, stop);
   return stop;
 }
 
-function subscribeAllLineTargets(onLineUpdate, onError) {
-  const supabase = getSupabaseClient();
-  if (!supabase) return () => {};
-  const { tables } = getRuntimeConfig();
-
-  // Clean up any previous channel before creating a new one
+function subscribeAllLineTargets(_onLineUpdate, _onError) {
   if (typeof _activeAllLineTargetsStop === 'function') {
     try { _activeAllLineTargetsStop(); } catch (_e) { /* ignore */ }
     _activeAllLineTargetsStop = null;
   }
-
-  let disposed = false;
-  const pendingLines = new Set();
-  let debounceTimer = null;
-
-  const flushLines = async () => {
-    if (disposed || pendingLines.size === 0) return;
-    const lines = Array.from(pendingLines);
-    pendingLines.clear();
-    for (const canon of lines) {
-      try {
-        const parsed = await fetchLineTarget(canon);
-        if (!disposed && parsed && typeof onLineUpdate === 'function') {
-          onLineUpdate(parsed);
-        }
-      } catch (err) {
-        if (!disposed && typeof onError === 'function') onError(err);
-      }
-    }
-  };
-
-  const channelName = 'realtime_all_line_targets_singleton';
-  const channel = supabase
-    .channel(channelName)
-    .on(
-      'postgres_changes',
-      {
-        event: '*',
-        schema: 'public',
-        table: tables.lineTargets
-      },
-      (payload) => {
-        if (disposed) return;
-        const rawLine = (payload?.new && payload.new.line) || (payload?.old && payload.old.line);
-        const canon = canonicalLineName(rawLine);
-        if (canon && CANONICAL_LINES.includes(canon)) {
-          pendingLines.add(canon);
-        } else {
-          CANONICAL_LINES.forEach((l) => pendingLines.add(l));
-        }
-        if (debounceTimer) clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(flushLines, 1000);
-      }
-    )
-    .subscribe((status, err) => {
-      if (disposed) return;
-      if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-        if (typeof onError === 'function' && err) onError(err);
-      }
-    });
-
-  let detachUnload = () => {};
+  // Supabase Realtime WebSockets are disabled to save Realtime quota;
+  // initial bulk pull happens via fetchAllLineTargets() and local edits sync via BroadcastChannel / SSE.
   const stop = () => {
-    if (disposed) return;
-    disposed = true;
-    detachUnload();
-    if (debounceTimer) clearTimeout(debounceTimer);
     if (_activeAllLineTargetsStop === stop) {
       _activeAllLineTargetsStop = null;
     }
-    try {
-      supabase.removeChannel(channel);
-    } catch (_e) { /* ignore */ }
   };
-
-  detachUnload = registerUnloadCleanup(stop);
   _activeAllLineTargetsStop = stop;
   return stop;
 }
 
 /**
- * Subscribes to Supabase Realtime `postgres_changes` ONLY on lightweight tables
- * (`manpower`, `mp_transfer_logs`, `line_targets`) with a strict 1500ms debounce,
- * single-channel-per-page singleton guard, and automatic unload teardown.
- * Bulk transactional tables (`attendance_records`, `achievement_records`) are intentionally
- * NOT subscribed to prevent Realtime message storms during batch upserts.
+ * Disabled Supabase Realtime WebSockets to eliminate Realtime message quota exhaustion
+ * (`exceed_realtime_message_count_quota` / `wss://.../realtime/v1/websocket` 402 storms).
+ * Cross-tab & cross-iframe updates continue via BroadcastChannel, localStorage events, Express SSE,
+ * and low-frequency cached polling.
  */
-function subscribeRealtimeTables(options) {
-  const opts = options || {};
-  const supabase = getSupabaseClient();
-  if (!supabase) return { stop: () => {}, isActive: false };
-
-  // Singleton guard: clean up any previous Realtime channel on this page before creating one
+function subscribeRealtimeTables(_options) {
   if (_activeRealtimeTablesSub && typeof _activeRealtimeTablesSub.stop === 'function') {
     try { _activeRealtimeTablesSub.stop(); } catch (_e) { /* ignore */ }
     _activeRealtimeTablesSub = null;
   }
-
-  const { tables } = getRuntimeConfig();
-  const canonLine = opts.line ? (canonicalLineName(opts.line) || opts.line) : '';
-  const onTableChange = typeof opts.onTableChange === 'function' ? opts.onTableChange : () => {};
-  const onReconnect = typeof opts.onReconnect === 'function' ? opts.onReconnect : () => {};
-  const debounceMs = Math.max(1500, Number(opts.debounceMs) || 1500);
-
-  let disposed = false;
-  let hadDisconnect = false;
-  let debounceTimer = null;
-  const changedKinds = new Set();
-
-  const flushChanges = () => {
-    if (disposed || changedKinds.size === 0) return;
-    const batch = Array.from(changedKinds);
-    changedKinds.clear();
-    onTableChange({
-      kinds: batch,
-      line: canonLine,
-      masterChanged: batch.includes('manpower'),
-      lineTargetsChanged: batch.includes('line_targets'),
-      absChanged: false,
-      achChanged: false,
-      orphanAlertsChanged: batch.includes('orphan_alerts')
-    });
-  };
-
-  const queueKind = (kind) => {
-    if (disposed) return;
-    changedKinds.add(kind);
-    if (debounceTimer) clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(flushChanges, debounceMs);
-  };
-
-  const channelName = `realtime_light_${(canonLine || 'global').replace(/\s+/g, '_')}_singleton`;
-  let channel = supabase.channel(channelName);
-
-  channel = channel.on(
-    'postgres_changes',
-    { event: '*', schema: 'public', table: tables.manpower },
-    () => queueKind('manpower')
-  );
-
-  channel = channel.on(
-    'postgres_changes',
-    { event: '*', schema: 'public', table: tables.transferLogs },
-    () => queueKind('orphan_alerts')
-  );
-
-  const hasSpaces = Boolean(canonLine && /\s/.test(canonLine));
-  const targetLineFilter = (canonLine && !hasSpaces) ? `line=eq.${canonLine}` : undefined;
-  channel = channel.on(
-    'postgres_changes',
-    targetLineFilter
-      ? { event: '*', schema: 'public', table: tables.lineTargets, filter: targetLineFilter }
-      : { event: '*', schema: 'public', table: tables.lineTargets },
-    (payload) => {
-      if (canonLine && hasSpaces) {
-        const evLine = canonicalLineName(payload?.new?.line || payload?.old?.line);
-        if (evLine && evLine !== canonLine) return;
-      }
-      queueKind('line_targets');
-    }
-  );
-
-  channel.subscribe((status) => {
-    if (disposed) return;
-    if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
-      hadDisconnect = true;
-    } else if (status === 'SUBSCRIBED' && hadDisconnect) {
-      hadDisconnect = false;
-      onReconnect();
-    }
-  });
-
-  let detachUnload = () => {};
   const handle = {
-    isActive: true,
+    isActive: false,
     stop: () => {
-      if (disposed) return;
-      disposed = true;
-      handle.isActive = false;
-      detachUnload();
-      if (debounceTimer) clearTimeout(debounceTimer);
       if (_activeRealtimeTablesSub === handle) {
         _activeRealtimeTablesSub = null;
       }
-      try {
-        supabase.removeChannel(channel);
-      } catch (_e) { /* ignore */ }
     }
   };
-
-  detachUnload = registerUnloadCleanup(handle.stop);
   _activeRealtimeTablesSub = handle;
   return handle;
 }
@@ -2431,6 +3196,9 @@ async function migrateAchievementRecordsToSupabase(records, onProgress) {
 }
 
 async function testConnection() {
+  if (isFirebasePrimary()) {
+    return getFbBucketSync().testConnection();
+  }
   if (!isSupabaseConfigured()) {
     return { ok: false, configured: false, reason: 'Kredensial Supabase masih menggunakan placeholder di config.js.' };
   }
@@ -2451,6 +3219,10 @@ const SupabaseSyncApi = {
   CANONICAL_LINES,
   canonicalLineName,
   isSupabaseConfigured,
+  isQuotaError,
+  isQuotaCooldownActive,
+  clearQuotaCooldown,
+  invalidateSupabaseReadCaches,
   getSupabaseClient,
   fetchMasterManpower,
   overwriteMasterManpower,

@@ -1016,6 +1016,7 @@
     if (!showFeedback && _initialSyncInFlight) {
       return _initialSyncInFlight;
     }
+    const forceSync = Boolean(showFeedback);
     const syncBtn = document.getElementById('btnForceRefreshLine') || document.getElementById('btnSyncGsheets');
     const hasCachedMaster = Array.isArray(masterManpowerPool) && masterManpowerPool.length > 0;
 
@@ -1023,13 +1024,13 @@
     beginLoadStage(hasCachedMaster ? 'data' : 'master', hasCachedMaster ? 55 : 25);
 
     const flushTask = (typeof C.flushPendingSyncQueue === 'function')
-      ? C.flushPendingSyncQueue({ force: true, silent: true }).catch(() => null)
+      ? C.flushPendingSyncQueue({ force: forceSync, silent: true }).catch(() => null)
       : Promise.resolve(null);
 
     const runSync = flushTask.then(() => {
-      const masterTask = (!showFeedback && hasCachedMaster)
+      const masterTask = (!forceSync && hasCachedMaster)
         ? Promise.resolve(masterManpowerPool)
-        : C.fetchMasterManpowerFromGsheets({ forceGsheet: Boolean(showFeedback) });
+        : C.fetchMasterManpowerFromGsheets({ forceGsheet: forceSync, force: forceSync });
 
       return masterTask
         .then(pulled => {
@@ -1046,7 +1047,7 @@
             setLoadStage('data', 60);
           }
           // Single lightweight fetch for active month; max 1 fallback to latest active month if empty
-          return fetchAttendanceFromGoogleSheets(currentYear, currentMonth, false, true);
+          return fetchAttendanceFromGoogleSheets(currentYear, currentMonth, false, true, { force: forceSync });
         })
         .catch(err => {
           if (err && err.htmlError) {
@@ -1055,7 +1056,7 @@
             C.showToast('Gagal mengambil Master MP dari Supabase. Menggunakan data tersimpan.');
           }
           setLoadStage('data', 60);
-          return fetchAttendanceFromGoogleSheets(currentYear, currentMonth, false, true);
+          return fetchAttendanceFromGoogleSheets(currentYear, currentMonth, false, true, { force: forceSync });
         });
     }).finally(() => {
       if (syncBtn) syncBtn.disabled = false;
@@ -1071,10 +1072,11 @@
     return runSync;
   }
 
-  function fetchAttendanceFromGoogleSheets(y, m, silent, autoDetectActiveMonth) {
+  function fetchAttendanceFromGoogleSheets(y, m, silent, autoDetectActiveMonth, options) {
+    const force = Boolean(options && options.force);
     beginLoadStage('data', 60);
     let fetchSucceeded = false;
-    return C.gsheetGet('abs', { action: 'getAttendance', year: y, month: m, line: ACTIVE_LINE }, SCRIPT_URL)
+    return C.gsheetGet('abs', { action: 'getAttendance', year: y, month: m, line: ACTIVE_LINE }, SCRIPT_URL, { force })
       .then(res => {
         fetchSucceeded = true;
         const result = C.parseAttendanceResponse(res, y, m);
@@ -1104,10 +1106,10 @@
           return result;
         }
 
-        // If requested month has 0 records on initial load, probe GSheets default active sheet (no year/month)
-        if (autoDetectActiveMonth) {
+        // If requested month has 0 records on initial load, probe active sheet (skip when serving quota-restricted cache)
+        if (autoDetectActiveMonth && !(res && res.quotaRestricted)) {
           setLoadStage('fallback', 80);
-          return C.gsheetGet('abs', { action: 'getAttendance', line: ACTIVE_LINE }, SCRIPT_URL)
+          return C.gsheetGet('abs', { action: 'getAttendance', line: ACTIVE_LINE }, SCRIPT_URL, { force })
             .then(fallbackRes => {
               const fb = C.parseAttendanceResponse(fallbackRes);
               if (fb.totalEntries > 0 && fb.year && fb.month) {
@@ -1181,8 +1183,9 @@
         return result;
       })
       .catch(err => {
+        console.error(`[Attendance] Gagal mengambil data ${ACTIVE_LINE} ${y}-${C.pad2(m)}:`, err);
         if (err && (err.htmlError || (!silent && err.message))) {
-          C.showToast(err.message);
+          C.showToast(err.message, { level: 'error', error: err });
         }
       })
       .finally(() => {

@@ -46,12 +46,298 @@
         }
       },
       "required": ["line", "main", "matrix", "updatedAt", "version"]
+    },
+    "SyncManifest": {
+      "title": "SyncManifest",
+      "description": "Single-document version manifest (1 read per refresh check) untuk mendeteksi perubahan bucket tanpa membaca ulang dokumen yang tidak berubah.",
+      "type": "object",
+      "properties": {
+        "schemaVersion": {
+          "type": "number",
+          "description": "Versi skema bucketing Firestore (1)"
+        },
+        "masterVersion": {
+          "type": "number",
+          "description": "Timestamp/versi bucket Master MP"
+        },
+        "targetsVersion": {
+          "type": "number",
+          "description": "Timestamp/versi bucket seluruh Target Proses"
+        },
+        "logsVersion": {
+          "type": "number",
+          "description": "Timestamp/versi bucket Exclusions & Orphan Alerts"
+        },
+        "bucketVersions": {
+          "type": "object",
+          "description": "Peta versi per bucket dokumen ({ [bucketKey]: versionNumber })"
+        },
+        "activeYm": {
+          "type": "object",
+          "description": "Bulan aktif terbaru per line ({ [lineName]: 'YYYY-MM' })"
+        },
+        "lastSource": {
+          "type": "string",
+          "description": "Sumber backup terakhir (gsheets, supabase, app)",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan server (request.time)"
+        },
+        "updatedBy": {
+          "type": "string",
+          "description": "Label proses/perangkat yang memperbarui manifest",
+          "minLength": 1,
+          "maxLength": 80
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "masterVersion",
+        "targetsVersion",
+        "logsVersion",
+        "bucketVersions",
+        "activeYm",
+        "lastSource",
+        "updatedAt",
+        "updatedBy"
+      ]
+    },
+    "MasterBucket": {
+      "title": "MasterBucket",
+      "description": "Satu dokumen bucket kompak berisi seluruh Master Manpower (1 read untuk semua 428+ karyawan).",
+      "type": "object",
+      "properties": {
+        "schemaVersion": { "type": "number" },
+        "version": { "type": "number" },
+        "count": { "type": "number" },
+        "records": {
+          "type": "object",
+          "description": "Peta seluruh MP berdasarkan NIK dengan field ringkas (na, l, s, sh, p, j, m, on, nc, el)"
+        },
+        "nikHistory": {
+          "type": "object",
+          "description": "Riwayat perubahan NIK MP"
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        }
+      },
+      "required": ["schemaVersion", "version", "count", "records", "nikHistory", "source", "updatedAt", "updatedBy"]
+    },
+    "TargetsBucket": {
+      "title": "TargetsBucket",
+      "description": "Satu dokumen bucket berisi konfigurasi target proses seluruh 8 line (1 read untuk semua line).",
+      "type": "object",
+      "properties": {
+        "schemaVersion": { "type": "number" },
+        "version": { "type": "number" },
+        "lines": {
+          "type": "object",
+          "description": "Peta { [CANONICAL_LINE]: { main, matrix, version } }"
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        }
+      },
+      "required": ["schemaVersion", "version", "lines", "source", "updatedAt", "updatedBy"]
+    },
+    "LogsBucket": {
+      "title": "LogsBucket",
+      "description": "Satu dokumen bucket berisi daftar exclusions line dan orphan MP alerts (1 read).",
+      "type": "object",
+      "properties": {
+        "schemaVersion": { "type": "number" },
+        "version": { "type": "number" },
+        "exclusions": {
+          "type": "object",
+          "description": "Peta exclusions aktif keyed by id"
+        },
+        "orphanAlerts": {
+          "type": "object",
+          "description": "Peta orphan alerts aktif keyed by nik"
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        }
+      },
+      "required": ["schemaVersion", "version", "exclusions", "orphanAlerts", "source", "updatedAt", "updatedBy"]
+    },
+    "AttendanceBucket": {
+      "title": "AttendanceBucket",
+      "description": "Satu dokumen bucket absensi per line per bulan (1 read per line-bulan).",
+      "type": "object",
+      "properties": {
+        "line": {
+          "type": "string",
+          "enum": ["ACCESSORIES", "CAT", "CRIMPING", "CUTTING", "JOINTING", "MVVS", "SMV", "WIRE COLLECT"],
+          "minLength": 2,
+          "maxLength": 32
+        },
+        "year": { "type": "number" },
+        "month": { "type": "number" },
+        "version": { "type": "number" },
+        "entryCount": { "type": "number" },
+        "data": {
+          "type": "object",
+          "description": "Peta { [nik]: { [dayStr]: status } }"
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        }
+      },
+      "required": ["line", "year", "month", "version", "entryCount", "data", "source", "updatedAt", "updatedBy"]
+    },
+    "AchievementBucket": {
+      "title": "AchievementBucket",
+      "description": "Satu dokumen bucket achievement per line per bulan (1 read per line-bulan).",
+      "type": "object",
+      "properties": {
+        "line": {
+          "type": "string",
+          "enum": ["ACCESSORIES", "CAT", "CRIMPING", "CUTTING", "JOINTING", "MVVS", "SMV", "WIRE COLLECT"],
+          "minLength": 2,
+          "maxLength": 32
+        },
+        "year": { "type": "number" },
+        "month": { "type": "number" },
+        "version": { "type": "number" },
+        "entryCount": { "type": "number" },
+        "OUTPUT": { "type": "object" },
+        "WOS": { "type": "object" },
+        "DOWNTIME": { "type": "object" },
+        "STATUS": { "type": "object" },
+        "WC_PP_META": { "type": "object" },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        }
+      },
+      "required": ["line", "year", "month", "version", "entryCount", "OUTPUT", "WOS", "DOWNTIME", "STATUS", "source", "updatedAt", "updatedBy"]
+    },
+    "MonthBundleBucket": {
+      "title": "MonthBundleBucket",
+      "description": "Satu dokumen bundle gabungan seluruh 8 line (Absensi + Achievement) untuk 1 bulan — 1 read untuk Portal/Resume seluruh line.",
+      "type": "object",
+      "properties": {
+        "year": { "type": "number" },
+        "month": { "type": "number" },
+        "version": { "type": "number" },
+        "attendance": {
+          "type": "object",
+          "description": "Peta { [CANONICAL_LINE]: { [nik]: { [dayStr]: status } } }"
+        },
+        "achievements": {
+          "type": "object",
+          "description": "Peta { [CANONICAL_LINE]: { OUTPUT, WOS, DOWNTIME, STATUS, WC_PP_META? } }"
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        }
+      },
+      "required": ["year", "month", "version", "attendance", "achievements", "source", "updatedAt", "updatedBy"]
     }
   },
   "firestore": {
     "/line_targets/{lineId}": {
       "schema": { "$ref": "#/entities/LineTarget" },
       "description": "Dokumen konfigurasi Target Proses bersama untuk masing-masing dari 8 line produksi."
+    },
+    "/meta/{docId}": {
+      "schema": { "$ref": "#/entities/SyncManifest" },
+      "description": "Manifest versi tunggal (/meta/manifest) — 1 read untuk cek pembaruan seluruh bucket."
+    },
+    "/buckets_master/{docId}": {
+      "schema": { "$ref": "#/entities/MasterBucket" },
+      "description": "Bucket tunggal seluruh Master MP (/buckets_master/current)."
+    },
+    "/buckets_targets/{docId}": {
+      "schema": { "$ref": "#/entities/TargetsBucket" },
+      "description": "Bucket tunggal target seluruh 8 line (/buckets_targets/all)."
+    },
+    "/buckets_logs/{docId}": {
+      "schema": { "$ref": "#/entities/LogsBucket" },
+      "description": "Bucket tunggal exclusions dan orphan alerts (/buckets_logs/current)."
+    },
+    "/buckets_attendance/{bucketId}": {
+      "schema": { "$ref": "#/entities/AttendanceBucket" },
+      "description": "Bucket absensi per line per bulan ({LINE}_{YYYY}_{MM})."
+    },
+    "/buckets_achievements/{bucketId}": {
+      "schema": { "$ref": "#/entities/AchievementBucket" },
+      "description": "Bucket achievement per line per bulan ({LINE}_{YYYY}_{MM})."
+    },
+    "/buckets_month_bundle/{ymId}": {
+      "schema": { "$ref": "#/entities/MonthBundleBucket" },
+      "description": "Bucket gabungan absensi & achievement 8 line per bulan ({YYYY}_{MM}) untuk 1 read di Portal/Resume."
     }
   }
 }

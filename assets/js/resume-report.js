@@ -4225,13 +4225,17 @@
           batch.map(({ ln, mk, isFirst }) =>
             C.forceRefreshLineFromGsheets(ln, year, month, {
               module: 'both',
+              force: Boolean(forceRefresh),
               includeMaster: forceRefresh && isFirst
             })
               .then((res) => {
                 fetchedMonthKeys.add(mk);
                 return res;
               })
-              .catch(() => null)
+              .catch((err) => {
+                console.error(`[Resume] Gagal mengambil data ${ln} ${year}-${C.pad2(month)}:`, err);
+                return null;
+              })
           )
         );
         batchResults.forEach((r) => {

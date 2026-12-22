@@ -400,6 +400,75 @@ function normalizeCanonicalLineForProxy(raw) {
   return SB_CANONICAL_LINES.has(mapped) ? mapped : '';
 }
 
+const SB_MANPOWER_SELECT_COLS = 'nik,mp_id,name,line,section,shift,proses,join_date,old_nik,nik_change_date,explicit_line';
+const SB_LINE_TARGET_SELECT_COLS = 'line,section,target_output,target_wos,pct_lt1m,pct_1_3m,pct_4_6m,pct_6_12m,pct_gt1y,version,updated_at,updated_by';
+const _sbReadCache = new Map();
+const SB_READ_CACHE_MAX = 250;
+let _sbServerQuotaRestrictedUntil = 0;
+
+function isQuotaRestrictedBodyOrStatus(status, bodyText) {
+  if (status === 402) return true;
+  const s = String(bodyText || '').toLowerCase();
+  return s.includes('exceed_egress_quota') || s.includes('exceed_realtime_message_count_quota') || s.includes('spend cap') || s.includes('payment required');
+}
+
+function getServerReadCacheTtlMs(action, year, month) {
+  if (action === 'manpower' || action === 'line_targets' || action === 'exclusions' || action === 'orphan_alerts') {
+    return 10 * 60 * 1000; // 10 minutes
+  }
+  if (action === 'latest_ym') {
+    return 5 * 60 * 1000;
+  }
+  if (action === 'attendance' || action === 'achievements') {
+    const now = new Date();
+    const curYm = now.getFullYear() * 12 + (now.getMonth() + 1);
+    const reqYm = Number(year || 0) * 12 + Number(month || 0);
+    if (reqYm > 0 && reqYm < curYm) {
+      return 60 * 60 * 1000; // Historical completed months: 60 minutes
+    }
+    return 5 * 60 * 1000; // Active month: 5 minutes
+  }
+  return 5 * 60 * 1000;
+}
+
+function setServerReadCache(key, data, ttlMs) {
+  if (!key || !data) return;
+  if (_sbReadCache.size >= SB_READ_CACHE_MAX) {
+    const firstKey = _sbReadCache.keys().next().value;
+    if (firstKey !== undefined) _sbReadCache.delete(firstKey);
+  }
+  _sbReadCache.set(key, { data, expiresAt: Date.now() + ttlMs, cachedAt: Date.now() });
+}
+
+function invalidateServerReadCache(opts) {
+  const o = opts || {};
+  const action = String(o.action || '').trim().toLowerCase();
+  const line = o.line ? normalizeCanonicalLineForProxy(o.line) : '';
+  const year = o.year ? String(Number(o.year)) : '';
+  const month = o.month ? String(Number(o.month)) : '';
+
+  if (o.clearQuota) {
+    _sbServerQuotaRestrictedUntil = 0;
+  }
+
+  for (const key of Array.from(_sbReadCache.keys())) {
+    const [kAction, , kLine, kYear, kMonth] = key.split('|');
+    if (action && kAction !== action) continue;
+    if (line && kLine && kLine !== line) continue;
+    if (year && kYear && kYear !== year) continue;
+    if (month && kMonth && kMonth !== month) continue;
+    _sbReadCache.delete(key);
+    if (action === 'attendance' || action === 'achievements') {
+      // Also clear latest_ym for this line
+      for (const lk of Array.from(_sbReadCache.keys())) {
+        if (lk.startsWith('latest_ym|') && (!line || lk.includes(`|${line}|`))) {
+          _sbReadCache.delete(lk);
+        }
+      }
+    }
+  }
+}
+
 async function fetchSupabaseRestPage(baseUrl, anonKey, tableName, queryParams, from, to, requestCount) {
   const endpoint = new URL(`/rest/v1/${tableName}`, baseUrl);
   Object.keys(queryParams || {}).forEach((k) => {
@@ -432,7 +501,14 @@ async function fetchSupabaseRestPage(baseUrl, anonKey, tableName, queryParams, f
       clearTimeout(timer);
       if (!res.ok) {
         const bodyText = await res.text().catch(() => '');
+        const isQuota = isQuotaRestrictedBodyOrStatus(res.status, bodyText);
+        if (isQuota) {
+          _sbServerQuotaRestrictedUntil = Date.now() + 10 * 60 * 1000;
+        }
         const err = new Error(`Supabase REST HTTP ${res.status}: ${bodyText.slice(0, 180)}`);
+        err.statusCode = isQuota ? 402 : res.status;
+        err.isQuotaError = isQuota;
+        // NEVER retry 4xx errors (400, 401, 402, 403, 404)
         if (res.status >= 500 && attempt === 0) {
           lastErr = err;
           await new Promise((r) => setTimeout(r, 350));
@@ -448,6 +524,9 @@ async function fetchSupabaseRestPage(baseUrl, anonKey, tableName, queryParams, f
     } catch (err) {
       clearTimeout(timer);
       lastErr = err;
+      if ((err && err.statusCode && err.statusCode >= 400 && err.statusCode < 500) || (err && err.isQuotaError)) {
+        throw err;
+      }
       if (attempt === 0) {
         await new Promise((r) => setTimeout(r, 350));
         continue;
@@ -495,6 +574,75 @@ async function fetchSupabaseAllRowsViaProxy(baseUrl, anonKey, tableName, queryPa
 
 const _sbProxyInFlight = new Map();
 
+app.post('/api/supabase-cache-invalidate', (req, res) => {
+  const b = req.body || {};
+  const actions = Array.isArray(b.actions) ? b.actions : (b.action ? [b.action] : ['']);
+  actions.forEach((act) => {
+    invalidateServerReadCache({
+      action: act,
+      line: b.line,
+      year: b.year,
+      month: b.month,
+      clearQuota: Boolean(b.clearQuota)
+    });
+  });
+  res.json({ ok: true, cacheSize: _sbReadCache.size });
+});
+
+const _FB_LINE_MONTH_ID_RE = /^(ACCESSORIES|CAT|CRIMPING|CUTTING|JOINTING|MVVS|SMV|WIRE_COLLECT)_20[2-9][0-9]_(0[1-9]|1[0-2])$/;
+const _FB_YM_ID_RE = /^20[2-9][0-9]_(0[1-9]|1[0-2])$/;
+let _fbAppletCfgCache = null;
+
+function getFirebaseAppletConfig() {
+  if (_fbAppletCfgCache) return _fbAppletCfgCache;
+  try {
+    const raw = fs.readFileSync(path.join(__dirname, 'firebase-applet-config.json'), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.projectId && parsed.firestoreDatabaseId && parsed.apiKey) {
+      _fbAppletCfgCache = parsed;
+      return parsed;
+    }
+  } catch (_e) { /* ignore */ }
+  return null;
+}
+
+function isAllowedFirestoreBucketDoc(col, docId) {
+  if (col === 'meta') return docId === 'manifest';
+  if (col === 'buckets_master') return docId === 'current';
+  if (col === 'buckets_targets') return docId === 'all';
+  if (col === 'buckets_logs') return docId === 'current';
+  if (col === 'buckets_attendance' || col === 'buckets_achievements') {
+    return _FB_LINE_MONTH_ID_RE.test(docId);
+  }
+  if (col === 'buckets_month_bundle') return _FB_YM_ID_RE.test(docId);
+  return false;
+}
+
+app.get('/api/firestore-doc', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const col = String(req.query.col || '').trim();
+  const docId = String(req.query.id || '').trim();
+  if (!isAllowedFirestoreBucketDoc(col, docId)) {
+    return res.status(400).json({ ok: false, error: 'Dokumen Firestore tidak diizinkan.' });
+  }
+  const cfg = getFirebaseAppletConfig();
+  if (!cfg) {
+    return res.status(503).json({ ok: false, error: 'Konfigurasi firebase-applet-config.json belum tersedia.' });
+  }
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents/${encodeURIComponent(col)}/${encodeURIComponent(docId)}?key=${encodeURIComponent(cfg.apiKey)}`;
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 9000);
+  try {
+    const upstream = await fetch(url, { method: 'GET', cache: 'no-store', signal: ac.signal });
+    const text = await upstream.text();
+    res.status(upstream.status).type('application/json').send(text);
+  } catch (err) {
+    res.status(502).json({ ok: false, error: err?.name === 'AbortError' ? 'Timeout koneksi server ke Firestore.' : (err?.message || String(err)) });
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
 app.get('/api/supabase-read', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const { baseUrl, anonKey } = getServerSupabaseConfig();
@@ -503,7 +651,30 @@ app.get('/api/supabase-read', async (req, res) => {
   }
 
   const action = String(req.query.action || '').trim().toLowerCase();
-  const dedupeKey = `${action}|${String(req.query.table || '')}|${String(req.query.line || '')}|${String(req.query.year || '')}|${String(req.query.month || '')}`;
+  const force = req.query.force === '1' || req.query.force === 'true';
+  const rawLineNorm = req.query.line ? (normalizeCanonicalLineForProxy(req.query.line) || String(req.query.line || '').trim()) : '';
+  const dedupeKey = `${action}|${String(req.query.table || '')}|${rawLineNorm}|${String(req.query.year || '')}|${String(req.query.month || '')}`;
+  const now = Date.now();
+  const cached = _sbReadCache.get(dedupeKey);
+
+  if (!force && cached && now < cached.expiresAt) {
+    return res.json({ ...cached.data, cached: true });
+  }
+
+  if (!force && now < _sbServerQuotaRestrictedUntil) {
+    if (cached && cached.data) {
+      return res.json({ ...cached.data, cached: true, stale: true, quotaRestricted: true });
+    }
+    return res.status(402).json({
+      ok: false,
+      quotaRestricted: true,
+      error: 'Kuota Supabase (egress/realtime) sedang terbatas (HTTP 402). Menampilkan cache lokal.'
+    });
+  }
+
+  if (force) {
+    _sbServerQuotaRestrictedUntil = 0;
+  }
 
   const runRead = async () => {
     if (action === 'attendance') {
@@ -576,7 +747,7 @@ app.get('/api/supabase-read', async (req, res) => {
 
     if (action === 'manpower') {
       const rows = await fetchSupabaseAllRowsViaProxy(baseUrl, anonKey, 'manpower', {
-        select: '*',
+        select: SB_MANPOWER_SELECT_COLS,
         order: 'line.asc,shift.asc,name.asc,nik.asc'
       });
       return { ok: true, rows };
@@ -584,7 +755,7 @@ app.get('/api/supabase-read', async (req, res) => {
 
     if (action === 'line_targets') {
       const rawLine = String(req.query.line || '').trim();
-      const queryParams = { select: '*' };
+      const queryParams = { select: SB_LINE_TARGET_SELECT_COLS };
       if (rawLine) {
         const canon = normalizeCanonicalLineForProxy(rawLine);
         if (!canon) {
@@ -593,8 +764,31 @@ app.get('/api/supabase-read', async (req, res) => {
           throw err;
         }
         queryParams.line = `eq.${canon}`;
+        queryParams.order = 'section.asc';
+      } else {
+        queryParams.order = 'line.asc,section.asc';
       }
       const rows = await fetchSupabaseAllRowsViaProxy(baseUrl, anonKey, 'line_targets', queryParams);
+      return { ok: true, rows };
+    }
+
+    if (action === 'exclusions') {
+      const rows = await fetchSupabaseAllRowsViaProxy(baseUrl, anonKey, 'mp_transfer_logs', {
+        select: 'id,transfer_type,mp_id,nik,name,from_line,to_line,approved_via_audit,created_at',
+        transfer_type: 'eq.LINE_EXCLUSION',
+        approved_via_audit: 'eq.false',
+        order: 'id.asc'
+      });
+      return { ok: true, rows };
+    }
+
+    if (action === 'orphan_alerts') {
+      const rows = await fetchSupabaseAllRowsViaProxy(baseUrl, anonKey, 'mp_transfer_logs', {
+        select: 'id,transfer_type,mp_id,nik,name,from_line,to_line,from_section,to_section,approved_via_audit,created_at',
+        transfer_type: 'eq.ORPHAN_NO_LINE',
+        approved_via_audit: 'eq.false',
+        order: 'created_at.desc,id.asc'
+      });
       return { ok: true, rows };
     }
 
@@ -615,11 +809,17 @@ app.get('/api/supabase-read', async (req, res) => {
 
   try {
     const data = await job;
+    setServerReadCache(dedupeKey, data, getServerReadCacheTtlMs(action, req.query.year, req.query.month));
     return res.json(data);
   } catch (err) {
-    const statusCode = (err && err.statusCode) || 502;
+    const isQuota = Boolean(err && err.isQuotaError) || (err && err.statusCode === 402);
+    if (isQuota && cached && cached.data && !force) {
+      return res.json({ ...cached.data, cached: true, stale: true, quotaRestricted: true });
+    }
+    const statusCode = isQuota ? 402 : ((err && err.statusCode) || 502);
     return res.status(statusCode).json({
       ok: false,
+      quotaRestricted: isQuota,
       error: err instanceof Error ? err.message : 'Gagal membaca data Supabase melalui server.'
     });
   }
@@ -1654,7 +1854,9 @@ const CLIENT_BUNDLES = [
     entry: path.join(__dirname, 'src', 'firebase-sync.js'),
     deps: [
       path.join(__dirname, 'src', 'firebase-sync.js'),
-      path.join(__dirname, 'src', 'supabaseClient.js')
+      path.join(__dirname, 'src', 'supabaseClient.js'),
+      path.join(__dirname, 'src', 'firestoreBackup.js'),
+      path.join(__dirname, 'firebase-applet-config.json')
     ],
     outfile: path.join(__dirname, 'assets', 'js', 'firebase-sync.bundle.js')
   },

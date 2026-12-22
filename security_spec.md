@@ -1,24 +1,23 @@
-# Security Specification — Firestore Line Targets
+# Security Specification — Firestore Bucketing & Line Targets
 
 ## 1. Data Invariants
-1. `line_targets/{lineId}` may ONLY exist for the 8 canonical production line document IDs (`ACCESSORIES`, `CAT`, `CRIMPING`, `CUTTING`, `JOINTING`, `MVVS`, `SMV`, `WIRE_COLLECT`).
-2. Every `line_targets` document MUST include `line`, `main`, `matrix`, `updatedAt`, and `version`, with no unallowlisted shadow fields.
-3. `line` MUST match the canonical line name corresponding to `{lineId}` and is immutable after creation.
-4. `updatedAt` MUST equal `request.time` (server timestamp) on both `create` and `update`.
-5. `main` and `matrix` MUST be maps bounded to at most 100 sections to prevent resource exhaustion / oversized document writes.
-6. Collection-wide `list` queries and `delete` operations on `line_targets` are explicitly denied (`allow list: if false; allow delete: if false;`).
-7. `/test/connection` supports single-document `get` only for startup connectivity validation.
+1. Global default-deny safety net blocks all unallowlisted paths (`match /{document=**} { allow read, write: if false; }`).
+2. **Strict 1-Read Single-Document Policy**: Every collection sets `allow list: if false;` and `allow delete: if false;`. Clients may only read exact deterministic document IDs via `getDoc()`, preventing collection scans or accidental wipes.
+3. All document IDs are hardened via strict regex/allowlist guards (`isValidLineId`, `isValidLineMonthBucketId`, `isValidYmId`, or fixed singleton IDs `manifest`, `current`, `all`, `connection`).
+4. Every write validates exact required + allowed keys (`hasAll` + `hasOnly`), types, bounded string/map sizes, and `incoming().updatedAt == request.time`.
+5. Immutable identity fields (`line`, `year`, `month`, `schemaVersion`) cannot be modified during `update`.
+6. All `update` rules invoke their `isValid*` helper first and enforce `incoming().diff(existing()).affectedKeys().hasOnly(...)`.
 
 ## 2. "Dirty Dozen" Rejection Payloads
-1. Invalid `lineId` (e.g. `UNKNOWN_LINE` or 1.5KB junk string) -> `PERMISSION_DENIED`.
-2. Shadow/ghost field injection (`{ ..., isAdmin: true }`) on `create` or `update` -> `PERMISSION_DENIED`.
-3. Spoofed `line` mismatch (`lineId = 'CUTTING'`, `line = 'SMV'`) -> `PERMISSION_DENIED`.
-4. Mutating `line` field during `update` -> `PERMISSION_DENIED`.
-5. Client-forged `updatedAt` timestamp (`new Date('2020-01-01')` instead of `serverTimestamp()`) -> `PERMISSION_DENIED`.
-6. Wrong type for `main` (array/string instead of map) -> `PERMISSION_DENIED`.
-7. Wrong type for `matrix` (array/string instead of map) -> `PERMISSION_DENIED`.
-8. Oversized `updatedBy` string (> 80 chars) -> `PERMISSION_DENIED`.
-9. Invalid `version` (`0`, negative, or string) -> `PERMISSION_DENIED`.
-10. Missing required field (`main` or `matrix` omitted on `create`) -> `PERMISSION_DENIED`.
-11. Collection-wide `list` query on `/line_targets` -> `PERMISSION_DENIED`.
-12. `delete` attempt on `/line_targets/CUTTING` -> `PERMISSION_DENIED`.
+1. Collection-wide `list` query on `/buckets_attendance`, `/buckets_achievements`, `/buckets_master`, `/buckets_month_bundle`, or `/line_targets` -> `PERMISSION_DENIED`.
+2. Invalid `bucketId` (e.g., `UNKNOWN_2026_11`, `CUTTING_2026_13`, or oversized junk string) -> `PERMISSION_DENIED`.
+3. Invalid singleton ID (e.g., `/meta/other`, `/buckets_master/evil`, `/buckets_targets/x`, `/buckets_logs/y`) -> `PERMISSION_DENIED`.
+4. Shadow/ghost field injection (`{ ..., isAdmin: true }`) on any bucket `create` or `update` -> `PERMISSION_DENIED`.
+5. Spoofed `line` / `year` / `month` mismatch vs. document ID (`CUTTING_2026_11` with `month: 12` or `line: 'SMV'`) -> `PERMISSION_DENIED`.
+6. Mutating immutable identity fields (`line`, `year`, `month`, `schemaVersion`) during `update` -> `PERMISSION_DENIED`.
+7. Client-forged `updatedAt` timestamp (anything other than server `request.time`) -> `PERMISSION_DENIED`.
+8. Wrong field type (`records` or `data` passed as array/string instead of map) -> `PERMISSION_DENIED`.
+9. Oversized `updatedBy` (> 80 chars) or `source` (> 40 chars) -> `PERMISSION_DENIED`.
+10. Invalid numeric range (`year: 1999`, `month: 13`, `version: -1`, `count: -5`) -> `PERMISSION_DENIED`.
+11. Missing required fields on `create` -> `PERMISSION_DENIED`.
+12. `delete` attempt on any document across all collections -> `PERMISSION_DENIED`.

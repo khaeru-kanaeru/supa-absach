@@ -949,7 +949,46 @@
 
   /* ================= TOAST ================= */
   let toastContainer = null;
-  function showToast(message) {
+  const ERROR_TOAST_RE = /\b(gagal|error|timeout|tidak bisa|tidak dapat|ditolak|permission|quota|exception|failed|402|403|500|offline|tidak ditemukan|belum termuat|tidak tersedia|tidak valid)\b/i;
+  const WARN_TOAST_RE = /\b(peringatan|perhatian|kosong|belum diisi|tidak didukung|konflik|masih ada|tidak ada)\b/i;
+
+  function showToast(message, options) {
+    const rawMsgText = String(message ?? '');
+    const opts = (options && typeof options === 'object') ? options : {};
+    const detail = opts.error !== undefined ? opts.error : (options instanceof Error ? options : null);
+    let displayText = rawMsgText;
+    let parsedFsError = false;
+    if (detail && detail.userMessage) {
+      displayText = String(detail.userMessage);
+      parsedFsError = true;
+    } else if (rawMsgText.trim().startsWith('{') && rawMsgText.includes('"operationType"')) {
+      try {
+        const info = JSON.parse(rawMsgText);
+        const lowErr = String(info.error || '').toLowerCase();
+        if (lowErr.includes('client is offline') || lowErr.includes('unavailable') || lowErr.includes('failed to fetch')) {
+          displayText = `Tidak dapat terhubung ke Firebase (${info.path || '-'}). Periksa koneksi / adblocker / Tracking Protection browser.`;
+        } else if (lowErr.includes('permission')) {
+          displayText = `Akses Firebase ditolak (${info.path || '-'}). Periksa aturan firestore.rules.`;
+        } else {
+          displayText = `Gagal akses Firebase (${info.path || '-'}): ${info.error || 'unknown error'}`;
+        }
+        parsedFsError = true;
+      } catch (_e) { /* keep rawMsgText */ }
+    }
+    const level = opts.level || opts.type || ((detail || parsedFsError) ? 'error' : (ERROR_TOAST_RE.test(displayText) ? 'error' : (WARN_TOAST_RE.test(displayText) ? 'warn' : 'info')));
+
+    if (typeof console !== 'undefined') {
+      if (level === 'error' && typeof console.error === 'function') {
+        if (detail !== null && detail !== undefined) {
+          console.error('[App Error Toast]', rawMsgText, detail);
+        } else {
+          console.error('[App Error Toast]', rawMsgText);
+        }
+      } else if (level === 'warn' && typeof console.warn === 'function') {
+        console.warn('[App Warning Toast]', rawMsgText);
+      }
+    }
+
     if (!toastContainer) {
       toastContainer = document.createElement('div');
       toastContainer.className = 'toast-container';
@@ -957,13 +996,13 @@
     }
     const t = document.createElement('div');
     t.className = 'toast';
-    t.textContent = message;
+    t.textContent = displayText;
     toastContainer.appendChild(t);
     setTimeout(() => {
       t.style.opacity = '0';
       t.style.transition = 'opacity 180ms ease';
       setTimeout(() => t.remove(), 200);
-    }, 2800);
+    }, 3400);
   }
 
   /* ================= EXCEL-LIKE KEYBOARD NAVIGATION ================= */
@@ -1421,10 +1460,14 @@
     if (!sb || typeof sb.executeQuery !== 'function') {
       throw new Error('Klien Supabase belum termuat.');
     }
-    const p = params || {};
+    const p = { ...(params || {}) };
+    const force = Boolean(options && options.force);
+    if (force) {
+      p.force = true;
+    }
     const timeoutMs = Number(options && options.timeoutMs) || 30000;
     const action = String(p.action || target || '').trim();
-    const shouldDedupe = !(options && options.force) && (action === 'getAttendance' || action === 'getAchievements');
+    const shouldDedupe = !force && (action === 'getAttendance' || action === 'getAchievements' || action === 'getManpower');
     const dedupeKey = shouldDedupe
       ? `${action}|${canonicalLineName(p.line || '') || p.line || ''}|${p.year || ''}|${p.month || ''}`
       : '';
@@ -1602,19 +1645,24 @@
     }
   }
 
+  const QUOTA_ERROR_MSG_RE = /402|payment required|exceed_egress_quota|exceed_realtime_message_count_quota|spend cap|quota/i;
+
   function markPendingSyncItemFailed(itemId, errMsg) {
     if (!itemId) return;
     const queue = loadPendingSyncQueue();
+    const msgStr = String(errMsg || '');
+    const isQuotaErr = QUOTA_ERROR_MSG_RE.test(msgStr);
     let updatedItem = null;
     const next = queue.map((it) => {
       if (!it || it.id !== itemId) return it;
       const attempts = Number(it.attempts || 0) + 1;
-      const delay = OUTBOX_RETRY_DELAYS_MS[Math.min(attempts - 1, OUTBOX_RETRY_DELAYS_MS.length - 1)];
+      const baseDelay = OUTBOX_RETRY_DELAYS_MS[Math.min(attempts - 1, OUTBOX_RETRY_DELAYS_MS.length - 1)];
+      const delay = isQuotaErr ? Math.max(baseDelay, 15 * 60 * 1000) : baseDelay;
       updatedItem = {
         ...it,
         attempts,
         nextRetryAt: Date.now() + delay,
-        lastError: String(errMsg || '').slice(0, 240)
+        lastError: msgStr.slice(0, 240)
       };
       return updatedItem;
     });
@@ -1688,8 +1736,8 @@
     const earliestNext = eligible.reduce((minTs, it) => {
       const ts = Number(it.nextRetryAt || now);
       return ts < minTs ? ts : minTs;
-    }, now + OUTBOX_RETRY_DELAYS_MS[0]);
-    const waitMs = Math.max(5000, Math.min(300000, earliestNext - now));
+    }, now + 15 * 60 * 1000);
+    const waitMs = Math.max(5000, Math.min(15 * 60 * 1000, earliestNext - now));
 
     _outboxRetryTimer = setTimeout(() => {
       _outboxRetryTimer = null;
@@ -1702,6 +1750,10 @@
     if (_isFlushingSyncQueue) return { ok: true, skipped: true, remaining: getPendingSyncCount() };
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       return { ok: false, offline: true, remaining: getPendingSyncCount() };
+    }
+    const sb = getSupabaseSync();
+    if (!opts.force && sb && typeof sb.isQuotaCooldownActive === 'function' && sb.isQuotaCooldownActive()) {
+      return { ok: false, quotaRestricted: true, remaining: getPendingSyncCount() };
     }
     const initialQueue = loadPendingSyncQueue();
     if (initialQueue.length === 0) {
@@ -1717,9 +1769,12 @@
       for (let i = 0; i < initialQueue.length; i++) {
         const item = initialQueue[i];
         if (!item || !item.id) continue;
-        // Skip items still inside backoff unless forced (e.g., browser 'online' event or initial page open)
-        if (!opts.force && item.nextRetryAt && now < Number(item.nextRetryAt)) {
-          continue;
+        // Skip items still inside backoff unless forced (e.g., explicit user retry/online event)
+        // Even when forced, keep respecting active 15-minute quota backoff unless forceBypassQuota is set
+        if (item.nextRetryAt && now < Number(item.nextRetryAt)) {
+          if (!opts.force || QUOTA_ERROR_MSG_RE.test(String(item.lastError || ''))) {
+            continue;
+          }
         }
         try {
           const res = await dispatchOutboxItem(item);
@@ -1942,11 +1997,12 @@
       throw new Error('Klien Supabase belum termuat.');
     }
     const opts = options || {};
-    const fetchOpts = { forceGsheet: Boolean(opts.forceGsheet || opts.force) };
+    const force = Boolean(opts.forceGsheet || opts.force);
+    const fetchOpts = { forceGsheet: force, force };
     const [rawList] = await withTimeout(
       Promise.all([
         sb.fetchMasterManpower(fetchOpts),
-        syncLineExclusionsFromCloud().catch(() => null)
+        syncLineExclusionsFromCloud({ force }).catch(() => null)
       ]),
       25000,
       'Pengambilan Master MP timeout.'
@@ -1954,6 +2010,10 @@
     const cleaned = (Array.isArray(rawList) ? rawList : []).map(normalizeMpRecord).filter(m => m.nik);
     if (cleaned.length > 0) {
       return saveMasterPool(cleaned);
+    }
+    const existingPool = getMasterPool();
+    if (existingPool.length > 0) {
+      return existingPool;
     }
     throw new Error('Data Master MP di tabel Supabase (public.manpower) masih kosong.');
   }
@@ -2524,16 +2584,17 @@
     return Promise.resolve({ ok: true });
   }
 
-  async function syncLineExclusionsFromCloud() {
+  async function syncLineExclusionsFromCloud(options) {
     const sb = getSupabaseSync();
     if (!sb) return { ok: false, changed: false };
+    const force = Boolean(options && options.force);
 
     // Avoid overwriting an in-flight local exclusion/unexclusion write during its 6-second settle window (shared across frames)
     const recentlyMutated = isWithinLocalExclSettleWindow();
 
     const [cloudExcl, cloudOrphans] = await Promise.all([
-      typeof sb.fetchLineExclusions === 'function' ? sb.fetchLineExclusions().catch(() => null) : Promise.resolve(null),
-      typeof sb.fetchOrphanMpAlerts === 'function' ? sb.fetchOrphanMpAlerts().catch(() => null) : Promise.resolve(null)
+      typeof sb.fetchLineExclusions === 'function' ? sb.fetchLineExclusions({ force }).catch(() => null) : Promise.resolve(null),
+      typeof sb.fetchOrphanMpAlerts === 'function' ? sb.fetchOrphanMpAlerts({ force }).catch(() => null) : Promise.resolve(null)
     ]);
 
     if (Array.isArray(cloudOrphans) && !recentlyMutated) {
@@ -2834,12 +2895,101 @@
    * Full resync across Google Sheets Master DB AND all 8 production lines'
    * Attendance & Achievement sheets (fetched in safe 2-line batches to avoid GAS throttling).
    */
-  async function syncAllLinesFromGsheets(onProgress) {
+  async function syncAllLinesFromGsheets(onProgress, options) {
     const progress = typeof onProgress === 'function' ? onProgress : () => {};
+    const opts = options || {};
+    const force = Boolean(opts.force);
     const totalSteps = ALL_LINES.length + 1;
 
-    progress({ step: 0, total: totalSteps, phase: 'master', message: 'Menarik Master Database MP dari Google Sheets...' });
-    const master = await fetchMasterManpowerFromGsheets();
+    // 1-Read Firebase Manifest + Month Bundle fast path (1 doc read instead of 16+ requests!)
+    const fb = typeof window !== 'undefined' ? window.FirebaseBucketSync : null;
+    if (fb && typeof fb.refreshFromManifest === 'function') {
+      try {
+        const now = new Date();
+        const targetY = Number(opts.year) || now.getFullYear();
+        const targetM = Number(opts.month) || (now.getMonth() + 1);
+        progress({ step: 0, total: totalSteps, phase: 'master', message: 'Memeriksa pembaruan Firebase (1-read manifest)...' });
+        const mfRes = await fb.refreshFromManifest({ force, year: targetY, month: targetM });
+        if (mfRes && mfRes.ok) {
+          const masterRes = await fb.fetchMasterBucket({ force: false, expectedVersion: mfRes.manifest ? mfRes.manifest.masterVersion : 0 });
+          const master = (masterRes && Array.isArray(masterRes.data)) ? masterRes.data : [];
+          if (master.length > 0) {
+            saveMasterPool(master);
+            reconcileAllLineRostersFromMaster(master);
+          }
+          const targetsRes = await fb.fetchTargetsBucket({ force: false, expectedVersion: mfRes.manifest ? mfRes.manifest.targetsVersion : 0 });
+          if (targetsRes && targetsRes.ok && targetsRes.lines) {
+            ALL_LINES.forEach((ln) => {
+              const entry = targetsRes.lines[ln];
+              if (entry && typeof entry === 'object') {
+                safeSetItem(`target_proses_${ln}`, JSON.stringify({ main: entry.main || {}, matrix: entry.matrix || {} }));
+              }
+            });
+          }
+          const lineReports = [];
+          let totalAbsEntries = 0;
+          let totalAchEntries = 0;
+          for (let i = 0; i < ALL_LINES.length; i++) {
+            const line = ALL_LINES[i];
+            const ymStr = mfRes.manifest && mfRes.manifest.activeYm && mfRes.manifest.activeYm[line];
+            const mYm = typeof ymStr === 'string' && ymStr.match(/^(\d{4})-(\d{2})$/);
+            const finalY = mYm ? Number(mYm[1]) : targetY;
+            const finalM = mYm ? Number(mYm[2]) : targetM;
+            const [attRes, achRes] = await Promise.all([
+              fb.fetchAttendanceBucket(line, finalY, finalM, { force: false }),
+              fb.fetchAchievementBucket(line, finalY, finalM, { force: false })
+            ]);
+            const absParsed = parseAttendanceResponse(attRes, finalY, finalM);
+            const achParsed = parseAchievementResponse(achRes, finalY, finalM);
+            if (absParsed.totalEntries > 0) replaceAttendanceStoreFromGsheets(line, finalY, finalM, absParsed.parsed);
+            if (achParsed.totalEntries > 0) replaceAchievementStoreFromGsheets(line, finalY, finalM, achParsed.parsed);
+            if (absParsed.totalEntries > 0 || achParsed.totalEntries > 0) setActiveGsheetMonth(line, finalY, finalM);
+            const fullRoster = reconcileLineRosterWithMaster(line, master, absParsed.activeNiks, { directOnly: false });
+            const achRoster = reconcileLineRosterWithMaster(line, master, achParsed.activeNiks, { directOnly: true });
+            totalAbsEntries += absParsed.totalEntries;
+            totalAchEntries += achParsed.totalEntries;
+            const report = {
+              line,
+              mpCount: fullRoster.length,
+              achMpCount: achRoster.length,
+              activeYear: finalY,
+              activeMonth: finalM,
+              absEntries: absParsed.totalEntries,
+              absNiks: absParsed.activeNiks.length,
+              achEntries: achParsed.totalEntries,
+              achNiks: achParsed.activeNiks.length
+            };
+            lineReports.push(report);
+            progress({
+              step: 2 + i,
+              total: totalSteps,
+              phase: 'line',
+              line,
+              masterCount: master.length,
+              report,
+              message: `Sync ${i + 1}/${ALL_LINES.length}: Line ${line} (${absParsed.totalEntries} abs · ${achParsed.totalEntries} ach)`
+            });
+          }
+          await broadcastSyncSignal({
+            triggeredBy: 'Firebase 1-Read Sync',
+            totalMp: master.length,
+            changes: { fullResync: true, totalAbsEntries, totalAchEntries, readsUsed: mfRes.readsUsed }
+          }).catch(() => {});
+          return {
+            masterCount: master.length,
+            totalAbsEntries,
+            totalAchEntries,
+            lines: lineReports,
+            readsUsed: mfRes.readsUsed
+          };
+        }
+      } catch (_fbSyncErr) {
+        // fallback below if manifest does not exist yet
+      }
+    }
+
+    progress({ step: 0, total: totalSteps, phase: 'master', message: 'Menarik Master Database MP...' });
+    const master = await fetchMasterManpowerFromGsheets({ force });
     reconcileAllLineRostersFromMaster(master);
 
     progress({
@@ -2856,7 +3006,7 @@
     async function syncSingleLine(line) {
       let absRes = null;
       try {
-        absRes = await gsheetGet('abs', { action: 'getAttendance', line }, DEFAULT_GSHEET_ABS_URL);
+        absRes = await gsheetGet('abs', { action: 'getAttendance', line }, DEFAULT_GSHEET_ABS_URL, { force });
       } catch (_e) { absRes = null; }
       const absParsed = parseAttendanceResponse(absRes);
 
@@ -2865,13 +3015,13 @@
 
       let achRes = null;
       try {
-        achRes = await gsheetGet('ach', { action: 'getAchievements', year: discoveredY, month: discoveredM, line }, DEFAULT_GSHEET_ACH_URL);
+        achRes = await gsheetGet('ach', { action: 'getAchievements', year: discoveredY, month: discoveredM, line }, DEFAULT_GSHEET_ACH_URL, { force });
       } catch (_e) { achRes = null; }
       let achParsed = parseAchievementResponse(achRes, discoveredY, discoveredM);
 
-      if (achParsed.totalEntries === 0) {
+      if (achParsed.totalEntries === 0 && (!achRes || !achRes.quotaRestricted)) {
         try {
-          const achFbRes = await gsheetGet('ach', { action: 'getAchievements', line }, DEFAULT_GSHEET_ACH_URL);
+          const achFbRes = await gsheetGet('ach', { action: 'getAchievements', line }, DEFAULT_GSHEET_ACH_URL, { force });
           const achFbParsed = parseAchievementResponse(achFbRes);
           if (achFbParsed.totalEntries > 0) achParsed = achFbParsed;
         } catch (_e) { /* ignore */ }
@@ -2918,7 +3068,7 @@
       return report;
     }
 
-    // Fetch 2 lines concurrently so Google Apps Script responds reliably without throttling
+    // Fetch 2 lines concurrently to avoid burst throttling
     for (let i = 0; i < ALL_LINES.length; i += 2) {
       const batch = ALL_LINES.slice(i, i + 2);
       const results = await Promise.all(batch.map(syncSingleLine));
@@ -2943,8 +3093,8 @@
   }
 
   /**
-   * Force Refresh cepat langsung dari Google Sheets untuk 1 Line pada bulan yang sedang difilter saja,
-   * lalu menimpa (overwrite) cache di session login.
+   * Force Refresh cepat untuk 1 Line pada bulan yang sedang difilter saja,
+   * lalu menimpa cache di session login.
    */
   let _lastExclusionsSyncAt = 0;
 
@@ -2953,13 +3103,14 @@
     if (!canon) throw new Error('Nama line tidak valid.');
 
     const opts = options || {};
+    const force = opts.force !== false;
     const scope = (opts.module === 'abs' || opts.module === 'ach') ? opts.module : 'both';
     const now = new Date();
     const cachedActive = getActiveGsheetMonth(canon);
     const reqY = Number(targetYear) || (cachedActive && cachedActive.year) || now.getFullYear();
     const reqM = Number(targetMonth) || (cachedActive && cachedActive.month) || (now.getMonth() + 1);
-    const readOpts = { timeoutMs: 30000 };
-    const masterOpts = { forceGsheet: Boolean(opts.forceGsheet) };
+    const readOpts = { timeoutMs: 30000, force };
+    const masterOpts = { forceGsheet: Boolean(opts.forceGsheet || force), force };
 
     const existingMaster = getMasterPool();
     const needMaster = Boolean(opts.includeMaster) || !Array.isArray(existingMaster) || existingMaster.length === 0;
@@ -2985,12 +3136,12 @@
 
     const sb = getSupabaseSync();
     const targetTask = (sb && typeof sb.fetchLineTarget === 'function')
-      ? sb.fetchLineTarget(canon).catch(() => null)
+      ? sb.fetchLineTarget(canon, { force }).catch(() => null)
       : Promise.resolve(null);
 
-    const shouldSyncExcl = (Date.now() - _lastExclusionsSyncAt) > 15000;
+    const shouldSyncExcl = force || (Date.now() - _lastExclusionsSyncAt) > 60000;
     const exclTask = shouldSyncExcl
-      ? syncLineExclusionsFromCloud().then((r) => { _lastExclusionsSyncAt = Date.now(); return r; }).catch(() => null)
+      ? syncLineExclusionsFromCloud({ force }).then((r) => { _lastExclusionsSyncAt = Date.now(); return r; }).catch(() => null)
       : Promise.resolve(null);
 
     const [results, cloudTarget] = await withTimeout(
@@ -3896,9 +4047,9 @@
       }
     };
 
-    const MIN_POLL_INTERVAL_MS = 120000; // 2 minutes minimum
-    const DEFAULT_POLL_INTERVAL_MS = 180000; // 3 minutes default
-    const REALTIME_DEBOUNCE_MS = 1500; // 1.5 seconds debounce for Realtime table hints
+    const MIN_POLL_INTERVAL_MS = 600000; // 10 minutes minimum
+    const DEFAULT_POLL_INTERVAL_MS = 900000; // 15 minutes default
+    const REALTIME_DEBOUNCE_MS = 1500;
     const baseIntervalMs = Math.max(MIN_POLL_INTERVAL_MS, Number(opts.intervalMs) || DEFAULT_POLL_INTERVAL_MS);
 
     function emitToListeners(detail) {
@@ -3935,10 +4086,14 @@
       if (sb && typeof sb.isSupabaseConfigured === 'function' && !sb.isSupabaseConfigured()) {
         return;
       }
+      if (!force && sb && typeof sb.isQuotaCooldownActive === 'function' && sb.isQuotaCooldownActive()) {
+        scheduleNext();
+        return;
+      }
 
       const nowMs = Date.now();
       const hasHints = Array.isArray(hintKinds) && hintKinds.length > 0;
-      if (!force && nowMs - ctrl.lastProbeAt < 30000) return;
+      if (!force && nowMs - ctrl.lastProbeAt < 60000) return;
 
       ctrl.running = true;
       ctrl.lastProbeAt = nowMs;
@@ -4217,14 +4372,14 @@
       }
     });
 
-    // 3. Start Smart Cloud Sync (lightweight Supabase Realtime + low-frequency 3-minute polling)
+    // 3. Start Smart Cloud Sync (low-frequency 15-minute cached polling)
     //    unless explicitly disabled or inside an embedded line child frame (whose parent line-app.js runs it)
     const allowCloudPoll = opts.forceCloudPoll || (!opts.disableCloudPoll && !isEmbeddedChild());
     if (allowCloudPoll) {
       startSmartCloudSync({
         mode: opts.mode,
         line: opts.line,
-        intervalMs: Math.max(120000, Number(opts.intervalMs) || 180000),
+        intervalMs: Math.max(600000, Number(opts.intervalMs) || 900000),
         onUpdate: (ev) => dispatch(ev)
       });
     }
