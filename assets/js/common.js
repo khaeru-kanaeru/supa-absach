@@ -2916,8 +2916,18 @@
         progress({ step: 0, total: totalSteps, phase: 'master', message: 'Memeriksa pembaruan Firebase (1-read manifest)...' });
         const mfRes = await fb.refreshFromManifest({ force, year: targetY, month: targetM });
         if (mfRes && mfRes.ok) {
-          const masterRes = await fb.fetchMasterBucket({ force: false, expectedVersion: mfRes.manifest ? mfRes.manifest.masterVersion : 0 });
-          const master = (masterRes && Array.isArray(masterRes.data)) ? masterRes.data : [];
+          let master = [];
+          if (force) {
+            progress({ step: 0, total: totalSteps, phase: 'master', message: 'Menarik Master MP terbaru dari Google Sheets...' });
+            const gsMaster = await fetchMasterManpowerFromGsheets({ forceGsheet: true, force: true }).catch(() => []);
+            if (Array.isArray(gsMaster) && gsMaster.length > 0) {
+              master = gsMaster;
+            }
+          }
+          if (master.length === 0) {
+            const masterRes = await fb.fetchMasterBucket({ force: false, expectedVersion: mfRes.manifest ? mfRes.manifest.masterVersion : 0 });
+            master = (masterRes && Array.isArray(masterRes.data)) ? masterRes.data : [];
+          }
           if (master.length > 0) {
             saveMasterPool(master);
             reconcileAllLineRostersFromMaster(master);

@@ -889,7 +889,7 @@ async function pullMasterManpowerFromGoogleSheets() {
         method: 'GET',
         headers: { Accept: 'application/json' },
         cache: 'no-store'
-      }, 9000);
+      }, 25000);
       if (res.ok) {
         const json = tryParseJsonText(await res.text());
         if (json && json.ok !== false) {
@@ -914,7 +914,7 @@ async function pullMasterManpowerFromGoogleSheets() {
       }
       parsedUrl.searchParams.set('action', 'getManpower');
       parsedUrl.searchParams.set('_cb', String(cb));
-      const directRes = await fetchWithTimeout(parsedUrl.toString(), { method: 'GET', cache: 'no-store' }, 9000);
+      const directRes = await fetchWithTimeout(parsedUrl.toString(), { method: 'GET', cache: 'no-store' }, 25000);
       if (!directRes.ok) return [];
       const directJson = tryParseJsonText(await directRes.text());
       if (!directJson) return [];
@@ -947,9 +947,65 @@ async function fetchMasterManpower(options) {
   }
 
   const runFetch = async () => {
-    // 100% Firebase-primary read: 1 manifest read check -> 0 reads if unchanged, 1 bucket read if updated
+    // 100% Firebase-primary read on normal load (0-1 reads);
+    // on explicit sync (forceGsheet), Google Sheets is the strict source of truth for Master MP
+    // (adds new MPs, updates changed fields, and removes MPs no longer in Google Sheets).
     if (isFirebasePrimary()) {
       const fbSync = getFbBucketSync();
+      const buildMpSig = (list) => (Array.isArray(list) ? list : [])
+        .filter((m) => m && m.nik)
+        .map((m) => [
+          String(m.nik || '').trim(),
+          String(m.name || m.nama || '').trim(),
+          String(m.line || '').trim().toUpperCase(),
+          String(m.section || '').trim(),
+          String(m.shift || '').trim(),
+          String(m.proses || m.kategori || '').trim().toUpperCase(),
+          String(m.joinDate || '').trim()
+        ].join('|'))
+        .sort()
+        .join('\n');
+
+      if (forceGsheet) {
+        const gsheetRaw = await pullMasterManpowerFromGoogleSheets();
+        const dedupByNik = new Map();
+        (Array.isArray(gsheetRaw) ? gsheetRaw : []).forEach((mp) => {
+          if (!mp) return;
+          const k = String(mp.nik || '').trim();
+          if (k) dedupByNik.set(k, mp);
+        });
+        const gsheetMps = Array.from(dedupByNik.values());
+        if (gsheetMps.length > 0) {
+          let prevMps = [];
+          let prevNikHistory = {};
+          try {
+            const mfPrev = typeof fbSync.fetchManifest === 'function'
+              ? await fbSync.fetchManifest({ force: false }).catch(() => null)
+              : null;
+            const prevRes = await fbSync.fetchMasterBucket({
+              force: false,
+              expectedVersion: mfPrev ? mfPrev.masterVersion : 0
+            }).catch(() => null);
+            if (prevRes && Array.isArray(prevRes.data)) prevMps = prevRes.data;
+            if (prevRes && prevRes.nikHistory && typeof prevRes.nikHistory === 'object') {
+              prevNikHistory = prevRes.nikHistory;
+            }
+          } catch (_e) { /* ignore */ }
+
+          if (buildMpSig(gsheetMps) !== buildMpSig(prevMps) && typeof fbSync.writeMasterBucket === 'function') {
+            try {
+              await fbSync.writeMasterBucket(gsheetMps, prevNikHistory, {
+                source: 'gsheet_sync',
+                updatedBy: 'Google Sheets Sync',
+                force: true
+              });
+            } catch (_writeErr) { /* keep local cache fresh even if writeback fails */ }
+          }
+          writeCache(SB_CACHE_KEYS.manpower, gsheetMps, CACHE_TTL_STATIC_MS);
+          return gsheetMps;
+        }
+      }
+
       try {
         const mf = typeof fbSync.fetchManifest === 'function'
           ? await fbSync.fetchManifest({ force: forceGsheet }).catch(() => null)

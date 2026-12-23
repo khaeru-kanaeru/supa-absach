@@ -894,8 +894,9 @@
           lineCode: line.code,
           nik: nikKey,
           name: String((mInfo && (mInfo.nama || mInfo.name)) || nikKey).trim(),
-          section: String((mInfo && mInfo.section) || '-').trim(),
-          shift: lmNormShift(mInfo && mInfo.shift),
+          section: mInfo ? String(mInfo.section || '-').trim() : 'Tidak ada di Master MP',
+          shift: mInfo ? lmNormShift(mInfo.shift) : '-',
+          missingMaster: !mInfo,
           status: code,
           statusMeta: LM_ABSENT_META[code],
           note: getAbsentNote(attMeta, nikKey, [nikKey], code)
@@ -974,7 +975,7 @@
           <tr>
             <td>
               <div class="lm-mp-primary">${lmEsc(r.name)}</div>
-              <div class="lm-mp-sub">${lmEsc(r.nik)}${r.section && r.section !== '-' ? ` · ${lmEsc(r.section)}` : ''}</div>
+              <div class="lm-mp-sub">${r.missingMaster ? 'Tidak ada di Master MP' : `${lmEsc(r.nik)}${r.section && r.section !== '-' ? ` · ${lmEsc(r.section)}` : ''}`}</div>
             </td>
             <td>
               <button type="button" class="lm-line-link-btn" data-open-type="abs" data-open-code="${lmEsc(r.lineCode)}" title="Buka Absensi ${lmEsc(r.lineName)}">${lmEsc(r.lineShort)}</button>
@@ -1181,8 +1182,9 @@
               lineCode: line.code,
               nik: nikKey,
               name: String((mInfo && (mInfo.nama || mInfo.name)) || nikKey).trim(),
-              section: String((mInfo && mInfo.section) || '-').trim(),
-              shift: lmNormShift(mInfo && mInfo.shift),
+              section: mInfo ? String(mInfo.section || '-').trim() : 'Tidak ada di Master MP',
+              shift: mInfo ? lmNormShift(mInfo.shift) : '-',
+              missingMaster: !mInfo,
               outputVal: outVal,
               wosVal,
               activeVal,
@@ -1398,7 +1400,7 @@
               <td><span class="lm-rank-num ${rankCls}">#${idx + 1}</span></td>
               <td>
                 <div class="lm-mp-primary">${lmEsc(e.name)}</div>
-                <div class="lm-mp-sub">${lmEsc(e.nik)} · ${lmEsc(e.section)} · ${lmEsc(shiftShort)}</div>
+                <div class="lm-mp-sub">${e.missingMaster ? 'Tidak ada di Master MP' : `${lmEsc(e.nik)} · ${lmEsc(e.section)} · ${lmEsc(shiftShort)}`}</div>
               </td>
               ${lineCell}
               <td class="is-num" style="font-weight:700;">${Math.round(e.activeVal).toLocaleString('id-ID')}</td>
