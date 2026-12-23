@@ -235,7 +235,10 @@ function getQuotaCooldownUntil() {
 }
 
 function isQuotaCooldownActive() {
-  if (isFirebasePrimary()) return false;
+  if (isFirebasePrimary()) {
+    const fb = typeof window !== 'undefined' ? window.FirebaseBucketSync : null;
+    return Boolean(fb && typeof fb.isQuotaCooldownActive === 'function' && fb.isQuotaCooldownActive());
+  }
   return Date.now() < getQuotaCooldownUntil();
 }
 

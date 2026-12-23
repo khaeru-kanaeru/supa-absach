@@ -78,10 +78,22 @@
   const sidebarAdmList = document.getElementById('sidebarAdmList');
   const sidebarLineList = document.getElementById('sidebarLineList');
   const gridLineMonitoring = document.getElementById('gridLineMonitoring');
+  const lmLineCountMeta = document.getElementById('lmLineCountMeta');
   const lmSummaryMeta = document.getElementById('lmSummaryMeta');
   const lmCheckDateInput = document.getElementById('lmCheckDate');
   const btnLmToday = document.getElementById('btnLmToday');
   const btnLmRefresh = document.getElementById('btnLmRefresh');
+  const lmAbsentSummaryMeta = document.getElementById('lmAbsentSummaryMeta');
+  const lmAbsentLineFilter = document.getElementById('lmAbsentLineFilter');
+  const lmAbsentStatusTabs = document.getElementById('lmAbsentStatusTabs');
+  const lmAbsentListWrap = document.getElementById('lmAbsentListWrap');
+  const lmAchSummaryMeta = document.getElementById('lmAchSummaryMeta');
+  const lmAchMetricTabs = document.getElementById('lmAchMetricTabs');
+  const lmLineTotalsWrap = document.getElementById('lmLineTotalsWrap');
+  const lmLbTitle = document.getElementById('lmLbTitle');
+  const lmLbSubtitle = document.getElementById('lmLbSubtitle');
+  const lmLbLineTabs = document.getElementById('lmLbLineTabs');
+  const lmLeaderboardWrap = document.getElementById('lmLeaderboardWrap');
   const gridAdm = document.getElementById('gridAdm');
   const gridLine = document.getElementById('gridLine');
   const launcherView = document.getElementById('launcherView');
@@ -98,6 +110,30 @@
   let portalSyncBusy = false;
   let portalBackupFbBusy = false;
   let portalSyncProgress = { pct: 0, label: 'Memuat daftar Manpower & data Line...' };
+
+  let lmAbsentStatusFilter = 'ALL';
+  let lmAbsentLineFilterVal = 'ALL';
+  let lmAchMetric = 'OUTPUT';
+  let lmLbSelectedLine = 'ALL';
+  const lmHydratedMonths = new Set();
+  let lmMonthLoadingYm = '';
+
+  const LM_ABSENT_META = {
+    S: { code: 'S', label: 'Sakit (SKD)', short: 'Sakit', order: 1 },
+    I: { code: 'I', label: 'Izin Resmi', short: 'Izin', order: 2 },
+    C: { code: 'C', label: 'Cuti', short: 'Cuti', order: 3 },
+    A: { code: 'A', label: 'Alpa', short: 'Alpa', order: 0 },
+    GH: { code: 'GH', label: 'Ganti Hari', short: 'GH', order: 4 }
+  };
+
+  if (lmAbsentLineFilter) {
+    LINES.forEach((line) => {
+      const opt = document.createElement('option');
+      opt.value = line.name;
+      opt.textContent = `${line.name} (${line.short})`;
+      lmAbsentLineFilter.appendChild(opt);
+    });
+  }
 
   const LM_DAY_NAMES = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
   const LM_MONTH_SHORT = (C && C.MONTH_SHORT) || ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
@@ -153,6 +189,129 @@
 
   function lmFormatShiftList(shifts) {
     return shifts.map(s => (s === 'Non-shift' ? 'NS' : s)).join(', ');
+  }
+
+  function lmEsc(val) {
+    if (C && typeof C.escapeHtml === 'function') return C.escapeHtml(val);
+    return String(val == null ? '' : val)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function lmNormCategory(mp) {
+    const raw = String((mp && (mp.proses || mp.kategori || mp.category)) || '').trim().toUpperCase();
+    if (raw.includes('INDIRECT')) return 'Indirect';
+    if (raw.includes('SUPPORT')) return 'Supporting';
+    const sec = String((mp && mp.section) || '').trim().toUpperCase();
+    if (sec.includes('INDIRECT')) return 'Indirect';
+    if (sec.includes('SUPPORT')) return 'Supporting';
+    return 'Direct';
+  }
+
+  function lmNormAttCode(raw) {
+    const u = String(raw || '').trim().toUpperCase();
+    if (!u || u === '-') return '';
+    if (u === 'H' || u === 'HADIR') return 'H';
+    if (u === 'S' || u === 'SAKIT' || u === 'SKD') return 'S';
+    if (u === 'I' || u === 'IZIN') return 'I';
+    if (u === 'C' || u === 'CUTI') return 'C';
+    if (u === 'A' || u === 'ALPA' || u === 'ALPHA') return 'A';
+    if (u === 'GH' || u === 'GANTI HARI') return 'GH';
+    if (u === 'OFF' || u === 'LIBUR' || u === 'L') return 'LIBUR';
+    return u;
+  }
+
+  function lmResolveDayVal(map, primaryNik, altNiks, d) {
+    if (!map || typeof map !== 'object') return undefined;
+    const dStr = String(d);
+    const tryKey = (k) => {
+      if (!k) return undefined;
+      const row = map[k];
+      if (!row || typeof row !== 'object') return undefined;
+      if (row[d] !== undefined && row[d] !== null && row[d] !== '') return row[d];
+      if (row[dStr] !== undefined && row[dStr] !== null && row[dStr] !== '') return row[dStr];
+      return undefined;
+    };
+
+    const keys = [];
+    if (primaryNik) keys.push(String(primaryNik));
+    if (Array.isArray(altNiks)) {
+      altNiks.forEach((n) => {
+        if (n) keys.push(String(n));
+      });
+    }
+    const normFn = C && typeof C.normalizeNikKey === 'function' ? C.normalizeNikKey : null;
+    for (let i = 0; i < keys.length; i++) {
+      const hit = tryKey(keys[i]);
+      if (hit !== undefined) return hit;
+      if (normFn) {
+        const nk = normFn(keys[i]);
+        if (nk && nk !== keys[i]) {
+          const hitNorm = tryKey(nk);
+          if (hitNorm !== undefined) return hitNorm;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  function lmMonthHasAnyLocalData(y, m) {
+    if (!C || typeof C.loadMonthStore !== 'function') return false;
+    for (let i = 0; i < LINES.length; i++) {
+      const ln = LINES[i].name;
+      const att = C.loadMonthStore('attendance', ln, y, m, () => ({}));
+      if (att && typeof att === 'object' && Object.keys(att).length > 0) return true;
+      const ach = C.loadMonthStore('achievements', ln, y, m, () => ({ OUTPUT: {}, WOS: {}, DOWNTIME: {}, STATUS: {} }));
+      if (ach && typeof ach === 'object') {
+        if ((ach.OUTPUT && Object.keys(ach.OUTPUT).length > 0) || (ach.WOS && Object.keys(ach.WOS).length > 0)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  async function ensureMonthDataLoadedForDate(dateIso) {
+    if (!C) return;
+    const dt = lmParseIso(dateIso);
+    const y = dt.getFullYear();
+    const m = dt.getMonth() + 1;
+    const ymKey = `${y}-${lmPad2(m)}`;
+    if (lmMonthHasAnyLocalData(y, m)) {
+      lmHydratedMonths.add(ymKey);
+      return;
+    }
+    if (lmHydratedMonths.has(ymKey) || lmMonthLoadingYm === ymKey) return;
+    const fb = window.FirebaseBucketSync;
+    if (!fb || typeof fb.fetchMonthBundle !== 'function') return;
+
+    lmMonthLoadingYm = ymKey;
+    renderLineMonitoring(launcherSearch ? launcherSearch.value : '');
+    try {
+      const bundle = await fb.fetchMonthBundle(y, m, { force: false });
+      if (bundle && bundle.ok) {
+        const attByLine = bundle.attendance && typeof bundle.attendance === 'object' ? bundle.attendance : {};
+        const achByLine = bundle.achievements && typeof bundle.achievements === 'object' ? bundle.achievements : {};
+        LINES.forEach((line) => {
+          const ln = line.name;
+          if (attByLine[ln] && typeof C.replaceAttendanceStoreFromGsheets === 'function') {
+            C.replaceAttendanceStoreFromGsheets(ln, y, m, attByLine[ln]);
+          }
+          if (achByLine[ln] && typeof C.replaceAchievementStoreFromGsheets === 'function') {
+            C.replaceAchievementStoreFromGsheets(ln, y, m, achByLine[ln]);
+          }
+        });
+      }
+      lmHydratedMonths.add(ymKey);
+    } catch (_err) {
+      // Keep UI responsive; user can retry via Cek Ulang if offline
+    } finally {
+      if (lmMonthLoadingYm === ymKey) lmMonthLoadingYm = '';
+      renderLineMonitoring(launcherSearch ? launcherSearch.value : '');
+    }
   }
 
   function renderLineMonitoring(query) {
@@ -442,10 +601,13 @@
     const hasMasterCache = typeof C.getMasterPool === 'function' && C.getMasterPool().length > 0;
     const hasSyncedAnyMonth = typeof C.getActiveGsheetMonth === 'function' && Boolean(C.getActiveGsheetMonth());
 
+    if (lmLineCountMeta) {
+      lmLineCountMeta.textContent = `${filteredLines.length} Line`;
+    }
+
     if (portalSyncBusy) {
       const bar = document.createElement('div');
       bar.className = 'portal-loading-banner';
-      bar.style.gridColumn = '1 / -1';
       bar.setAttribute('role', 'status');
       bar.setAttribute('aria-live', 'polite');
       const pct = Math.max(8, Math.min(99, Math.round(portalSyncProgress.pct || 20)));
@@ -486,6 +648,7 @@
         if (lmSummaryMeta) {
           lmSummaryMeta.textContent = `${portalSyncProgress.label || 'Memuat data Manpower & Line...'} (${pct}%)`;
         }
+        renderHomeInsights(targetDt, q, getStore, true);
         return;
       }
     }
@@ -583,6 +746,689 @@
       } else {
         sidebarHomeCode.textContent = 'OK';
         sidebarHomeCode.classList.add('is-ok');
+      }
+    }
+
+    renderHomeInsights(targetDt, q, getStore, false);
+  }
+
+  function renderHomeInsights(targetDt, query, getStore, isInitialSyncLoading) {
+    if (!lmAbsentListWrap && !lmLineTotalsWrap && !lmLeaderboardWrap) return;
+
+    const y = targetDt.getFullYear();
+    const m = targetDt.getMonth() + 1;
+    const d = targetDt.getDate();
+    const ymKey = `${y}-${lmPad2(m)}`;
+    const dateLabelShort = lmFormatShort(targetDt);
+    const dateLabelLong = lmFormatLong(targetDt);
+    const isLoadingMonth = Boolean(isInitialSyncLoading || lmMonthLoadingYm === ymKey);
+    const q = (query || '').trim().toLowerCase();
+
+    if (isLoadingMonth) {
+      const loadingHtml = `<div class="lm-empty-state"><strong>Memuat data ${lmEsc(LM_MONTH_LABELS[m - 1])} ${y}...</strong>Menarik arsip absensi &amp; achievement dari Cloud.</div>`;
+      if (lmAbsentSummaryMeta) lmAbsentSummaryMeta.textContent = `Menarik data ketidakhadiran (${dateLabelShort})...`;
+      if (lmAbsentListWrap) lmAbsentListWrap.innerHTML = loadingHtml;
+      if (lmAchSummaryMeta) lmAchSummaryMeta.textContent = `Menarik data capaian produksi (${dateLabelShort})...`;
+      if (lmLineTotalsWrap) lmLineTotalsWrap.innerHTML = loadingHtml;
+      if (lmLeaderboardWrap) lmLeaderboardWrap.innerHTML = loadingHtml;
+      return;
+    }
+
+    const masterPool = (C && typeof C.getMasterPool === 'function') ? (C.getMasterPool() || []) : [];
+    const masterByNik = new Map();
+    const normNik = C && typeof C.normalizeNikKey === 'function' ? C.normalizeNikKey : (v => String(v || '').trim().toUpperCase());
+    masterPool.forEach((mp) => {
+      if (!mp) return;
+      const allNiks = typeof C.getAllNiksForMp === 'function' ? C.getAllNiksForMp(mp) : [mp.nik];
+      allNiks.forEach((n) => {
+        if (!n) return;
+        const s = String(n);
+        masterByNik.set(s, mp);
+        const nk = normNik(s);
+        if (nk) masterByNik.set(nk, mp);
+      });
+    });
+
+    const getLineRoster = (lineName, forAchievement) => {
+      let roster = [];
+      if (forAchievement && typeof C.loadAchievementLineRoster === 'function') {
+        roster = C.loadAchievementLineRoster(lineName) || [];
+      }
+      if ((!Array.isArray(roster) || roster.length === 0) && typeof C.loadLineRoster === 'function') {
+        roster = C.loadLineRoster(lineName) || [];
+      }
+      if ((!Array.isArray(roster) || roster.length === 0) && masterPool.length > 0) {
+        roster = masterPool.filter((mp) =>
+          typeof C.resolveMpCanonicalLine === 'function' ? C.resolveMpCanonicalLine(mp) === lineName : false
+        );
+      }
+      if (forAchievement) {
+        roster = roster.filter(mp => mp && lmNormCategory(mp) === 'Direct');
+      }
+      return roster;
+    };
+
+    const getAbsentNote = (attMeta, primaryNik, altNiks, statusCode) => {
+      const dayMeta = attMeta && (attMeta[d] || attMeta[String(d)]);
+      const lookupMetaObj = (obj) => {
+        if (!obj || typeof obj !== 'object') return '';
+        if (primaryNik && obj[primaryNik]) return String(obj[primaryNik]);
+        if (Array.isArray(altNiks)) {
+          for (let i = 0; i < altNiks.length; i++) {
+            const k = altNiks[i];
+            if (k && obj[k]) return String(obj[k]);
+          }
+        }
+        return '';
+      };
+      const customNote = lookupMetaObj(dayMeta && dayMeta.notes);
+      if (customNote) return customNote;
+      if (statusCode === 'GH') {
+        const repl = lookupMetaObj(dayMeta && dayMeta.ghDates);
+        return repl ? `Ganti Hari — Pengganti: ${repl}` : 'Ganti Hari (GH)';
+      }
+      if (statusCode === 'C') {
+        const cutiInfo = lookupMetaObj(dayMeta && dayMeta.cutiDates);
+        return cutiInfo ? `Jadwal Cuti: ${cutiInfo}` : `Cuti pada ${dateLabelShort} ${y}`;
+      }
+      if (statusCode === 'S') return 'Sakit / Surat Keterangan Dokter (SKD)';
+      if (statusCode === 'I') return 'Izin resmi disetujui atasan';
+      if (statusCode === 'A') return 'Alpa — Tidak hadir tanpa keterangan';
+      return '-';
+    };
+
+    // =========================================================================
+    // A. MP TIDAK HADIR — SEMUA LINE
+    // =========================================================================
+    const allAbsentRows = [];
+    let totalAttRecordsToday = 0;
+
+    LINES.forEach((line) => {
+      const attMap = getStore('attendance', line.name, y, m);
+      const attMeta = typeof C.loadAttendanceMeta === 'function' ? (C.loadAttendanceMeta(line.name, y, m) || {}) : {};
+      const roster = getLineRoster(line.name, false);
+      const seenNiks = new Set();
+
+      roster.forEach((mp) => {
+        if (!mp) return;
+        const primaryNik = String(mp.nik || '').trim();
+        const altNiks = typeof C.getAllNiksForMp === 'function' ? C.getAllNiksForMp(mp) : (primaryNik ? [primaryNik] : []);
+        altNiks.forEach((n) => {
+          if (!n) return;
+          seenNiks.add(String(n));
+          const nk = normNik(n);
+          if (nk) seenNiks.add(nk);
+        });
+        if (typeof C.isMpActiveOnDate === 'function' && !C.isMpActiveOnDate(mp, y, m, d)) return;
+
+        const rawCode = lmResolveDayVal(attMap, primaryNik, altNiks, d);
+        const code = lmNormAttCode(rawCode);
+        if (code) totalAttRecordsToday++;
+        if (!LM_ABSENT_META[code]) return;
+
+        allAbsentRows.push({
+          lineName: line.name,
+          lineShort: line.short,
+          lineCode: line.code,
+          nik: primaryNik || '-',
+          name: String(mp.nama || mp.name || primaryNik || '-').trim(),
+          section: String(mp.section || '-').trim(),
+          shift: lmNormShift(mp.shift),
+          status: code,
+          statusMeta: LM_ABSENT_META[code],
+          note: getAbsentNote(attMeta, primaryNik, altNiks, code)
+        });
+      });
+
+      // Fallback sweep for any NIK recorded in attendance store but not in current line roster
+      Object.keys(attMap).forEach((nikKey) => {
+        if (seenNiks.has(nikKey) || seenNiks.has(normNik(nikKey))) return;
+        const rawCode = lmResolveDayVal(attMap, nikKey, null, d);
+        const code = lmNormAttCode(rawCode);
+        if (code) totalAttRecordsToday++;
+        if (!LM_ABSENT_META[code]) return;
+        const mInfo = masterByNik.get(nikKey) || masterByNik.get(normNik(nikKey));
+        allAbsentRows.push({
+          lineName: line.name,
+          lineShort: line.short,
+          lineCode: line.code,
+          nik: nikKey,
+          name: String((mInfo && (mInfo.nama || mInfo.name)) || nikKey).trim(),
+          section: String((mInfo && mInfo.section) || '-').trim(),
+          shift: lmNormShift(mInfo && mInfo.shift),
+          status: code,
+          statusMeta: LM_ABSENT_META[code],
+          note: getAbsentNote(attMeta, nikKey, [nikKey], code)
+        });
+      });
+    });
+
+    allAbsentRows.sort((a, b) => {
+      if (a.statusMeta.order !== b.statusMeta.order) return a.statusMeta.order - b.statusMeta.order;
+      if (a.lineName !== b.lineName) return a.lineName.localeCompare(b.lineName);
+      return a.name.localeCompare(b.name);
+    });
+
+    const absentScopedByLineAndQuery = allAbsentRows.filter((row) => {
+      if (lmAbsentLineFilterVal !== 'ALL' && row.lineName !== lmAbsentLineFilterVal) return false;
+      if (!q) return true;
+      return (
+        row.name.toLowerCase().includes(q) ||
+        row.nik.toLowerCase().includes(q) ||
+        row.lineName.toLowerCase().includes(q) ||
+        row.lineShort.toLowerCase().includes(q) ||
+        row.section.toLowerCase().includes(q) ||
+        row.note.toLowerCase().includes(q) ||
+        row.statusMeta.label.toLowerCase().includes(q)
+      );
+    });
+
+    const absentCounts = { ALL: absentScopedByLineAndQuery.length, S: 0, I: 0, C: 0, A: 0, GH: 0 };
+    absentScopedByLineAndQuery.forEach((r) => {
+      if (absentCounts[r.status] !== undefined) absentCounts[r.status]++;
+    });
+
+    const filteredAbsentRows = lmAbsentStatusFilter === 'ALL'
+      ? absentScopedByLineAndQuery
+      : absentScopedByLineAndQuery.filter(r => r.status === lmAbsentStatusFilter);
+
+    if (lmAbsentSummaryMeta) {
+      const lineScopeTxt = lmAbsentLineFilterVal === 'ALL' ? 'Semua Line' : lmAbsentLineFilterVal;
+      if (totalAttRecordsToday === 0) {
+        lmAbsentSummaryMeta.textContent = `${dateLabelShort} ${y} · Belum ada input absensi di ${lineScopeTxt}`;
+      } else {
+        lmAbsentSummaryMeta.textContent = `${dateLabelShort} ${y} · ${absentCounts.ALL} MP tidak hadir (${lineScopeTxt}) · S: ${absentCounts.S} · I: ${absentCounts.I} · C: ${absentCounts.C} · A: ${absentCounts.A} · GH: ${absentCounts.GH}`;
+      }
+    }
+
+    if (lmAbsentStatusTabs) {
+      const tabs = [
+        { key: 'ALL', label: `Semua (${absentCounts.ALL})` },
+        { key: 'S', label: `Sakit (${absentCounts.S})` },
+        { key: 'I', label: `Izin (${absentCounts.I})` },
+        { key: 'C', label: `Cuti (${absentCounts.C})` },
+        { key: 'A', label: `Alpa (${absentCounts.A})` },
+        { key: 'GH', label: `GH (${absentCounts.GH})` }
+      ];
+      lmAbsentStatusTabs.innerHTML = tabs.map((t) => {
+        const active = lmAbsentStatusFilter === t.key;
+        return `<button type="button" class="lm-seg-btn${active ? ' is-active' : ''}" data-absent-status="${t.key}" role="tab" aria-selected="${active ? 'true' : 'false'}">${lmEsc(t.label)}</button>`;
+      }).join('');
+    }
+
+    if (lmAbsentListWrap) {
+      if (filteredAbsentRows.length === 0) {
+        const title = totalAttRecordsToday === 0
+          ? `Belum ada data absensi pada ${dateLabelShort} ${y}`
+          : (absentCounts.ALL === 0
+            ? `Semua MP hadir pada ${dateLabelShort} ${y}`
+            : 'Tidak ada MP tidak hadir untuk filter ini');
+        const sub = totalAttRecordsToday === 0
+          ? 'Pilih tanggal lain di kanan atas atau klik Cek Ulang untuk menarik data terbaru.'
+          : (absentCounts.ALL === 0
+            ? 'Tidak tercatat status Sakit, Izin, Cuti, Alpa, maupun Ganti Hari.'
+            : 'Coba ubah filter status atau pilihan line.');
+        lmAbsentListWrap.innerHTML = `<div class="lm-empty-state"><strong>${lmEsc(title)}</strong>${lmEsc(sub)}</div>`;
+      } else {
+        const rowsHtml = filteredAbsentRows.map((r) => `
+          <tr>
+            <td>
+              <div class="lm-mp-primary">${lmEsc(r.name)}</div>
+              <div class="lm-mp-sub">${lmEsc(r.nik)}${r.section && r.section !== '-' ? ` · ${lmEsc(r.section)}` : ''}</div>
+            </td>
+            <td>
+              <button type="button" class="lm-line-link-btn" data-open-type="abs" data-open-code="${lmEsc(r.lineCode)}" title="Buka Absensi ${lmEsc(r.lineName)}">${lmEsc(r.lineShort)}</button>
+            </td>
+            <td style="white-space:nowrap;">${lmEsc(r.shift === 'Non-shift' ? 'NS' : r.shift)}</td>
+            <td><span class="lm-status-txt st-${lmEsc(r.status)}">${lmEsc(r.statusMeta.label)}</span></td>
+            <td><span class="lm-note-txt">${lmEsc(r.note)}</span></td>
+          </tr>
+        `).join('');
+        lmAbsentListWrap.innerHTML = `
+          <table class="lm-data-table">
+            <thead>
+              <tr>
+                <th>Manpower</th>
+                <th>Line</th>
+                <th>Shift</th>
+                <th>Status</th>
+                <th>Keterangan</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        `;
+        lmAbsentListWrap.querySelectorAll('[data-open-type]').forEach((btn) => {
+          btn.addEventListener('click', () => openModule(btn.dataset.openType, btn.dataset.openCode));
+        });
+      }
+    }
+
+    // =========================================================================
+    // B. TOTAL ACHIEVEMENT PER LINE & LEADERBOARD MP PER LINE
+    // =========================================================================
+    const metricLabel = lmAchMetric === 'WOS' ? 'WOS' : 'Output';
+    const isWosMetric = lmAchMetric === 'WOS';
+    const dateIsoStr = `${y}-${lmPad2(m)}-${lmPad2(d)}`;
+
+    if (lmAchMetricTabs) {
+      lmAchMetricTabs.querySelectorAll('[data-metric]').forEach((btn) => {
+        const active = btn.dataset.metric === lmAchMetric;
+        btn.classList.toggle('is-active', active);
+        btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      });
+    }
+
+    const getMpTarget = (lineName, cfg, mp) => {
+      if (!cfg) return { cct: 0, wos: 0 };
+      const sec = mp.section || '-';
+      const base = (typeof C.resolveSectionTargetForDate === 'function')
+        ? C.resolveSectionTargetForDate(cfg, sec, targetDt)
+        : ((cfg.main && cfg.main[sec]) || { output: 0, wos: 0 });
+      const baseCct = Number((base && base.output) || 0);
+      const baseWos = Number((base && base.wos) || 0);
+      if (baseCct <= 0 && baseWos <= 0) return { cct: 0, wos: 0 };
+      const tenure = typeof C.calculateTenure === 'function' ? C.calculateTenure(mp.joinDate, targetDt) : { bucketKey: 'gt_12m' };
+      const mat = (cfg.matrix && cfg.matrix[sec]) || {};
+      const bucket = (C.TENURE_BUCKETS || []).find(b => b.key === tenure.bucketKey);
+      const ratioPct = mat[tenure.bucketKey] !== undefined
+        ? Number(mat[tenure.bucketKey])
+        : (bucket ? Number(bucket.defaultPct) : 100);
+      return {
+        cct: Math.round(baseCct * (ratioPct / 100)),
+        wos: Math.round(baseWos * (ratioPct / 100))
+      };
+    };
+
+    const getWcUnitTarget = (cfg, wcMeta, shKey, hasOut) => {
+      const rec = wcMeta && wcMeta[shKey] && (wcMeta[shKey][d] || wcMeta[shKey][String(d)]);
+      const manualVal = rec && (rec.target !== undefined ? rec.target : rec.TARGET);
+      if (manualVal !== undefined && manualVal !== '' && Number.isFinite(Number(manualVal)) && Number(manualVal) > 0) {
+        return Number(manualVal);
+      }
+      if (!hasOut || !cfg || typeof C.resolveWcTargetForDate !== 'function') return 0;
+      const resolved = C.resolveWcTargetForDate(cfg, dateIsoStr);
+      if (!resolved) return 0;
+      if (rec && rec.mode === 'CC') {
+        const ccTotal = Number(resolved.targetCc || 0);
+        if (ccTotal <= 0) return 0;
+        const halfCc = Math.round(ccTotal / 2);
+        return shKey === 'A' ? halfCc : Math.max(0, ccTotal - halfCc);
+      }
+      const isWeekend = targetDt.getDay() === 0 || targetDt.getDay() === 6;
+      if (isWeekend && Number(resolved.weekendGroupTarget || 0) > 0) {
+        return Number(resolved.weekendGroupTarget);
+      }
+      const gA = Number(resolved.groupTarget || 0);
+      const tot = Number(resolved.targetWireCollect || (gA * 2));
+      return shKey === 'A' ? gA : Math.max(0, tot - gA);
+    };
+
+    const lineSummaries = [];
+    const allLeaderboardEntries = [];
+    let grandTotalMetric = 0;
+    let grandTotalTarget = 0;
+    let grandActiveMp = 0;
+
+    LINES.forEach((line) => {
+      const ach = getStore('achievements', line.name, y, m);
+      const attMap = getStore('attendance', line.name, y, m);
+      const cfg = typeof C.loadLineTargetConfig === 'function' ? C.loadLineTargetConfig(line.name) : null;
+      const isWC = line.name === 'WIRE COLLECT';
+      const lineEntries = [];
+
+      if (isWC) {
+        const wcMeta = C.loadMonthStore('wc_pp_meta', 'WIRE COLLECT', y, m, () => ({ A: {}, B: {}, SUMMARY: {} }));
+        const units = [
+          { shKey: 'A', nik: 'WC_SHIFT_A', name: 'Wire Collect — Shift A', shift: 'Shift A' },
+          { shKey: 'B', nik: 'WC_SHIFT_B', name: 'Wire Collect — Shift B', shift: 'Shift B' }
+        ];
+        units.forEach((u) => {
+          const rawOut = lmResolveDayVal(ach.OUTPUT, u.nik, null, d);
+          const rawWos = lmResolveDayVal(ach.WOS, u.nik, null, d);
+          const outVal = (rawOut !== undefined && rawOut !== '' && Number.isFinite(Number(rawOut))) ? Number(rawOut) : 0;
+          const wosVal = (rawWos !== undefined && rawWos !== '' && Number.isFinite(Number(rawWos))) ? Number(rawWos) : 0;
+          const activeVal = isWosMetric ? wosVal : outVal;
+          if (activeVal <= 0) return;
+          const targetVal = isWosMetric ? 0 : getWcUnitTarget(cfg, wcMeta, u.shKey, outVal > 0);
+          const pct = targetVal > 0 ? (activeVal / targetVal) * 100 : null;
+          lineEntries.push({
+            lineName: line.name,
+            lineShort: line.short,
+            lineCode: line.code,
+            nik: u.nik,
+            name: u.name,
+            section: 'Group Output',
+            shift: u.shift,
+            outputVal: outVal,
+            wosVal,
+            activeVal,
+            targetVal,
+            pct
+          });
+        });
+      } else {
+        const roster = getLineRoster(line.name, true);
+        const seenNiks = new Set();
+
+        roster.forEach((mp) => {
+          if (!mp) return;
+          const primaryNik = String(mp.nik || '').trim();
+          const altNiks = typeof C.getAllNiksForMp === 'function' ? C.getAllNiksForMp(mp) : (primaryNik ? [primaryNik] : []);
+          altNiks.forEach((n) => {
+            if (!n) return;
+            seenNiks.add(String(n));
+            const nk = normNik(n);
+            if (nk) seenNiks.add(nk);
+          });
+          if (typeof C.isMpActiveOnDate === 'function' && !C.isMpActiveOnDate(mp, y, m, d)) return;
+
+          const achSt = String(lmResolveDayVal(ach.STATUS, primaryNik, altNiks, d) || '').trim().toUpperCase();
+          const attCode = lmNormAttCode(lmResolveDayVal(attMap, primaryNik, altNiks, d));
+          if (achSt === 'LIBUR' || attCode === 'LIBUR') return;
+
+          const rawOut = lmResolveDayVal(ach.OUTPUT, primaryNik, altNiks, d);
+          const rawWos = lmResolveDayVal(ach.WOS, primaryNik, altNiks, d);
+          const outVal = (rawOut !== undefined && rawOut !== '' && Number.isFinite(Number(rawOut))) ? Number(rawOut) : 0;
+          const wosVal = (rawWos !== undefined && rawWos !== '' && Number.isFinite(Number(rawWos))) ? Number(rawWos) : 0;
+          const activeVal = isWosMetric ? wosVal : outVal;
+          if (activeVal <= 0) return;
+
+          const tgt = getMpTarget(line.name, cfg, mp);
+          const targetVal = isWosMetric ? tgt.wos : tgt.cct;
+          const pct = targetVal > 0 ? (activeVal / targetVal) * 100 : null;
+
+          lineEntries.push({
+            lineName: line.name,
+            lineShort: line.short,
+            lineCode: line.code,
+            nik: primaryNik || '-',
+            name: String(mp.nama || mp.name || primaryNik || '-').trim(),
+            section: String(mp.section || '-').trim(),
+            shift: lmNormShift(mp.shift),
+            outputVal: outVal,
+            wosVal,
+            activeVal,
+            targetVal,
+            pct
+          });
+        });
+
+        // Capture any NIK present in achievement store that wasn't matched in current roster
+        const activeMetricMap = isWosMetric ? ach.WOS : ach.OUTPUT;
+        if (activeMetricMap && typeof activeMetricMap === 'object') {
+          Object.keys(activeMetricMap).forEach((nikKey) => {
+            if (nikKey === 'WC_SHIFT_A' || nikKey === 'WC_SHIFT_B') return;
+            if (seenNiks.has(nikKey) || seenNiks.has(normNik(nikKey))) return;
+            const achSt = String(lmResolveDayVal(ach.STATUS, nikKey, null, d) || '').trim().toUpperCase();
+            if (achSt === 'LIBUR') return;
+            const rawOut = lmResolveDayVal(ach.OUTPUT, nikKey, null, d);
+            const rawWos = lmResolveDayVal(ach.WOS, nikKey, null, d);
+            const outVal = (rawOut !== undefined && rawOut !== '' && Number.isFinite(Number(rawOut))) ? Number(rawOut) : 0;
+            const wosVal = (rawWos !== undefined && rawWos !== '' && Number.isFinite(Number(rawWos))) ? Number(rawWos) : 0;
+            const activeVal = isWosMetric ? wosVal : outVal;
+            if (activeVal <= 0) return;
+
+            const mInfo = masterByNik.get(nikKey) || masterByNik.get(normNik(nikKey));
+            if (mInfo && lmNormCategory(mInfo) !== 'Direct') return;
+            const tgt = mInfo ? getMpTarget(line.name, cfg, mInfo) : { cct: 0, wos: 0 };
+            const targetVal = isWosMetric ? tgt.wos : tgt.cct;
+            const pct = targetVal > 0 ? (activeVal / targetVal) * 100 : null;
+
+            lineEntries.push({
+              lineName: line.name,
+              lineShort: line.short,
+              lineCode: line.code,
+              nik: nikKey,
+              name: String((mInfo && (mInfo.nama || mInfo.name)) || nikKey).trim(),
+              section: String((mInfo && mInfo.section) || '-').trim(),
+              shift: lmNormShift(mInfo && mInfo.shift),
+              outputVal: outVal,
+              wosVal,
+              activeVal,
+              targetVal,
+              pct
+            });
+          });
+        }
+      }
+
+      lineEntries.sort((a, b) => {
+        if (b.activeVal !== a.activeVal) return b.activeVal - a.activeVal;
+        if ((b.pct || 0) !== (a.pct || 0)) return (b.pct || 0) - (a.pct || 0);
+        return a.name.localeCompare(b.name);
+      });
+
+      let lineTotal = 0;
+      let lineTarget = 0;
+      lineEntries.forEach((e) => {
+        lineTotal += e.activeVal;
+        lineTarget += e.targetVal;
+        allLeaderboardEntries.push(e);
+      });
+
+      const linePct = lineTarget > 0 ? (lineTotal / lineTarget) * 100 : null;
+      grandTotalMetric += lineTotal;
+      grandTotalTarget += lineTarget;
+      grandActiveMp += lineEntries.length;
+
+      lineSummaries.push({
+        name: line.name,
+        short: line.short,
+        code: line.code,
+        isWC,
+        activeTotal: lineTotal,
+        totalTarget: lineTarget,
+        linePct,
+        activeCount: lineEntries.length,
+        entries: lineEntries,
+        topEntry: lineEntries[0] || null
+      });
+    });
+
+    lineSummaries.sort((a, b) => {
+      if (b.activeTotal !== a.activeTotal) return b.activeTotal - a.activeTotal;
+      if ((b.linePct || 0) !== (a.linePct || 0)) return (b.linePct || 0) - (a.linePct || 0);
+      if (b.activeCount !== a.activeCount) return b.activeCount - a.activeCount;
+      return a.name.localeCompare(b.name);
+    });
+
+    allLeaderboardEntries.sort((a, b) => {
+      if (b.activeVal !== a.activeVal) return b.activeVal - a.activeVal;
+      if ((b.pct || 0) !== (a.pct || 0)) return (b.pct || 0) - (a.pct || 0);
+      return a.name.localeCompare(b.name);
+    });
+
+    const pctTone = (pct) => {
+      if (pct === null || !Number.isFinite(pct)) return 'is-muted';
+      if (pct >= 100) return 'is-high';
+      if (pct >= 85) return 'is-mid';
+      return 'is-low';
+    };
+
+    if (lmAchSummaryMeta) {
+      if (grandTotalMetric <= 0) {
+        lmAchSummaryMeta.textContent = `${dateLabelShort} ${y} · Belum ada capaian ${metricLabel} tercatat`;
+      } else {
+        const pctTxt = grandTotalTarget > 0 ? ` · ${((grandTotalMetric / grandTotalTarget) * 100).toFixed(1)}% dari target` : '';
+        lmAchSummaryMeta.textContent = `${dateLabelShort} ${y} · Total ${metricLabel}: ${Math.round(grandTotalMetric).toLocaleString('id-ID')}${pctTxt} · ${grandActiveMp} MP aktif`;
+      }
+    }
+
+    // Render Total Achievement per Line
+    if (lmLineTotalsWrap) {
+      const topLineVal = lineSummaries.reduce((mx, s) => Math.max(mx, s.activeTotal), 0);
+      const anyLineTarget = lineSummaries.some(s => s.totalTarget > 0);
+      const rowsHtml = lineSummaries.map((s, idx) => {
+        const rankCls = s.activeTotal > 0 ? (idx === 0 ? 'is-top1' : (idx === 1 ? 'is-top2' : (idx === 2 ? 'is-top3' : ''))) : '';
+        const selectedCls = lmLbSelectedLine === s.name ? ' is-selected-line' : '';
+        const sharePct = grandTotalMetric > 0 ? (s.activeTotal / grandTotalMetric) * 100 : 0;
+        const barWidth = s.linePct !== null
+          ? Math.max(0, Math.min(100, s.linePct))
+          : (topLineVal > 0 ? Math.max(0, Math.min(100, (s.activeTotal / topLineVal) * 100)) : 0);
+        const barCls = s.linePct !== null ? pctTone(s.linePct) : 'is-mid';
+        const pctCell = anyLineTarget
+          ? (s.linePct !== null
+            ? `<span class="lm-pct-text ${pctTone(s.linePct)}">${s.linePct.toFixed(1)}%</span>`
+            : `<span class="lm-pct-text is-muted">—</span>`)
+          : `<span class="lm-pct-text is-muted">${s.activeTotal > 0 ? `${sharePct.toFixed(1)}%` : '0%'}</span>`;
+        const topSub = s.topEntry
+          ? `Top: ${s.topEntry.name} (${Math.round(s.topEntry.activeVal).toLocaleString('id-ID')})`
+          : 'Belum ada input';
+        return `
+          <tr class="is-clickable${selectedCls}" data-select-lb-line="${lmEsc(s.name)}" title="Klik untuk melihat leaderboard MP ${lmEsc(s.name)}">
+            <td><span class="lm-rank-num ${rankCls}">#${idx + 1}</span></td>
+            <td>
+              <div class="lm-mp-primary">
+                ${lmEsc(s.name)}
+                <button type="button" class="lm-line-link-btn" style="margin-left:6px;" data-open-type="ach" data-open-code="${lmEsc(s.code)}" title="Buka halaman Achievement ${lmEsc(s.name)}">(${lmEsc(s.short)})</button>
+              </div>
+              <div class="lm-mp-sub">${lmEsc(topSub)}</div>
+            </td>
+            <td class="is-num">${s.activeCount}</td>
+            <td class="is-num" style="font-weight:700;">${Math.round(s.activeTotal).toLocaleString('id-ID')}</td>
+            <td class="is-num">${pctCell}</td>
+            <td class="lm-bar-cell">
+              <div class="lm-bar-track"><div class="lm-bar-fill ${barCls}" style="width:${barWidth.toFixed(1)}%;"></div></div>
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+      lmLineTotalsWrap.innerHTML = `
+        <table class="lm-data-table">
+          <thead>
+            <tr>
+              <th style="width:38px;">#</th>
+              <th>Line</th>
+              <th class="is-num">MP</th>
+              <th class="is-num">Total ${lmEsc(metricLabel)}</th>
+              <th class="is-num">${anyLineTarget ? '% Target' : 'Porsi'}</th>
+              <th>Skala</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      `;
+
+      lmLineTotalsWrap.querySelectorAll('[data-open-type]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          openModule(btn.dataset.openType, btn.dataset.openCode);
+        });
+      });
+      lmLineTotalsWrap.querySelectorAll('[data-select-lb-line]').forEach((tr) => {
+        tr.addEventListener('click', () => {
+          const ln = tr.dataset.selectLbLine;
+          lmLbSelectedLine = lmLbSelectedLine === ln ? 'ALL' : ln;
+          renderLineMonitoring(launcherSearch ? launcherSearch.value : '');
+        });
+      });
+    }
+
+    // Render Leaderboard Line Tabs
+    const summaryByName = new Map(lineSummaries.map(s => [s.name, s]));
+    if (lmLbLineTabs) {
+      const tabItems = [{ key: 'ALL', label: `Semua Line (${allLeaderboardEntries.length})` }]
+        .concat(LINES.map((line) => {
+          const s = summaryByName.get(line.name);
+          const cnt = s ? s.activeCount : 0;
+          return { key: line.name, label: cnt > 0 ? `${line.short} (${cnt})` : line.short };
+        }));
+      lmLbLineTabs.innerHTML = tabItems.map((t) => {
+        const active = lmLbSelectedLine === t.key;
+        return `<button type="button" class="lm-seg-btn${active ? ' is-active' : ''}" data-lb-line="${lmEsc(t.key)}" role="tab" aria-selected="${active ? 'true' : 'false'}">${lmEsc(t.label)}</button>`;
+      }).join('');
+    }
+
+    // Render MP Leaderboard Table
+    const baseEntries = lmLbSelectedLine === 'ALL'
+      ? allLeaderboardEntries
+      : ((summaryByName.get(lmLbSelectedLine) && summaryByName.get(lmLbSelectedLine).entries) || []);
+
+    const scopedEntries = !q
+      ? baseEntries
+      : baseEntries.filter((e) =>
+          e.name.toLowerCase().includes(q) ||
+          e.nik.toLowerCase().includes(q) ||
+          e.lineName.toLowerCase().includes(q) ||
+          e.lineShort.toLowerCase().includes(q) ||
+          e.section.toLowerCase().includes(q)
+        );
+
+    if (lmLbTitle) {
+      lmLbTitle.textContent = lmLbSelectedLine === 'ALL'
+        ? `Leaderboard Achievement MP — Semua Line`
+        : `Leaderboard Achievement MP — ${lmLbSelectedLine}`;
+    }
+    if (lmLbSubtitle) {
+      lmLbSubtitle.textContent = `${scopedEntries.length} MP berproduksi · Diurutkan ${metricLabel} tertinggi · ${dateLabelLong}`;
+    }
+
+    if (lmLeaderboardWrap) {
+      if (scopedEntries.length === 0) {
+        const lineSuffix = lmLbSelectedLine === 'ALL' ? 'semua line' : `Line ${lmLbSelectedLine}`;
+        lmLeaderboardWrap.innerHTML = `
+          <div class="lm-empty-state">
+            <strong>Belum ada capaian ${lmEsc(metricLabel)} di ${lmEsc(lineSuffix)} pada ${lmEsc(dateLabelShort)} ${y}</strong>
+            Ubah pilihan tanggal di kanan atas untuk melihat leaderboard tanggal sebelumnya.
+          </div>
+        `;
+      } else {
+        const displayList = lmLbSelectedLine === 'ALL' ? scopedEntries.slice(0, 60) : scopedEntries;
+        const maxVal = displayList[0] ? displayList[0].activeVal : 0;
+        const hasAnyPct = displayList.some(e => e.pct !== null);
+        const showLineCol = lmLbSelectedLine === 'ALL';
+
+        const rowsHtml = displayList.map((e, idx) => {
+          const rankCls = idx === 0 ? 'is-top1' : (idx === 1 ? 'is-top2' : (idx === 2 ? 'is-top3' : ''));
+          const barW = e.pct !== null
+            ? Math.max(0, Math.min(100, e.pct))
+            : (maxVal > 0 ? Math.max(0, Math.min(100, (e.activeVal / maxVal) * 100)) : 0);
+          const barCls = e.pct !== null ? pctTone(e.pct) : (idx === 0 ? 'is-high' : 'is-mid');
+          const pctHtml = e.pct !== null
+            ? `<span class="lm-pct-text ${pctTone(e.pct)}">${e.pct.toFixed(1)}%</span>`
+            : `<span class="lm-pct-text is-muted">—</span>`;
+          const lineCell = showLineCol
+            ? `<td><button type="button" class="lm-line-link-btn" data-open-type="ach" data-open-code="${lmEsc(e.lineCode)}" title="Buka Achievement ${lmEsc(e.lineName)}">${lmEsc(e.lineShort)}</button></td>`
+            : '';
+          const shiftShort = e.shift === 'Non-shift' ? 'NS' : e.shift;
+          return `
+            <tr>
+              <td><span class="lm-rank-num ${rankCls}">#${idx + 1}</span></td>
+              <td>
+                <div class="lm-mp-primary">${lmEsc(e.name)}</div>
+                <div class="lm-mp-sub">${lmEsc(e.nik)} · ${lmEsc(e.section)} · ${lmEsc(shiftShort)}</div>
+              </td>
+              ${lineCell}
+              <td class="is-num" style="font-weight:700;">${Math.round(e.activeVal).toLocaleString('id-ID')}</td>
+              ${hasAnyPct ? `<td class="is-num">${pctHtml}</td>` : ''}
+              <td class="lm-bar-cell">
+                <div class="lm-bar-track"><div class="lm-bar-fill ${barCls}" style="width:${barW.toFixed(1)}%;"></div></div>
+              </td>
+            </tr>
+          `;
+        }).join('');
+
+        lmLeaderboardWrap.innerHTML = `
+          <table class="lm-data-table">
+            <thead>
+              <tr>
+                <th style="width:38px;">#</th>
+                <th>Manpower</th>
+                ${showLineCol ? '<th>Line</th>' : ''}
+                <th class="is-num">${lmEsc(metricLabel)}</th>
+                ${hasAnyPct ? '<th class="is-num">% Target</th>' : ''}
+                <th>Skala</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        `;
+
+        lmLeaderboardWrap.querySelectorAll('[data-open-type]').forEach((btn) => {
+          btn.addEventListener('click', () => openModule(btn.dataset.openType, btn.dataset.openCode));
+        });
       }
     }
   }
@@ -841,6 +1687,9 @@
       if (portalSyncLabel) {
         portalSyncLabel.textContent = `Tersinkron (${res.masterCount} MP)`;
       }
+      if (forceCloud) {
+        lmHydratedMonths.clear();
+      }
       renderLineMonitoring(launcherSearch ? launcherSearch.value : '');
       renderLauncherCards(launcherSearch ? launcherSearch.value : '');
       if (reloadFrame && activeSelection && appFrame && appFrame.src && appFrame.src !== 'about:blank') {
@@ -860,6 +1709,7 @@
       portalSyncBusy = false;
       if (btnPortalSyncGsheets) btnPortalSyncGsheets.disabled = false;
       renderLineMonitoring(launcherSearch ? launcherSearch.value : '');
+      ensureMonthDataLoadedForDate(lmSelectedDateIso);
     }
   }
 
@@ -918,6 +1768,7 @@
       if (lmCheckDateInput.value) {
         lmSelectedDateIso = lmCheckDateInput.value;
         renderLineMonitoring(launcherSearch ? launcherSearch.value : '');
+        ensureMonthDataLoadedForDate(lmSelectedDateIso);
       }
     });
   }
@@ -927,11 +1778,46 @@
       lmSelectedDateIso = lmTodayIso();
       if (lmCheckDateInput) lmCheckDateInput.value = lmSelectedDateIso;
       renderLineMonitoring(launcherSearch ? launcherSearch.value : '');
+      ensureMonthDataLoadedForDate(lmSelectedDateIso);
     });
   }
 
   if (btnLmRefresh) {
     btnLmRefresh.addEventListener('click', () => runPortalFullGsheetsSync(false, true));
+  }
+
+  if (lmAbsentLineFilter) {
+    lmAbsentLineFilter.addEventListener('change', () => {
+      lmAbsentLineFilterVal = lmAbsentLineFilter.value || 'ALL';
+      renderLineMonitoring(launcherSearch ? launcherSearch.value : '');
+    });
+  }
+
+  if (lmAbsentStatusTabs) {
+    lmAbsentStatusTabs.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-absent-status]');
+      if (!btn) return;
+      lmAbsentStatusFilter = btn.dataset.absentStatus || 'ALL';
+      renderLineMonitoring(launcherSearch ? launcherSearch.value : '');
+    });
+  }
+
+  if (lmAchMetricTabs) {
+    lmAchMetricTabs.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-metric]');
+      if (!btn) return;
+      lmAchMetric = btn.dataset.metric === 'WOS' ? 'WOS' : 'OUTPUT';
+      renderLineMonitoring(launcherSearch ? launcherSearch.value : '');
+    });
+  }
+
+  if (lmLbLineTabs) {
+    lmLbLineTabs.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-lb-line]');
+      if (!btn) return;
+      lmLbSelectedLine = btn.dataset.lbLine || 'ALL';
+      renderLineMonitoring(launcherSearch ? launcherSearch.value : '');
+    });
   }
 
   if (btnSidebarHomeMonitoring) {
@@ -963,7 +1849,9 @@
 
   // Auto-sync all 8 lines cleanly in background if no active GSheets month has been synced yet
   if (window.MonitoringCommon && typeof window.MonitoringCommon.syncAllLineTargetsFromCloud === 'function') {
-    window.MonitoringCommon.syncAllLineTargetsFromCloud();
+    Promise.resolve(window.MonitoringCommon.syncAllLineTargetsFromCloud()).then(() => {
+      renderLineMonitoring(launcherSearch ? launcherSearch.value : '');
+    }).catch(() => {});
   }
   if (window.MonitoringCommon && typeof window.MonitoringCommon.syncOrphanMpAlertsFromCloud === 'function') {
     window.MonitoringCommon.syncOrphanMpAlertsFromCloud().then(() => {
@@ -988,5 +1876,7 @@
   }
   if (window.MonitoringCommon && !window.MonitoringCommon.getActiveGsheetMonth()) {
     runPortalFullGsheetsSync(false, false);
+  } else {
+    ensureMonthDataLoadedForDate(lmSelectedDateIso);
   }
 })();

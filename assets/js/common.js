@@ -1752,7 +1752,12 @@
       return { ok: false, offline: true, remaining: getPendingSyncCount() };
     }
     const sb = getSupabaseSync();
-    if (!opts.force && sb && typeof sb.isQuotaCooldownActive === 'function' && sb.isQuotaCooldownActive()) {
+    const fb = typeof window !== 'undefined' ? window.FirebaseBucketSync : null;
+    const isQuotaCooling = Boolean(
+      (sb && typeof sb.isQuotaCooldownActive === 'function' && sb.isQuotaCooldownActive()) ||
+      (fb && typeof fb.isQuotaCooldownActive === 'function' && fb.isQuotaCooldownActive())
+    );
+    if (!opts.force && isQuotaCooling) {
       return { ok: false, quotaRestricted: true, remaining: getPendingSyncCount() };
     }
     const initialQueue = loadPendingSyncQueue();
@@ -2935,9 +2940,14 @@
             const mYm = typeof ymStr === 'string' && ymStr.match(/^(\d{4})-(\d{2})$/);
             const finalY = mYm ? Number(mYm[1]) : targetY;
             const finalM = mYm ? Number(mYm[2]) : targetM;
+            const bktId = `${line.replace(/\s+/g, '_')}_${finalY}_${pad2(finalM)}`;
+            const bv = (mfRes.manifest && mfRes.manifest.bucketVersions) || {};
+            const bundleVer = Number(bv[`bundle_${finalY}_${pad2(finalM)}`] || 0);
+            const expectedAttVer = Math.max(Number(bv[`att_${bktId}`] || 0), bundleVer);
+            const expectedAchVer = Math.max(Number(bv[`ach_${bktId}`] || 0), bundleVer);
             const [attRes, achRes] = await Promise.all([
-              fb.fetchAttendanceBucket(line, finalY, finalM, { force: false }),
-              fb.fetchAchievementBucket(line, finalY, finalM, { force: false })
+              fb.fetchAttendanceBucket(line, finalY, finalM, { force: false, expectedVersion: expectedAttVer }),
+              fb.fetchAchievementBucket(line, finalY, finalM, { force: false, expectedVersion: expectedAchVer })
             ]);
             const absParsed = parseAttendanceResponse(attRes, finalY, finalM);
             const achParsed = parseAchievementResponse(achRes, finalY, finalM);
@@ -2984,7 +2994,8 @@
           };
         }
       } catch (_fbSyncErr) {
-        // fallback below if manifest does not exist yet
+        console.error('[Sync] Firebase sync gagal:', _fbSyncErr);
+        throw _fbSyncErr;
       }
     }
 
@@ -4086,7 +4097,12 @@
       if (sb && typeof sb.isSupabaseConfigured === 'function' && !sb.isSupabaseConfigured()) {
         return;
       }
-      if (!force && sb && typeof sb.isQuotaCooldownActive === 'function' && sb.isQuotaCooldownActive()) {
+      const fb = typeof window !== 'undefined' ? window.FirebaseBucketSync : null;
+      const quotaCooling = Boolean(
+        (sb && typeof sb.isQuotaCooldownActive === 'function' && sb.isQuotaCooldownActive()) ||
+        (fb && typeof fb.isQuotaCooldownActive === 'function' && fb.isQuotaCooldownActive())
+      );
+      if (!force && quotaCooling) {
         scheduleNext();
         return;
       }

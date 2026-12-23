@@ -1,0 +1,16 @@
+# Dependencies
+node_modules/
+
+# Environment variables (never commit local credentials)
+.env
+.env.local
+.env.*.local
+
+# Build & runtime caches
+.cache/
+_site/
+dist/
+
+# Logs & OS files
+*.log
+.DS_Store

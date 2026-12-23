@@ -126,7 +126,69 @@
                   </button>
                 </div>
               </div>
-              <div class="lm-grid" id="gridLineMonitoring"></div>
+              <div class="lm-workspace">
+                <!-- Kolom Kiri: List Line Monitoring ke bawah -->
+                <div class="lm-list-col">
+                  <div class="lm-list-head">
+                    <span class="lm-col-title">Daftar Line</span>
+                    <span class="lm-col-meta" id="lmLineCountMeta">8 Line</span>
+                  </div>
+                  <div class="lm-list" id="gridLineMonitoring"></div>
+                </div>
+
+                <!-- Kolom Kanan: Card Container MP Tidak Hadir + Leaderboard & Total Achievement per Line -->
+                <div class="lm-insights-col">
+                  <!-- Card 1: MP Tidak Hadir Semua Line -->
+                  <article class="lm-panel-card" id="lmAbsentCard" aria-label="MP Tidak Hadir Semua Line">
+                    <div class="lm-panel-head">
+                      <div class="lm-panel-title-wrap">
+                        <h3 class="lm-panel-title">MP Tidak Hadir — Semua Line</h3>
+                        <p class="lm-panel-meta" id="lmAbsentSummaryMeta">Memuat data ketidakhadiran...</p>
+                      </div>
+                      <div class="lm-panel-tools">
+                        <select id="lmAbsentLineFilter" class="lm-select" aria-label="Filter Line MP Tidak Hadir">
+                          <option value="ALL">Semua Line</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div class="lm-seg-bar" id="lmAbsentStatusTabs" role="tablist" aria-label="Filter status ketidakhadiran"></div>
+                    <div class="lm-table-wrap lm-absent-scroll" id="lmAbsentListWrap"></div>
+                  </article>
+
+                  <!-- Card 2: Total Achievement & Leaderboard per Line -->
+                  <article class="lm-panel-card" id="lmLeaderboardCard" aria-label="Leaderboard dan Total Achievement per Line">
+                    <div class="lm-panel-head">
+                      <div class="lm-panel-title-wrap">
+                        <h3 class="lm-panel-title">Leaderboard &amp; Total Achievement per Line</h3>
+                        <p class="lm-panel-meta" id="lmAchSummaryMeta">Memuat capaian produksi...</p>
+                      </div>
+                      <div class="lm-seg-bar lm-seg-compact" id="lmAchMetricTabs" role="tablist" aria-label="Pilih metrik achievement">
+                        <button type="button" class="lm-seg-btn is-active" data-metric="OUTPUT" role="tab" aria-selected="true">Output</button>
+                        <button type="button" class="lm-seg-btn" data-metric="WOS" role="tab" aria-selected="false">WOS</button>
+                      </div>
+                    </div>
+
+                    <!-- Ringkasan Total Achievement masing-masing Line (diurutkan tertinggi) -->
+                    <div class="lm-subblock">
+                      <div class="lm-subhead">
+                        <span class="lm-subhead-title">Total Achievement per Line</span>
+                        <span class="lm-subhead-meta">Diurutkan tertinggi · Klik line untuk filter leaderboard MP</span>
+                      </div>
+                      <div class="lm-table-wrap" id="lmLineTotalsWrap"></div>
+                    </div>
+
+                    <!-- Leaderboard Achievement MP per Line (diurutkan tertinggi) -->
+                    <div class="lm-subblock lm-subblock-divider">
+                      <div class="lm-subhead">
+                        <span class="lm-subhead-title" id="lmLbTitle">Leaderboard Achievement MP</span>
+                        <span class="lm-subhead-meta" id="lmLbSubtitle">Top performer per line · Diurutkan tertinggi</span>
+                      </div>
+                      <div class="lm-seg-bar lm-line-tabs" id="lmLbLineTabs" role="tablist" aria-label="Pilih Line Leaderboard"></div>
+                      <div class="lm-table-wrap lm-lb-scroll" id="lmLeaderboardWrap"></div>
+                    </div>
+                  </article>
+                </div>
+              </div>
             </section>
 
             <section class="module-section" id="sectionAdm">

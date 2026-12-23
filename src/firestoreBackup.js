@@ -8,19 +8,16 @@
  *   - Compact single-letter keys inside MasterBucket (~28-40 KB for 428+ MP)
  *   - Content-hash deduplication skips no-op writes
  */
-import { initializeApp, getApps, getApp } from 'firebase/app';
+import { serverTimestamp } from 'firebase/firestore';
 import {
-  getFirestore,
-  initializeFirestore,
-  memoryLocalCache,
-  doc,
-  getDoc,
-  getDocFromServer,
-  setDoc,
-  updateDoc,
-  serverTimestamp
-} from 'firebase/firestore';
-import firebaseConfig from '../firebase-applet-config.json';
+  app as _firebaseApp,
+  db as _firebaseDb,
+  firebaseConfig,
+  firebaseDatabaseId,
+  getFirestoreDocResourceName,
+  getFirestoreDocRestUrl,
+  getFirestoreCommitRestUrl
+} from './lib/firebase.ts';
 
 export const OperationType = Object.freeze({
   CREATE: 'create',
@@ -53,21 +50,88 @@ const LINE_ID_MAP = {
   'WIRE COLLECT': 'WIRE_COLLECT'
 };
 
-const MANIFEST_CACHE_KEY = '__fb_bkt_manifest_v1';
-const BUCKET_CACHE_PREFIX = '__fb_bkt_data_v1_';
-const BUCKET_HASH_PREFIX = '__fb_bkt_hash_v1_';
-const MANIFEST_TTL_MS = 5 * 60 * 1000;
+const CACHE_NS = String(firebaseConfig.projectId || 'fb').replace(/[^a-zA-Z0-9_-]/g, '_');
+const MANIFEST_CACHE_KEY = `__fb_bkt_manifest_${CACHE_NS}_v2`;
+const MANIFEST_LOCK_KEY = `__fb_bkt_manifest_lock_${CACHE_NS}_v2`;
+const QUOTA_COOLDOWN_KEY = `__fb_bkt_quota_until_${CACHE_NS}_v2`;
+const BUCKET_CACHE_PREFIX = `__fb_bkt_data_${CACHE_NS}_v2_`;
+const BUCKET_HASH_PREFIX = `__fb_bkt_hash_${CACHE_NS}_v2_`;
+const MANIFEST_TTL_MS = 5 * 60 * 1000;            // 5m client cache (F5 reload = 0 Firestore reads)
+const FORCE_MANIFEST_COOLDOWN_MS = 20 * 1000;     // Anti-spam: mashing Refresh = max 1 check / 20s
+const QUOTA_COOLDOWN_MS = 15 * 60 * 1000;         // 15m circuit breaker on HTTP 429
+const PROXY_RETRY_BACKOFF_MS = 10 * 60 * 1000;    // 10m backoff if hosted on static HTML without /api
 const DEFAULT_UPDATED_BY = 'Monitoring Web App';
 const SCHEMA_VERSION = 1;
 
-let _dbInstance = null;
-let _appInstance = null;
 let _manifestInFlight = null;
 const _bucketInFlight = new Map();
 const _memoryBuckets = new Map();
 const _writeTimers = new Map();
 
-let _preferServerProxyUntil = 0;
+let _serverProxyUnavailableUntil = 0;
+let _lastForceManifestAt = 0;
+let _quotaCooldownUntilMem = 0;
+const _tabId = `t_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+
+let _bcChannel = null;
+if (typeof window !== 'undefined' && typeof window.BroadcastChannel === 'function') {
+  try {
+    _bcChannel = new window.BroadcastChannel('__fb_bucket_cache_ch_v1');
+    _bcChannel.onmessage = (ev) => {
+      const msg = ev && ev.data;
+      if (!msg || typeof msg !== 'object' || msg.tabId === _tabId) return;
+      if (msg.type === 'cache_put' && msg.key) {
+        _memoryBuckets.delete(String(msg.key));
+      } else if (msg.type === 'manifest_put') {
+        _lastForceManifestAt = Math.max(_lastForceManifestAt, Number(msg.ts || Date.now()));
+      } else if (msg.type === 'quota_429' && msg.until) {
+        _quotaCooldownUntilMem = Math.max(_quotaCooldownUntilMem, Number(msg.until) || 0);
+      }
+    };
+  } catch (_e) {
+    _bcChannel = null;
+  }
+}
+
+function broadcastCacheEvent(payload) {
+  if (!_bcChannel) return;
+  try {
+    _bcChannel.postMessage({ ...payload, tabId: _tabId });
+  } catch (_e) { /* ignore */ }
+}
+
+export function isQuotaCooldownActive() {
+  const now = Date.now();
+  if (_quotaCooldownUntilMem > now) return true;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = Number(window.localStorage.getItem(QUOTA_COOLDOWN_KEY) || 0);
+      if (raw > now) {
+        _quotaCooldownUntilMem = raw;
+        return true;
+      }
+    }
+  } catch (_e) { /* ignore */ }
+  return false;
+}
+
+function triggerQuotaCooldown(durationMs) {
+  const until = Date.now() + (Number(durationMs) || QUOTA_COOLDOWN_MS);
+  _quotaCooldownUntilMem = Math.max(_quotaCooldownUntilMem, until);
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(QUOTA_COOLDOWN_KEY, String(_quotaCooldownUntilMem));
+    }
+  } catch (_e) { /* ignore */ }
+  broadcastCacheEvent({ type: 'quota_429', until: _quotaCooldownUntilMem });
+}
+
+function createQuotaCooldownError(path) {
+  const err = new Error(`Firestore REST HTTP 429: Quota exceeded (client cooldown aktif untuk ${path || 'bucket'}).`);
+  err.status = 429;
+  err.code = 'resource-exhausted';
+  return err;
+}
 
 function isHttpPageOrigin() {
   if (typeof window === 'undefined' || !window.location) return false;
@@ -93,17 +157,11 @@ function fetchWithAbort(url, init, timeoutMs) {
 }
 
 function getDb() {
-  if (_dbInstance) return _dbInstance;
-  _appInstance = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
-  try {
-    _dbInstance = initializeFirestore(_appInstance, {
-      experimentalForceLongPolling: true,
-      localCache: memoryLocalCache()
-    }, firebaseConfig.firestoreDatabaseId);
-  } catch (_initErr) {
-    _dbInstance = getFirestore(_appInstance, firebaseConfig.firestoreDatabaseId);
-  }
-  return _dbInstance;
+  return _firebaseDb;
+}
+
+function getFirebaseAppInstance() {
+  return _firebaseApp;
 }
 
 function isOfflineOrNetworkError(err) {
@@ -123,6 +181,26 @@ function isOfflineOrNetworkError(err) {
   );
 }
 
+const FS_RESERVED_KEY_PREFIX = '$fs_esc$';
+
+function escapeFirestoreFieldKey(key) {
+  const k = String(key);
+  if (k === '') return `${FS_RESERVED_KEY_PREFIX}empty`;
+  if ((k.startsWith('__') && k.endsWith('__')) || k.startsWith(FS_RESERVED_KEY_PREFIX)) {
+    return `${FS_RESERVED_KEY_PREFIX}${k}`;
+  }
+  return k;
+}
+
+function unescapeFirestoreFieldKey(key) {
+  const k = String(key);
+  if (k === `${FS_RESERVED_KEY_PREFIX}empty`) return '';
+  if (k.startsWith(FS_RESERVED_KEY_PREFIX)) {
+    return k.slice(FS_RESERVED_KEY_PREFIX.length);
+  }
+  return k;
+}
+
 function decodeFirestoreRestValue(val) {
   if (!val || typeof val !== 'object') return null;
   if ('nullValue' in val) return null;
@@ -140,7 +218,7 @@ function decodeFirestoreRestValue(val) {
     const out = {};
     const fields = val.mapValue?.fields || {};
     Object.keys(fields).forEach((k) => {
-      out[k] = decodeFirestoreRestValue(fields[k]);
+      out[unescapeFirestoreFieldKey(k)] = decodeFirestoreRestValue(fields[k]);
     });
     return out;
   }
@@ -162,7 +240,7 @@ function encodeFirestoreRestValue(val) {
     const fields = {};
     Object.keys(val).forEach((k) => {
       if (val[k] !== undefined) {
-        fields[k] = encodeFirestoreRestValue(val[k]);
+        fields[escapeFirestoreFieldKey(k)] = encodeFirestoreRestValue(val[k]);
       }
     });
     return { mapValue: { fields } };
@@ -175,7 +253,7 @@ function encodeRestFields(obj) {
   Object.keys(obj || {}).forEach((k) => {
     const v = obj[k];
     if (v !== undefined) {
-      fields[k] = encodeFirestoreRestValue(v);
+      fields[escapeFirestoreFieldKey(k)] = encodeFirestoreRestValue(v);
     }
   });
   return fields;
@@ -185,18 +263,22 @@ function parseRestDocResponse(json) {
   const decoded = {};
   const fields = json && json.fields ? json.fields : {};
   Object.keys(fields).forEach((k) => {
-    decoded[k] = decodeFirestoreRestValue(fields[k]);
+    decoded[unescapeFirestoreFieldKey(k)] = decodeFirestoreRestValue(fields[k]);
   });
   return { exists: true, data: decoded };
 }
 
 async function restGetDocument(collectionName, docId) {
-  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}/databases/${encodeURIComponent(firebaseConfig.firestoreDatabaseId)}/documents/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}?key=${encodeURIComponent(firebaseConfig.apiKey)}`;
-  const res = await fetchWithAbort(url, { method: 'GET', cache: 'no-store' }, 8000);
+  if (isQuotaCooldownActive()) {
+    throw createQuotaCooldownError(`${collectionName}/${docId}`);
+  }
+  const url = getFirestoreDocRestUrl(collectionName, docId);
+  const res = await fetchWithAbort(url, { method: 'GET', cache: 'no-store' }, 25000);
   if (res.status === 404) {
     return { exists: false, data: null };
   }
   if (!res.ok) {
+    if (res.status === 429) triggerQuotaCooldown();
     let bodyText = '';
     try { bodyText = await res.text(); } catch (_e) { /* ignore */ }
     const err = new Error(`Firestore REST HTTP ${res.status}: ${bodyText.slice(0, 220)}`);
@@ -207,50 +289,87 @@ async function restGetDocument(collectionName, docId) {
   return parseRestDocResponse(await res.json());
 }
 
-async function proxyGetDocument(collectionName, docId) {
+async function proxyGetDocument(collectionName, docId, reqOpts) {
   const prefix = getSafeProxyPrefix();
   if (prefix === null) {
-    throw new Error('Mode HTML lokal (file://) tidak memiliki server proxy lokal.');
+    const err = new Error('Mode HTML lokal (file://) tidak memiliki server proxy lokal.');
+    err.proxyUnavailable = true;
+    throw err;
   }
-  const url = `${prefix}/api/firestore-doc?col=${encodeURIComponent(collectionName)}&id=${encodeURIComponent(docId)}`;
-  const res = await fetchWithAbort(url, { method: 'GET', cache: 'no-store' }, 9000);
+  const opts = reqOpts || {};
+  const qs = [`col=${encodeURIComponent(collectionName)}`, `id=${encodeURIComponent(docId)}`];
+  if (opts.expectedVersion && Number(opts.expectedVersion) > 0) {
+    qs.push(`v=${encodeURIComponent(String(Number(opts.expectedVersion)))}`);
+  }
+  if (opts.force) {
+    qs.push('force=1');
+  }
+  const url = `${prefix}/api/firestore-doc?${qs.join('&')}`;
+  // Use cache: 'no-cache' so browser transparently negotiates ETag / 304 Not Modified with server!
+  const res = await fetchWithAbort(url, { method: 'GET', cache: 'no-cache' }, 25000);
+  const cacheHdr = res.headers ? res.headers.get('X-Firestore-Cache') : null;
+  const ct = String((res.headers && res.headers.get('content-type')) || '').toLowerCase();
+
+  // Distinguish Express proxy response from a static host returning 404/405 HTML
+  if ((res.status === 404 || res.status === 405) && !cacheHdr && !ct.includes('application/json')) {
+    const err = new Error(`Server proxy /api/firestore-doc tidak tersedia (HTTP ${res.status}).`);
+    err.status = res.status;
+    err.proxyUnavailable = true;
+    throw err;
+  }
   if (res.status === 404) {
     return { exists: false, data: null };
   }
   if (!res.ok) {
+    if (res.status === 429) triggerQuotaCooldown();
     let bodyText = '';
     try { bodyText = await res.text(); } catch (_e) { /* ignore */ }
     const err = new Error(`Firestore proxy HTTP ${res.status}: ${bodyText.slice(0, 220)}`);
     err.status = res.status;
     err.code = res.status === 403 ? 'permission-denied' : (res.status === 429 ? 'resource-exhausted' : 'unavailable');
+    if (res.status >= 500 && !cacheHdr) {
+      err.proxyUnavailable = true;
+    }
     throw err;
   }
   return parseRestDocResponse(await res.json());
 }
 
-async function getDocDataSmart(collectionName, docId) {
-  // Primary: plain HTTPS REST v1 GET (0 WebChannel hang, ~150ms, works in Firefox, iframe, static HTML & file://!)
-  const hasProxy = isHttpPageOrigin();
-  if (hasProxy && Date.now() < _preferServerProxyUntil) {
-    return proxyGetDocument(collectionName, docId);
-  }
+function notifyServerCacheInvalidate(collectionName, docId) {
+  _lastForceManifestAt = 0;
+  if (!isHttpPageOrigin() || Date.now() < _serverProxyUnavailableUntil) return;
+  const prefix = getSafeProxyPrefix();
+  if (prefix === null) return;
   try {
-    return await restGetDocument(collectionName, docId);
-  } catch (restErr) {
-    if (hasProxy && isOfflineOrNetworkError(restErr)) {
-      if (typeof console !== 'undefined' && console.warn) {
-        console.warn(`[Firestore] Koneksi langsung terhambat (${collectionName}/${docId}) — beralih ke proxy server.`);
+    fetch(`${prefix}/api/firestore-cache-invalidate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ col: collectionName, id: docId }),
+      keepalive: true
+    }).catch(() => {});
+  } catch (_e) { /* ignore */ }
+}
+
+async function getDocDataSmart(collectionName, docId, reqOpts) {
+  // Primary on HTTP/HTTPS portal: shared server RAM/disk cache + singleflight shield (/api/firestore-doc)
+  // -> 100 users refreshing simultaneously cost 0 extra Firestore reads!
+  // Automatic transparent fallback to direct HTTPS REST v1 on static HTML hosts & file://!
+  const canUseProxy = isHttpPageOrigin() && collectionName !== 'test' && Date.now() >= _serverProxyUnavailableUntil;
+  if (canUseProxy) {
+    try {
+      return await proxyGetDocument(collectionName, docId, reqOpts);
+    } catch (proxyErr) {
+      // Never fall through to direct Firestore on 429 (quota) or 403 (rules) — saves wasted quota!
+      if (proxyErr && (proxyErr.status === 429 || proxyErr.status === 403 || isQuotaError(proxyErr))) {
+        throw proxyErr;
       }
-      try {
-        const proxied = await proxyGetDocument(collectionName, docId);
-        _preferServerProxyUntil = Date.now() + 5 * 60 * 1000;
-        return proxied;
-      } catch (_proxyErr) {
-        throw restErr;
+      if (proxyErr && (proxyErr.proxyUnavailable || isOfflineOrNetworkError(proxyErr))) {
+        _serverProxyUnavailableUntil = Date.now() + PROXY_RETRY_BACKOFF_MS;
       }
+      return restGetDocument(collectionName, docId);
     }
-    throw restErr;
   }
+  return restGetDocument(collectionName, docId);
 }
 
 function escapeFieldPathSegment(seg) {
@@ -258,8 +377,8 @@ function escapeFieldPathSegment(seg) {
 }
 
 async function restCommitSet(collectionName, docId, dataWithoutUpdatedAt) {
-  const commitUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}/databases/${encodeURIComponent(firebaseConfig.firestoreDatabaseId)}/documents:commit?key=${encodeURIComponent(firebaseConfig.apiKey)}`;
-  const docName = `projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/${collectionName}/${docId}`;
+  const commitUrl = getFirestoreCommitRestUrl();
+  const docName = getFirestoreDocResourceName(collectionName, docId);
   const res = await fetchWithAbort(commitUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -271,6 +390,7 @@ async function restCommitSet(collectionName, docId, dataWithoutUpdatedAt) {
     })
   }, 12000);
   if (!res.ok) {
+    if (res.status === 429) triggerQuotaCooldown();
     let bodyText = '';
     try { bodyText = await res.text(); } catch (_e) { /* ignore */ }
     const err = new Error(`Firestore REST write HTTP ${res.status}: ${bodyText.slice(0, 260)}`);
@@ -278,12 +398,14 @@ async function restCommitSet(collectionName, docId, dataWithoutUpdatedAt) {
     err.code = res.status === 403 ? 'permission-denied' : (res.status === 429 ? 'resource-exhausted' : (res.status === 404 ? 'not-found' : 'unavailable'));
     throw err;
   }
-  return res.json();
+  const json = await res.json();
+  notifyServerCacheInvalidate(collectionName, docId);
+  return json;
 }
 
 async function restCommitManifestPatch(patchFieldsObj, updateMaskPaths) {
-  const commitUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}/databases/${encodeURIComponent(firebaseConfig.firestoreDatabaseId)}/documents:commit?key=${encodeURIComponent(firebaseConfig.apiKey)}`;
-  const docName = `projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/meta/manifest`;
+  const commitUrl = getFirestoreCommitRestUrl();
+  const docName = getFirestoreDocResourceName('meta', 'manifest');
   const res = await fetchWithAbort(commitUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -296,14 +418,17 @@ async function restCommitManifestPatch(patchFieldsObj, updateMaskPaths) {
     })
   }, 10000);
   if (!res.ok) {
+    if (res.status === 429) triggerQuotaCooldown();
     let bodyText = '';
     try { bodyText = await res.text(); } catch (_e) { /* ignore */ }
     const err = new Error(`Firestore manifest patch HTTP ${res.status}: ${bodyText.slice(0, 260)}`);
     err.status = res.status;
-    err.code = res.status === 404 ? 'not-found' : (res.status === 403 ? 'permission-denied' : 'unavailable');
+    err.code = res.status === 404 ? 'not-found' : (res.status === 403 ? 'permission-denied' : (res.status === 429 ? 'resource-exhausted' : 'unavailable'));
     throw err;
   }
-  return res.json();
+  const json = await res.json();
+  notifyServerCacheInvalidate('meta', 'manifest');
+  return json;
 }
 
 export function handleFirestoreError(error, operationType, path) {
@@ -425,6 +550,38 @@ function readCachedBucket(cacheKey) {
   if (mem) return mem;
   const stored = readLocalJson(`${BUCKET_CACHE_PREFIX}${cacheKey}`);
   if (stored && typeof stored === 'object') {
+    // Reassemble bundle on-the-fly from per-line caches to avoid duplicating 178KB+ in localStorage!
+    if (stored.bundleMeta === true && stored.ymId) {
+      const ymId = String(stored.ymId);
+      const lines = Array.isArray(stored.lines) && stored.lines.length > 0 ? stored.lines : CANONICAL_LINES;
+      const attendance = {};
+      const achievements = {};
+      let hydratedCount = 0;
+      lines.forEach((ln) => {
+        const lineId = toLineId(ln);
+        if (!lineId) return;
+        const att = readCachedBucket(`att_${lineId}_${ymId}`);
+        if (att && att.data && typeof att.data === 'object') {
+          attendance[ln] = att.data;
+          hydratedCount++;
+        }
+        const ach = readCachedBucket(`ach_${lineId}_${ymId}`);
+        if (ach && ach.data && typeof ach.data === 'object') {
+          achievements[ln] = ach.data;
+          hydratedCount++;
+        }
+      });
+      if (hydratedCount > 0 || (Array.isArray(stored.lines) && stored.lines.length === 0)) {
+        const env = {
+          version: Number(stored.version || 0),
+          savedAt: Number(stored.savedAt || Date.now()),
+          data: { attendance, achievements }
+        };
+        _memoryBuckets.set(cacheKey, env);
+        return env;
+      }
+      return null;
+    }
     _memoryBuckets.set(cacheKey, stored);
     return stored;
   }
@@ -432,9 +589,27 @@ function readCachedBucket(cacheKey) {
 }
 
 function writeCachedBucket(cacheKey, payload, version) {
-  const env = { version: Number(version || 0), savedAt: Date.now(), data: payload };
+  const ver = Number(version || 0);
+  const now = Date.now();
+  const env = { version: ver, savedAt: now, data: payload };
   _memoryBuckets.set(cacheKey, env);
-  writeLocalJson(`${BUCKET_CACHE_PREFIX}${cacheKey}`, env);
+  if (cacheKey.startsWith('bundle_') && payload && typeof payload === 'object' && payload.attendance && payload.achievements) {
+    // Store compact ~200B metadata in localStorage instead of duplicating 178KB+ per-line payloads
+    const lineSet = new Set([
+      ...Object.keys(payload.attendance || {}),
+      ...Object.keys(payload.achievements || {})
+    ]);
+    writeLocalJson(`${BUCKET_CACHE_PREFIX}${cacheKey}`, {
+      version: ver,
+      savedAt: now,
+      bundleMeta: true,
+      ymId: cacheKey.slice(7),
+      lines: Array.from(lineSet)
+    });
+  } else {
+    writeLocalJson(`${BUCKET_CACHE_PREFIX}${cacheKey}`, env);
+  }
+  broadcastCacheEvent({ type: 'cache_put', key: cacheKey, version: ver });
 }
 
 function getLastWrittenHash(hashKey) {
@@ -456,8 +631,16 @@ function setLastWrittenHash(hashKey, hashVal) {
 }
 
 function isQuotaError(err) {
+  const code = String(err?.code || '').toLowerCase();
   const msg = String(err?.message || err || '').toLowerCase();
-  return msg.includes('quota exceeded') || msg.includes('resource-exhausted') || msg.includes('free daily');
+  return (
+    err?.status === 429 ||
+    code === 'resource-exhausted' ||
+    msg.includes('quota exceeded') ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('free daily')
+  );
 }
 
 /* ============================================================================
@@ -467,7 +650,7 @@ export async function testConnection() {
   const path = 'test/connection';
   try {
     await getDocDataSmart('test', 'connection');
-    return { ok: true, databaseId: firebaseConfig.firestoreDatabaseId };
+    return { ok: true, projectId: firebaseConfig.projectId, databaseId: firebaseDatabaseId };
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     if (msg.includes('the client is offline') || msg.includes('Failed to fetch')) {
@@ -688,21 +871,49 @@ function cleanAchievementPayload(rawAch) {
  * ============================================================================ */
 export async function fetchManifest(options) {
   const force = Boolean(options && options.force);
+  const now = Date.now();
   const cached = readLocalJson(MANIFEST_CACHE_KEY);
-  if (!force && cached && cached.data && (Date.now() - Number(cached.savedAt || 0)) < MANIFEST_TTL_MS) {
+  const cacheAgeMs = cached && cached.data ? (now - Number(cached.savedAt || 0)) : Infinity;
+
+  if (!force && cached && cached.data && cacheAgeMs < MANIFEST_TTL_MS) {
     return cached.data;
   }
-  if (!force && _manifestInFlight) return _manifestInFlight;
+  // Anti-spam cooldown: even if user mashes Refresh/Sync repeatedly, max 1 check per 20s
+  if (force && cached && cached.data && cacheAgeMs < FORCE_MANIFEST_COOLDOWN_MS && (now - _lastForceManifestAt) < FORCE_MANIFEST_COOLDOWN_MS) {
+    return cached.data;
+  }
+  // During HTTP 429 quota cooldown, serve local cached manifest instantly with 0 network traffic
+  if (isQuotaCooldownActive() && cached && cached.data) {
+    return cached.data;
+  }
+  // Always coalesce concurrent manifest calls in this tab (even when force: true)
+  if (_manifestInFlight) return _manifestInFlight;
 
   const path = 'meta/manifest';
   const job = (async () => {
     try {
-      const snap = await getDocDataSmart('meta', 'manifest');
+      // Cross-tab deduplication: if another tab/iframe started fetching manifest <3.5s ago, reuse its result
+      const lock = readLocalJson(MANIFEST_LOCK_KEY);
+      if (lock && lock.tabId !== _tabId && (Date.now() - Number(lock.ts || 0)) < 3500) {
+        await new Promise((r) => setTimeout(r, 350));
+        const freshAfterWait = readLocalJson(MANIFEST_CACHE_KEY);
+        if (freshAfterWait && freshAfterWait.data && Number(freshAfterWait.savedAt || 0) >= Number(lock.ts || 0) - 500) {
+          _lastForceManifestAt = Date.now();
+          return freshAfterWait.data;
+        }
+      }
+      writeLocalJson(MANIFEST_LOCK_KEY, { tabId: _tabId, ts: Date.now() });
+
+      const snap = await getDocDataSmart('meta', 'manifest', { force });
       if (!snap.exists) return null;
       const data = snap.data;
-      writeLocalJson(MANIFEST_CACHE_KEY, { savedAt: Date.now(), data });
+      const ts = Date.now();
+      writeLocalJson(MANIFEST_CACHE_KEY, { savedAt: ts, data });
+      _lastForceManifestAt = ts;
+      broadcastCacheEvent({ type: 'manifest_put', ts });
       return data;
     } catch (error) {
+      if (isQuotaError(error)) triggerQuotaCooldown();
       if (cached && cached.data) return cached.data;
       if (isQuotaError(error)) return null;
       throw handleFirestoreError(error, OperationType.GET, path);
@@ -711,7 +922,7 @@ export async function fetchManifest(options) {
     if (_manifestInFlight === job) _manifestInFlight = null;
   });
 
-  if (!force) _manifestInFlight = job;
+  _manifestInFlight = job;
   return job;
 }
 
@@ -726,15 +937,18 @@ export async function fetchMasterBucket(options) {
       return { ok: true, data: cached.data, version: cached.version, fromCache: true };
     }
   }
+  if (isQuotaCooldownActive() && cached && Array.isArray(cached.data)) {
+    return { ok: true, data: cached.data, version: cached.version, fromCache: true, stale: true };
+  }
 
-  if (!force && _bucketInFlight.has(cacheKey)) {
+  if (_bucketInFlight.has(cacheKey)) {
     return _bucketInFlight.get(cacheKey);
   }
 
   const path = 'buckets_master/current';
   const job = (async () => {
     try {
-      const snap = await getDocDataSmart('buckets_master', 'current');
+      const snap = await getDocDataSmart('buckets_master', 'current', { force, expectedVersion: manifestVersion });
       if (!snap.exists) return { ok: false, notFound: true, data: [] };
       const docData = snap.data;
       const expanded = expandManpowerMap(docData.records);
@@ -742,6 +956,7 @@ export async function fetchMasterBucket(options) {
       writeCachedBucket(cacheKey, expanded, version);
       return { ok: true, data: expanded, nikHistory: docData.nikHistory || {}, version, fromCache: false };
     } catch (error) {
+      if (isQuotaError(error)) triggerQuotaCooldown();
       if (cached && Array.isArray(cached.data)) {
         return { ok: true, data: cached.data, version: cached.version, fromCache: true, stale: true };
       }
@@ -750,7 +965,7 @@ export async function fetchMasterBucket(options) {
   })().finally(() => {
     if (_bucketInFlight.get(cacheKey) === job) _bucketInFlight.delete(cacheKey);
   });
-  if (!force) _bucketInFlight.set(cacheKey, job);
+  _bucketInFlight.set(cacheKey, job);
   return job;
 }
 
@@ -765,15 +980,18 @@ export async function fetchTargetsBucket(options) {
       return { ok: true, lines: cached.data, version: cached.version, fromCache: true };
     }
   }
+  if (isQuotaCooldownActive() && cached && cached.data && typeof cached.data === 'object') {
+    return { ok: true, lines: cached.data, version: cached.version, fromCache: true, stale: true };
+  }
 
-  if (!force && _bucketInFlight.has(cacheKey)) {
+  if (_bucketInFlight.has(cacheKey)) {
     return _bucketInFlight.get(cacheKey);
   }
 
   const path = 'buckets_targets/all';
   const job = (async () => {
     try {
-      const snap = await getDocDataSmart('buckets_targets', 'all');
+      const snap = await getDocDataSmart('buckets_targets', 'all', { force, expectedVersion: manifestVersion });
       if (!snap.exists) return { ok: false, notFound: true, lines: {} };
       const docData = snap.data;
       const lines = docData.lines && typeof docData.lines === 'object' ? docData.lines : {};
@@ -781,6 +999,7 @@ export async function fetchTargetsBucket(options) {
       writeCachedBucket(cacheKey, lines, version);
       return { ok: true, lines, version, fromCache: false };
     } catch (error) {
+      if (isQuotaError(error)) triggerQuotaCooldown();
       if (cached && cached.data) {
         return { ok: true, lines: cached.data, version: cached.version, fromCache: true, stale: true };
       }
@@ -789,7 +1008,7 @@ export async function fetchTargetsBucket(options) {
   })().finally(() => {
     if (_bucketInFlight.get(cacheKey) === job) _bucketInFlight.delete(cacheKey);
   });
-  if (!force) _bucketInFlight.set(cacheKey, job);
+  _bucketInFlight.set(cacheKey, job);
   return job;
 }
 
@@ -811,15 +1030,26 @@ export async function fetchLogsBucket(options) {
       };
     }
   }
+  if (isQuotaCooldownActive() && cached && cached.data && typeof cached.data === 'object') {
+    return {
+      ok: true,
+      exclusions: Object.values(cached.data.exclusions || {}),
+      orphanAlerts: Object.values(cached.data.orphanAlerts || {}),
+      raw: cached.data,
+      version: cached.version,
+      fromCache: true,
+      stale: true
+    };
+  }
 
-  if (!force && _bucketInFlight.has(cacheKey)) {
+  if (_bucketInFlight.has(cacheKey)) {
     return _bucketInFlight.get(cacheKey);
   }
 
   const path = 'buckets_logs/current';
   const job = (async () => {
     try {
-      const snap = await getDocDataSmart('buckets_logs', 'current');
+      const snap = await getDocDataSmart('buckets_logs', 'current', { force, expectedVersion: manifestVersion });
       if (!snap.exists) return { ok: false, notFound: true, exclusions: [], orphanAlerts: [] };
       const docData = snap.data;
       const raw = {
@@ -837,6 +1067,7 @@ export async function fetchLogsBucket(options) {
         fromCache: false
       };
     } catch (error) {
+      if (isQuotaError(error)) triggerQuotaCooldown();
       if (cached && cached.data) {
         return {
           ok: true,
@@ -853,7 +1084,7 @@ export async function fetchLogsBucket(options) {
   })().finally(() => {
     if (_bucketInFlight.get(cacheKey) === job) _bucketInFlight.delete(cacheKey);
   });
-  if (!force) _bucketInFlight.set(cacheKey, job);
+  _bucketInFlight.set(cacheKey, job);
   return job;
 }
 
@@ -881,15 +1112,29 @@ export async function fetchAttendanceBucket(line, year, month, options) {
       };
     }
   }
+  if (isQuotaCooldownActive() && cached && cached.data && typeof cached.data === 'object') {
+    return {
+      ok: true,
+      status: 'success',
+      line: canon,
+      year: Number(year),
+      month: Number(month),
+      sheet: `ABSENSI_${Number(year)}_${pad2(month)}`,
+      attendance: cached.data,
+      version: cached.version,
+      fromCache: true,
+      stale: true
+    };
+  }
 
-  if (!force && _bucketInFlight.has(cacheKey)) {
+  if (_bucketInFlight.has(cacheKey)) {
     return _bucketInFlight.get(cacheKey);
   }
 
   const path = `buckets_attendance/${bucketId}`;
   const job = (async () => {
     try {
-      const snap = await getDocDataSmart('buckets_attendance', bucketId);
+      const snap = await getDocDataSmart('buckets_attendance', bucketId, { force, expectedVersion });
       if (!snap.exists) return { ok: false, notFound: true, attendance: {} };
       const docData = snap.data;
       const att = docData.data && typeof docData.data === 'object' ? docData.data : {};
@@ -907,6 +1152,7 @@ export async function fetchAttendanceBucket(line, year, month, options) {
         fromCache: false
       };
     } catch (error) {
+      if (isQuotaError(error)) triggerQuotaCooldown();
       if (cached && cached.data) {
         return {
           ok: true,
@@ -926,7 +1172,7 @@ export async function fetchAttendanceBucket(line, year, month, options) {
   })().finally(() => {
     if (_bucketInFlight.get(cacheKey) === job) _bucketInFlight.delete(cacheKey);
   });
-  if (!force) _bucketInFlight.set(cacheKey, job);
+  _bucketInFlight.set(cacheKey, job);
   return job;
 }
 
@@ -954,15 +1200,29 @@ export async function fetchAchievementBucket(line, year, month, options) {
       };
     }
   }
+  if (isQuotaCooldownActive() && cached && cached.data && typeof cached.data === 'object') {
+    return {
+      ok: true,
+      success: true,
+      line: canon,
+      year: Number(year),
+      month: Number(month),
+      sheet: `ACHIEVEMENT_${Number(year)}_${pad2(month)}`,
+      achievements: cached.data,
+      version: cached.version,
+      fromCache: true,
+      stale: true
+    };
+  }
 
-  if (!force && _bucketInFlight.has(cacheKey)) {
+  if (_bucketInFlight.has(cacheKey)) {
     return _bucketInFlight.get(cacheKey);
   }
 
   const path = `buckets_achievements/${bucketId}`;
   const job = (async () => {
     try {
-      const snap = await getDocDataSmart('buckets_achievements', bucketId);
+      const snap = await getDocDataSmart('buckets_achievements', bucketId, { force, expectedVersion });
       if (!snap.exists) {
         return { ok: false, notFound: true, achievements: { OUTPUT: {}, WOS: {}, DOWNTIME: {}, STATUS: {} } };
       }
@@ -990,6 +1250,7 @@ export async function fetchAchievementBucket(line, year, month, options) {
         fromCache: false
       };
     } catch (error) {
+      if (isQuotaError(error)) triggerQuotaCooldown();
       if (cached && cached.data) {
         return {
           ok: true,
@@ -1009,7 +1270,7 @@ export async function fetchAchievementBucket(line, year, month, options) {
   })().finally(() => {
     if (_bucketInFlight.get(cacheKey) === job) _bucketInFlight.delete(cacheKey);
   });
-  if (!force) _bucketInFlight.set(cacheKey, job);
+  _bucketInFlight.set(cacheKey, job);
   return job;
 }
 
@@ -1026,15 +1287,18 @@ export async function fetchMonthBundle(year, month, options) {
       return { ok: true, year: Number(year), month: Number(month), ...cached.data, version: cached.version, fromCache: true };
     }
   }
+  if (isQuotaCooldownActive() && cached && cached.data && typeof cached.data === 'object') {
+    return { ok: true, year: Number(year), month: Number(month), ...cached.data, version: cached.version, fromCache: true, stale: true };
+  }
 
-  if (!force && _bucketInFlight.has(cacheKey)) {
+  if (_bucketInFlight.has(cacheKey)) {
     return _bucketInFlight.get(cacheKey);
   }
 
   const path = `buckets_month_bundle/${ymId}`;
   const job = (async () => {
     try {
-      const snap = await getDocDataSmart('buckets_month_bundle', ymId);
+      const snap = await getDocDataSmart('buckets_month_bundle', ymId, { force, expectedVersion });
       if (!snap.exists) return { ok: false, notFound: true, attendance: {}, achievements: {} };
       const docData = snap.data;
       const bundleData = {
@@ -1042,8 +1306,7 @@ export async function fetchMonthBundle(year, month, options) {
         achievements: docData.achievements && typeof docData.achievements === 'object' ? docData.achievements : {}
       };
       const version = Number(docData.version || 1);
-      writeCachedBucket(cacheKey, bundleData, version);
-      // Warm per-line bucket caches only if bundle version is newer than local line cache
+      // Warm per-line bucket caches FIRST so compact bundleMeta can reassemble them after F5
       Object.keys(bundleData.attendance).forEach((ln) => {
         const id = toLineMonthId(ln, year, month);
         if (!id) return;
@@ -1060,8 +1323,10 @@ export async function fetchMonthBundle(year, month, options) {
           writeCachedBucket(`ach_${id}`, bundleData.achievements[ln], version);
         }
       });
+      writeCachedBucket(cacheKey, bundleData, version);
       return { ok: true, year: Number(year), month: Number(month), ...bundleData, version, fromCache: false };
     } catch (error) {
+      if (isQuotaError(error)) triggerQuotaCooldown();
       if (cached && cached.data) {
         return { ok: true, year: Number(year), month: Number(month), ...cached.data, version: cached.version, fromCache: true, stale: true };
       }
@@ -1070,7 +1335,7 @@ export async function fetchMonthBundle(year, month, options) {
   })().finally(() => {
     if (_bucketInFlight.get(cacheKey) === job) _bucketInFlight.delete(cacheKey);
   });
-  if (!force) _bucketInFlight.set(cacheKey, job);
+  _bucketInFlight.set(cacheKey, job);
   return job;
 }
 
@@ -1133,7 +1398,9 @@ export async function updateManifest(patch, options) {
 
   try {
     await restCommitManifestPatch(restPatchObj, maskPaths);
-    writeLocalJson(MANIFEST_CACHE_KEY, { savedAt: Date.now(), data: nextLocal });
+    const ts = Date.now();
+    writeLocalJson(MANIFEST_CACHE_KEY, { savedAt: ts, data: nextLocal });
+    broadcastCacheEvent({ type: 'manifest_put', ts });
     return { ok: true, manifest: nextLocal };
   } catch (err) {
     const code = String(err?.code || '').toLowerCase();
@@ -1142,7 +1409,9 @@ export async function updateManifest(patch, options) {
       try {
         const { updatedAt: _u, ...createBody } = nextLocal;
         await restCommitSet('meta', 'manifest', createBody);
-        writeLocalJson(MANIFEST_CACHE_KEY, { savedAt: Date.now(), data: nextLocal });
+        const ts = Date.now();
+        writeLocalJson(MANIFEST_CACHE_KEY, { savedAt: ts, data: nextLocal });
+        broadcastCacheEvent({ type: 'manifest_put', ts });
         return { ok: true, manifest: nextLocal };
       } catch (createErr) {
         throw handleFirestoreError(createErr, OperationType.WRITE, path);
@@ -1811,7 +2080,7 @@ export async function resolveOrphanAlertBucket(nik) {
  * ============================================================================ */
 export async function refreshFromManifest(options) {
   const opts = options || {};
-  const manifest = await fetchManifest({ force: opts.force !== false });
+  const manifest = await fetchManifest({ force: Boolean(opts.force) });
   if (!manifest) return { ok: false, notFound: true, readsUsed: 1 };
   let readsUsed = 1;
   const refreshed = [];
@@ -1819,7 +2088,7 @@ export async function refreshFromManifest(options) {
   if (opts.includeMaster !== false) {
     const cachedMaster = readCachedBucket('master_current');
     if (!cachedMaster || Number(manifest.masterVersion || 0) > Number(cachedMaster.version || 0)) {
-      await fetchMasterBucket({ force: true, expectedVersion: manifest.masterVersion });
+      await fetchMasterBucket({ force: false, expectedVersion: manifest.masterVersion });
       readsUsed++;
       refreshed.push('master');
     }
@@ -1828,7 +2097,7 @@ export async function refreshFromManifest(options) {
   if (opts.includeTargets !== false) {
     const cachedTargets = readCachedBucket('targets_all');
     if (!cachedTargets || Number(manifest.targetsVersion || 0) > Number(cachedTargets.version || 0)) {
-      await fetchTargetsBucket({ force: true, expectedVersion: manifest.targetsVersion });
+      await fetchTargetsBucket({ force: false, expectedVersion: manifest.targetsVersion });
       readsUsed++;
       refreshed.push('targets');
     }
@@ -1837,7 +2106,7 @@ export async function refreshFromManifest(options) {
   if (opts.includeLogs !== false) {
     const cachedLogs = readCachedBucket('logs_current');
     if (!cachedLogs || Number(manifest.logsVersion || 0) > Number(cachedLogs.version || 0)) {
-      await fetchLogsBucket({ force: true, expectedVersion: manifest.logsVersion });
+      await fetchLogsBucket({ force: false, expectedVersion: manifest.logsVersion });
       readsUsed++;
       refreshed.push('logs');
     }
@@ -1850,7 +2119,7 @@ export async function refreshFromManifest(options) {
     const bundleVer = Number(bv[`bundle_${ymId}`] || 0);
     const cachedBundle = readCachedBucket(`bundle_${ymId}`);
     if (bundleVer > 0 && (!cachedBundle || bundleVer > Number(cachedBundle.version || 0))) {
-      await fetchMonthBundle(ym.year, ym.month, { force: true, expectedVersion: bundleVer });
+      await fetchMonthBundle(ym.year, ym.month, { force: false, expectedVersion: bundleVer });
       readsUsed++;
       refreshed.push(`bundle_${ymId}`);
     }
@@ -1862,14 +2131,14 @@ export async function refreshFromManifest(options) {
       const attVer = Number(bv[`att_${bktId}`] || 0);
       const localAtt = readCachedBucket(`att_${bktId}`);
       if (attVer > effectiveBundleVer && (!localAtt || attVer > Number(localAtt.version || 0))) {
-        await fetchAttendanceBucket(ln, ym.year, ym.month, { force: true, expectedVersion: attVer });
+        await fetchAttendanceBucket(ln, ym.year, ym.month, { force: false, expectedVersion: attVer });
         readsUsed++;
         refreshed.push(`att_${bktId}`);
       }
       const achVer = Number(bv[`ach_${bktId}`] || 0);
       const localAch = readCachedBucket(`ach_${bktId}`);
       if (achVer > effectiveBundleVer && (!localAch || achVer > Number(localAch.version || 0))) {
-        await fetchAchievementBucket(ln, ym.year, ym.month, { force: true, expectedVersion: achVer });
+        await fetchAchievementBucket(ln, ym.year, ym.month, { force: false, expectedVersion: achVer });
         readsUsed++;
         refreshed.push(`ach_${bktId}`);
       }
@@ -2011,9 +2280,70 @@ export async function backupFullDatasetFromBestSource(options) {
         fetchGsheetJson('ach', { action: 'getAchievements', line: ln, year: String(y), month: String(m) }).catch(() => null)
       ]);
 
-      const attData = parseGsheetAttendancePayload(attJson, y, m);
-      const achData = (achJson && achJson.achievements) || { OUTPUT: {}, WOS: {}, DOWNTIME: {}, STATUS: {} };
+      const commonApi = typeof window !== 'undefined' ? window.MonitoringCommon : null;
+      const gsheetAtt = parseGsheetAttendancePayload(attJson, y, m);
+      const localAtt = (commonApi && typeof commonApi.loadMonthStore === 'function')
+        ? (commonApi.loadMonthStore('attendance', ln, y, m, () => ({})) || {})
+        : {};
+      const attData = { ...gsheetAtt };
+      Object.keys(localAtt).forEach((nik) => {
+        const lRow = localAtt[nik];
+        if (!lRow || typeof lRow !== 'object') return;
+        attData[nik] = { ...(attData[nik] || {}), ...lRow };
+      });
+
+      const gsheetAch = (achJson && achJson.achievements) || { OUTPUT: {}, WOS: {}, DOWNTIME: {}, STATUS: {} };
+      const localAch = (commonApi && typeof commonApi.loadMonthStore === 'function')
+        ? (commonApi.loadMonthStore('achievements', ln, y, m, () => ({ OUTPUT: {}, WOS: {}, DOWNTIME: {}, STATUS: {} })) || {})
+        : {};
+      const mergeAchGrid = (baseGrid, overGrid) => {
+        const out = {};
+        [baseGrid, overGrid].forEach((grid) => {
+          if (!grid || typeof grid !== 'object') return;
+          Object.keys(grid).forEach((nik) => {
+            const row = grid[nik];
+            if (!row || typeof row !== 'object') return;
+            if (!out[nik]) out[nik] = {};
+            Object.keys(row).forEach((dk) => {
+              const v = row[dk];
+              if (v !== undefined && v !== null && v !== '') out[nik][dk] = v;
+            });
+          });
+        });
+        return out;
+      };
+      const achData = {
+        OUTPUT: mergeAchGrid(gsheetAch.OUTPUT, localAch.OUTPUT),
+        WOS: mergeAchGrid(gsheetAch.WOS, localAch.WOS),
+        DOWNTIME: mergeAchGrid(gsheetAch.DOWNTIME, localAch.DOWNTIME),
+        STATUS: mergeAchGrid(gsheetAch.STATUS, localAch.STATUS)
+      };
+
+      if (ln === 'WIRE COLLECT') {
+        const localWcMeta = (commonApi && typeof commonApi.loadMonthStore === 'function')
+          ? (commonApi.loadMonthStore('wc_pp_meta', ln, y, m, () => ({ A: {}, B: {}, SUMMARY: {} })) || {})
+          : {};
+        const mergedWcMeta = {
+          A: { ...((gsheetAch.WC_PP_META && gsheetAch.WC_PP_META.A) || {}), ...((localAch.WC_PP_META && localAch.WC_PP_META.A) || {}), ...(localWcMeta.A || {}) },
+          B: { ...((gsheetAch.WC_PP_META && gsheetAch.WC_PP_META.B) || {}), ...((localAch.WC_PP_META && localAch.WC_PP_META.B) || {}), ...(localWcMeta.B || {}) },
+          SUMMARY: { ...((gsheetAch.WC_PP_META && gsheetAch.WC_PP_META.SUMMARY) || {}), ...((localAch.WC_PP_META && localAch.WC_PP_META.SUMMARY) || {}), ...(localWcMeta.SUMMARY || {}) }
+        };
+        if (Object.keys(mergedWcMeta.A).length > 0 || Object.keys(mergedWcMeta.B).length > 0 || Object.keys(mergedWcMeta.SUMMARY).length > 0) {
+          achData.WC_PP_META = mergedWcMeta;
+        }
+      }
+
       const lineMonthId = toLineMonthId(ln, y, m);
+
+      // Guard: never overwrite existing non-empty Firestore achievements (e.g. app-only WIRE COLLECT PP data) with empty GSheets data
+      const achHasEntries = cleanAchievementPayload(achData).entryCount > 0;
+      let finalAchData = achData;
+      if (!achHasEntries) {
+        const existingAch = await fetchAchievementBucket(ln, y, m, { force: false }).catch(() => null);
+        if (existingAch && existingAch.ok && existingAch.achievements && cleanAchievementPayload(existingAch.achievements).entryCount > 0) {
+          finalAchData = existingAch.achievements;
+        }
+      }
 
       const resAtt = await writeAttendanceBucket(ln, y, m, attData, {
         source: 'gsheets',
@@ -2028,8 +2358,8 @@ export async function backupFullDatasetFromBestSource(options) {
         changedDocs++;
       }
 
-      const resAch = await writeAchievementBucket(ln, y, m, achData, {
-        source: 'gsheets',
+      const resAch = await writeAchievementBucket(ln, y, m, finalAchData, {
+        source: achHasEntries && Object.keys(localAch.OUTPUT || {}).length > 0 ? 'app' : 'gsheets',
         version,
         force: forceWrite,
         skipManifest: true,
@@ -2042,9 +2372,9 @@ export async function backupFullDatasetFromBestSource(options) {
       }
 
       bundleAtt[ln] = attData;
-      bundleAch[ln] = achData;
+      bundleAch[ln] = finalAchData;
 
-      if (Object.keys(attData).length > 0 || Object.keys(achData.OUTPUT || {}).length > 0) {
+      if (Object.keys(attData).length > 0 || Object.keys(finalAchData.OUTPUT || {}).length > 0 || Boolean(finalAchData.WC_PP_META)) {
         activeYm[ln] = `${y}-${pad2(m)}`;
       }
     }
@@ -2081,6 +2411,7 @@ export async function backupFullDatasetFromBestSource(options) {
 
 export const FirebaseBucketSync = {
   CANONICAL_LINES,
+  isQuotaCooldownActive,
   testConnection,
   fetchManifest,
   fetchMasterBucket,

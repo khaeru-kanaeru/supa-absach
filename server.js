@@ -1,6 +1,7 @@
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
+import zlib from 'zlib';
 import { fileURLToPath } from 'url';
 
 let _excelJsPromise = null;
@@ -591,19 +592,69 @@ app.post('/api/supabase-cache-invalidate', (req, res) => {
 
 const _FB_LINE_MONTH_ID_RE = /^(ACCESSORIES|CAT|CRIMPING|CUTTING|JOINTING|MVVS|SMV|WIRE_COLLECT)_20[2-9][0-9]_(0[1-9]|1[0-2])$/;
 const _FB_YM_ID_RE = /^20[2-9][0-9]_(0[1-9]|1[0-2])$/;
-let _fbAppletCfgCache = null;
+const _FB_CACHE_DIR = path.join(__dirname, '.cache');
+const _FB_CACHE_FILE = path.join(_FB_CACHE_DIR, 'firestore-buckets-v2.json');
+const _FB_CACHE_MAX_ENTRIES = 80;
+const _FB_MANIFEST_TTL_MS = 90 * 1000;            // 90s shared across ALL users
+const _FB_MANIFEST_FORCE_MIN_MS = 20 * 1000;      // Even if 100 users mash Refresh, max 1 RU per 20s
+const _FB_ACTIVE_BUCKET_TTL_MS = 6 * 60 * 60 * 1000; // 6h (version-gated by manifest)
+const _FB_HISTORY_BUCKET_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7d for archived past months
+const _FB_QUOTA_COOLDOWN_MS = 15 * 60 * 1000;     // 15m circuit breaker on HTTP 429
 
-function getFirebaseAppletConfig() {
-  if (_fbAppletCfgCache) return _fbAppletCfgCache;
+const _FB_DEFAULT_PUBLIC_CONFIG = Object.freeze({
+  apiKey: 'AIzaSyDfBLwj7FQrWHqGWhwygnarrM43kGjrFKY',
+  authDomain: 'absach.firebaseapp.com',
+  projectId: 'absach',
+  storageBucket: 'absach.firebasestorage.app',
+  messagingSenderId: '558422027815',
+  appId: '1:558422027815:web:6e1a56e1990cfd4f44e802',
+  databaseId: 'default'
+});
+
+let _fbServerCfgCache = null;
+const _fbDocCache = new Map();       // key: `${col}/${docId}` -> { text, status, version, cachedAt, lastHitAt, etag, stale }
+const _fbDocInFlight = new Map();    // singleflight deduplication across concurrent users
+let _fbQuotaCooldownUntil = 0;
+let _fbDiskFlushTimer = null;
+
+function readDotEnvVarsSync(filePath) {
+  const out = {};
   try {
-    const raw = fs.readFileSync(path.join(__dirname, 'firebase-applet-config.json'), 'utf8');
-    const parsed = JSON.parse(raw);
-    if (parsed && parsed.projectId && parsed.firestoreDatabaseId && parsed.apiKey) {
-      _fbAppletCfgCache = parsed;
-      return parsed;
+    if (!fs.existsSync(filePath)) return out;
+    const raw = fs.readFileSync(filePath, 'utf8');
+    for (const rawLine of raw.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const eq = line.indexOf('=');
+      if (eq <= 0) continue;
+      const k = line.slice(0, eq).trim();
+      let v = line.slice(eq + 1).trim();
+      if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+        v = v.slice(1, -1);
+      }
+      out[k] = v;
     }
   } catch (_e) { /* ignore */ }
-  return null;
+  return out;
+}
+
+function getFirebaseServerConfig() {
+  if (_fbServerCfgCache) return _fbServerCfgCache;
+  const dotEnv = readDotEnvVarsSync(path.join(__dirname, '.env'));
+  const dotEnvLocal = readDotEnvVarsSync(path.join(__dirname, '.env.local'));
+  const pick = (envKey, fallback) =>
+    String(process.env[envKey] ?? dotEnvLocal[envKey] ?? dotEnv[envKey] ?? '').trim() || fallback;
+
+  _fbServerCfgCache = {
+    apiKey: pick('VITE_FIREBASE_API_KEY', _FB_DEFAULT_PUBLIC_CONFIG.apiKey),
+    authDomain: pick('VITE_FIREBASE_AUTH_DOMAIN', _FB_DEFAULT_PUBLIC_CONFIG.authDomain),
+    projectId: pick('VITE_FIREBASE_PROJECT_ID', _FB_DEFAULT_PUBLIC_CONFIG.projectId),
+    storageBucket: pick('VITE_FIREBASE_STORAGE_BUCKET', _FB_DEFAULT_PUBLIC_CONFIG.storageBucket),
+    messagingSenderId: pick('VITE_FIREBASE_MESSAGING_SENDER_ID', _FB_DEFAULT_PUBLIC_CONFIG.messagingSenderId),
+    appId: pick('VITE_FIREBASE_APP_ID', _FB_DEFAULT_PUBLIC_CONFIG.appId),
+    databaseId: pick('VITE_FIREBASE_DATABASE_ID', _FB_DEFAULT_PUBLIC_CONFIG.databaseId)
+  };
+  return _fbServerCfgCache;
 }
 
 function isAllowedFirestoreBucketDoc(col, docId) {
@@ -618,28 +669,408 @@ function isAllowedFirestoreBucketDoc(col, docId) {
   return false;
 }
 
-app.get('/api/firestore-doc', async (req, res) => {
+function isHistoricalBucketDoc(col, docId) {
+  let y = 0;
+  let m = 0;
+  if (col === 'buckets_month_bundle') {
+    const mm = docId.match(/^(\d{4})_(\d{2})$/);
+    if (mm) { y = Number(mm[1]); m = Number(mm[2]); }
+  } else if (col === 'buckets_attendance' || col === 'buckets_achievements') {
+    const mm = docId.match(/_(\d{4})_(\d{2})$/);
+    if (mm) { y = Number(mm[1]); m = Number(mm[2]); }
+  }
+  if (!y || !m) return false;
+  const now = new Date();
+  const curY = now.getFullYear();
+  const curM = now.getMonth() + 1;
+  return y < curY || (y === curY && m < curM);
+}
+
+function extractRestDocVersion(text) {
+  try {
+    const j = JSON.parse(text);
+    const f = j && j.fields;
+    if (!f) return 0;
+    if (f.version && (f.version.integerValue || f.version.doubleValue)) {
+      return Number(f.version.integerValue || f.version.doubleValue) || 0;
+    }
+    if (f.masterVersion || f.bucketVersions) {
+      return Number(f.masterVersion?.integerValue || 0) + Object.keys(f.bucketVersions?.mapValue?.fields || {}).length;
+    }
+  } catch (_e) { /* ignore */ }
+  return 0;
+}
+
+function parseCachedManifestInfo() {
+  const entry = _fbDocCache.get('meta/manifest');
+  if (!entry || !entry.text) return null;
+  try {
+    const j = JSON.parse(entry.text);
+    const f = j && j.fields;
+    if (!f) return null;
+    const bv = {};
+    const bvFields = f.bucketVersions?.mapValue?.fields || {};
+    Object.keys(bvFields).forEach((k) => {
+      bv[k] = Number(bvFields[k]?.integerValue || bvFields[k]?.doubleValue || 0);
+    });
+    return {
+      masterVersion: Number(f.masterVersion?.integerValue || 0),
+      targetsVersion: Number(f.targetsVersion?.integerValue || 0),
+      logsVersion: Number(f.logsVersion?.integerValue || 0),
+      bucketVersions: bv
+    };
+  } catch (_e) {
+    return null;
+  }
+}
+
+function getExpectedVersionFromManifest(mf, col, docId) {
+  if (!mf) return 0;
+  if (col === 'buckets_master' && docId === 'current') return mf.masterVersion || 0;
+  if (col === 'buckets_targets' && docId === 'all') return mf.targetsVersion || 0;
+  if (col === 'buckets_logs' && docId === 'current') return mf.logsVersion || 0;
+  if (col === 'buckets_attendance') return Number(mf.bucketVersions?.[`att_${docId}`] || 0);
+  if (col === 'buckets_achievements') return Number(mf.bucketVersions?.[`ach_${docId}`] || 0);
+  if (col === 'buckets_month_bundle') return Number(mf.bucketVersions?.[`bundle_${docId}`] || 0);
+  return 0;
+}
+
+function reconcileCacheAgainstManifest(mf) {
+  if (!mf) return;
+  for (const [key, entry] of _fbDocCache.entries()) {
+    if (key === 'meta/manifest') continue;
+    const slash = key.indexOf('/');
+    if (slash === -1) continue;
+    const col = key.slice(0, slash);
+    const docId = key.slice(slash + 1);
+    const expected = getExpectedVersionFromManifest(mf, col, docId);
+    if (expected > 0 && Number(entry.version || 0) < expected) {
+      entry.stale = true;
+    }
+  }
+}
+
+function scheduleFbDiskFlush() {
+  if (_fbDiskFlushTimer) return;
+  _fbDiskFlushTimer = setTimeout(() => {
+    _fbDiskFlushTimer = null;
+    try {
+      fs.mkdirSync(_FB_CACHE_DIR, { recursive: true });
+      const dump = {};
+      for (const [k, v] of _fbDocCache.entries()) {
+        if (v && v.status === 200 && typeof v.text === 'string' && v.text.length > 2) {
+          dump[k] = {
+            text: v.text,
+            status: v.status,
+            version: v.version || 0,
+            cachedAt: v.cachedAt || Date.now(),
+            etag: v.etag || ''
+          };
+        }
+      }
+      const tmp = `${_FB_CACHE_FILE}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ savedAt: Date.now(), docs: dump }));
+      fs.renameSync(tmp, _FB_CACHE_FILE);
+    } catch (_e) { /* ignore read-only disk */ }
+  }, 2000);
+}
+
+function loadFbDiskCacheOnce() {
+  try {
+    if (!fs.existsSync(_FB_CACHE_FILE)) return;
+    const parsed = JSON.parse(fs.readFileSync(_FB_CACHE_FILE, 'utf8'));
+    const docs = parsed && parsed.docs && typeof parsed.docs === 'object' ? parsed.docs : {};
+    const now = Date.now();
+    Object.keys(docs).forEach((k) => {
+      const slash = k.indexOf('/');
+      if (slash === -1) return;
+      const col = k.slice(0, slash);
+      const docId = k.slice(slash + 1);
+      if (!isAllowedFirestoreBucketDoc(col, docId)) return;
+      const item = docs[k];
+      if (!item || typeof item.text !== 'string') return;
+      _fbDocCache.set(k, {
+        text: item.text,
+        status: Number(item.status || 200),
+        version: Number(item.version || 0),
+        cachedAt: Number(item.cachedAt || now),
+        lastHitAt: now,
+        etag: item.etag || `"fb-${Number(item.version || 0)}-${item.text.length}"`,
+        stale: col === 'meta' // Revalidate manifest gently on first traffic after restart
+      });
+    });
+  } catch (_e) { /* ignore corrupt cache */ }
+}
+loadFbDiskCacheOnce();
+
+function putFbDocCache(key, text, status) {
+  const now = Date.now();
+  const version = status === 200 ? extractRestDocVersion(text) : 0;
+  const etag = `"fb-${version}-${text.length}"`;
+  if (_fbDocCache.size >= _FB_CACHE_MAX_ENTRIES && !_fbDocCache.has(key)) {
+    let oldestKey = null;
+    let oldestTs = Infinity;
+    for (const [k, v] of _fbDocCache.entries()) {
+      if (k === 'meta/manifest') continue;
+      if ((v.lastHitAt || 0) < oldestTs) {
+        oldestTs = v.lastHitAt || 0;
+        oldestKey = k;
+      }
+    }
+    if (oldestKey) _fbDocCache.delete(oldestKey);
+  }
+  _fbDocCache.set(key, {
+    text,
+    status,
+    version,
+    cachedAt: now,
+    lastHitAt: now,
+    etag,
+    stale: false
+  });
+  if (key === 'meta/manifest' && status === 200) {
+    reconcileCacheAgainstManifest(parseCachedManifestInfo());
+  }
+  if (status === 200) {
+    scheduleFbDiskFlush();
+  }
+}
+
+function trySynthesizeLineDocFromBundle(col, docId, allowStaleQuota) {
+  if (col !== 'buckets_attendance' && col !== 'buckets_achievements') return null;
+  const m = docId.match(/^(ACCESSORIES|CAT|CRIMPING|CUTTING|JOINTING|MVVS|SMV|WIRE_COLLECT)_(\d{4}_\d{2})$/);
+  if (!m) return null;
+  const lineId = m[1];
+  const canonLine = lineId === 'WIRE_COLLECT' ? 'WIRE COLLECT' : lineId;
+  const ymId = m[2];
+  const [yStr, mStr] = ymId.split('_');
+
+  const bundleEntry = _fbDocCache.get(`buckets_month_bundle/${ymId}`);
+  if (!bundleEntry || bundleEntry.status !== 200 || !bundleEntry.text) return null;
+
+  // Ensure bundle isn't older than a newer single-line edit (unless serving stale during 429 quota)
+  if (!allowStaleQuota) {
+    const mf = parseCachedManifestInfo();
+    const expectedLineVer = getExpectedVersionFromManifest(mf, col, docId);
+    if (expectedLineVer > 0 && Number(bundleEntry.version || 0) < expectedLineVer) {
+      return null;
+    }
+  }
+
+  try {
+    const bJson = JSON.parse(bundleEntry.text);
+    const bFields = bJson && bJson.fields;
+    if (!bFields) return null;
+    const bundleVer = String(bundleEntry.version || bFields.version?.integerValue || '1');
+
+    if (col === 'buckets_attendance') {
+      const lineAttVal = bFields.attendance?.mapValue?.fields?.[canonLine];
+      if (!lineAttVal || !lineAttVal.mapValue) return null;
+      const synth = {
+        fields: {
+          line: { stringValue: canonLine },
+          year: { integerValue: String(Number(yStr)) },
+          month: { integerValue: String(Number(mStr)) },
+          version: { integerValue: bundleVer },
+          data: lineAttVal
+        }
+      };
+      const text = JSON.stringify(synth);
+      return { text, status: 200, etag: `"fb-b-${bundleVer}-${text.length}"`, version: Number(bundleVer) };
+    }
+
+    const lineAchVal = bFields.achievements?.mapValue?.fields?.[canonLine];
+    const lineAchFields = lineAchVal && lineAchVal.mapValue && lineAchVal.mapValue.fields;
+    if (!lineAchFields) return null;
+    const synthFields = {
+      line: { stringValue: canonLine },
+      year: { integerValue: String(Number(yStr)) },
+      month: { integerValue: String(Number(mStr)) },
+      version: { integerValue: bundleVer },
+      OUTPUT: lineAchFields.OUTPUT || { mapValue: { fields: {} } },
+      WOS: lineAchFields.WOS || { mapValue: { fields: {} } },
+      DOWNTIME: lineAchFields.DOWNTIME || { mapValue: { fields: {} } },
+      STATUS: lineAchFields.STATUS || { mapValue: { fields: {} } }
+    };
+    if (lineAchFields.WC_PP_META) {
+      synthFields.WC_PP_META = lineAchFields.WC_PP_META;
+    }
+    const text = JSON.stringify({ fields: synthFields });
+    return { text, status: 200, etag: `"fb-b-${bundleVer}-${text.length}"`, version: Number(bundleVer) };
+  } catch (_e) {
+    return null;
+  }
+}
+
+function sendCachedJsonResponse(req, res, payload, cacheHeader) {
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Vary', 'Accept-Encoding');
+  res.setHeader('X-Firestore-Cache', cacheHeader);
+  if (payload.etag) {
+    res.setHeader('ETag', payload.etag);
+    const inm = String(req.headers['if-none-match'] || '').trim();
+    if (inm && inm === payload.etag) {
+      return res.status(304).end();
+    }
+  }
+  const status = payload.status || 200;
+  const text = typeof payload.text === 'string' ? payload.text : '';
+  const acceptEnc = String(req.headers['accept-encoding'] || '');
+  if (acceptEnc.includes('gzip') && text.length > 1024) {
+    try {
+      if (!payload.gzipBuf) {
+        payload.gzipBuf = zlib.gzipSync(Buffer.from(text, 'utf8'), { level: 6 });
+      }
+      res.setHeader('Content-Encoding', 'gzip');
+      return res.status(status).type('application/json').send(payload.gzipBuf);
+    } catch (_e) { /* fall through to uncompressed */ }
+  }
+  return res.status(status).type('application/json').send(text);
+}
+
+app.post('/api/firestore-cache-invalidate', (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
+  const body = req.body || {};
+  const col = String(body.col || '').trim();
+  const docId = String(body.id || '').trim();
+  let cleared = 0;
+  if (col && docId && isAllowedFirestoreBucketDoc(col, docId)) {
+    if (_fbDocCache.delete(`${col}/${docId}`)) cleared++;
+  }
+  // Always mark manifest stale so next check picks up new version cleanly (1 RU shared across all users)
+  const mfEntry = _fbDocCache.get('meta/manifest');
+  if (mfEntry) {
+    mfEntry.stale = true;
+    mfEntry.cachedAt = 0;
+  }
+  if (cleared > 0) scheduleFbDiskFlush();
+  res.json({ ok: true, cleared });
+});
+
+app.get('/api/firestore-doc', async (req, res) => {
   const col = String(req.query.col || '').trim();
   const docId = String(req.query.id || '').trim();
+  const force = req.query.force === '1' || req.query.force === 'true';
+  const expectedVer = Number(req.query.v || 0) || 0;
+
   if (!isAllowedFirestoreBucketDoc(col, docId)) {
+    res.setHeader('Cache-Control', 'no-store');
     return res.status(400).json({ ok: false, error: 'Dokumen Firestore tidak diizinkan.' });
   }
-  const cfg = getFirebaseAppletConfig();
-  if (!cfg) {
-    return res.status(503).json({ ok: false, error: 'Konfigurasi firebase-applet-config.json belum tersedia.' });
+  const cfg = getFirebaseServerConfig();
+  if (!cfg || !cfg.projectId || !cfg.apiKey) {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(503).json({ ok: false, error: 'Konfigurasi Firebase belum tersedia.' });
   }
-  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents/${encodeURIComponent(col)}/${encodeURIComponent(docId)}?key=${encodeURIComponent(cfg.apiKey)}`;
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 9000);
+
+  const cacheKey = `${col}/${docId}`;
+  const now = Date.now();
+  const cached = _fbDocCache.get(cacheKey);
+  const isManifest = col === 'meta' && docId === 'manifest';
+  const ttlMs = isManifest
+    ? _FB_MANIFEST_TTL_MS
+    : (isHistoricalBucketDoc(col, docId) ? _FB_HISTORY_BUCKET_TTL_MS : _FB_ACTIVE_BUCKET_TTL_MS);
+
+  // 1. Serve from shared server RAM/disk cache (0 Firestore RU!)
+  if (cached && cached.status === 200) {
+    const ageMs = now - Number(cached.cachedAt || 0);
+    const versionOk = !expectedVer || Number(cached.version || 0) >= expectedVer;
+    const forceBlockedByCooldown = isManifest && force && ageMs < _FB_MANIFEST_FORCE_MIN_MS;
+    const bucketVersionImmutableHit = !isManifest && !cached.stale && versionOk && ageMs < ttlMs;
+    const manifestFreshHit = isManifest && !cached.stale && ((!force && ageMs < ttlMs) || forceBlockedByCooldown);
+
+    if (manifestFreshHit || bucketVersionImmutableHit) {
+      cached.lastHitAt = now;
+      return sendCachedJsonResponse(req, res, cached, forceBlockedByCooldown ? 'HIT-COOLDOWN' : 'HIT');
+    }
+  }
+
+  // 2. Zero-read synthesis for single line-month from cached all-8-lines bundle (0 Firestore RU!)
+  if (!force && (col === 'buckets_attendance' || col === 'buckets_achievements')) {
+    const synth = trySynthesizeLineDocFromBundle(col, docId, false);
+    if (synth && (!expectedVer || synth.version >= expectedVer)) {
+      return sendCachedJsonResponse(req, res, synth, 'HIT-BUNDLE');
+    }
+  }
+
+  // 3. Circuit breaker: if Firestore quota (HTTP 429) is currently cooling down, serve stale cache seamlessly
+  if (now < _fbQuotaCooldownUntil) {
+    if (cached && cached.status === 200) {
+      cached.lastHitAt = now;
+      return sendCachedJsonResponse(req, res, cached, 'STALE-QUOTA');
+    }
+    const synthStale = trySynthesizeLineDocFromBundle(col, docId, true);
+    if (synthStale) {
+      return sendCachedJsonResponse(req, res, synthStale, 'STALE-BUNDLE-QUOTA');
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Firestore-Cache', 'QUOTA-COOLDOWN');
+    return res.status(429).json({
+      error: {
+        code: 429,
+        status: 'RESOURCE_EXHAUSTED',
+        message: 'Quota exceeded (server cooldown aktif untuk menghemat kuota harian Firebase).'
+      }
+    });
+  }
+
+  // 4. Singleflight upstream fetch (100 simultaneous users = 1 single Firestore read!)
+  let job = _fbDocInFlight.get(cacheKey);
+  if (!job) {
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.databaseId || 'default')}/documents/${encodeURIComponent(col)}/${encodeURIComponent(docId)}?key=${encodeURIComponent(cfg.apiKey)}`;
+    job = (async () => {
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 25000);
+      try {
+        const upstream = await fetch(url, { method: 'GET', cache: 'no-store', signal: ac.signal });
+        const text = await upstream.text();
+        if (upstream.status === 429) {
+          _fbQuotaCooldownUntil = Date.now() + _FB_QUOTA_COOLDOWN_MS;
+        } else if (upstream.status === 200) {
+          putFbDocCache(cacheKey, text, 200);
+        }
+        return { status: upstream.status, text };
+      } finally {
+        clearTimeout(timer);
+      }
+    })().finally(() => {
+      if (_fbDocInFlight.get(cacheKey) === job) {
+        _fbDocInFlight.delete(cacheKey);
+      }
+    });
+    _fbDocInFlight.set(cacheKey, job);
+  }
+
   try {
-    const upstream = await fetch(url, { method: 'GET', cache: 'no-store', signal: ac.signal });
-    const text = await upstream.text();
-    res.status(upstream.status).type('application/json').send(text);
+    const result = await job;
+    if (result.status === 200) {
+      const fresh = _fbDocCache.get(cacheKey) || { status: 200, text: result.text };
+      return sendCachedJsonResponse(req, res, fresh, 'MISS');
+    }
+    // Upstream failed (e.g. 429 quota or 5xx): fall back to stale cache if available
+    if ((result.status === 429 || result.status >= 500) && cached && cached.status === 200) {
+      cached.lastHitAt = Date.now();
+      return sendCachedJsonResponse(req, res, cached, 'STALE-FALLBACK');
+    }
+    if ((result.status === 429 || result.status >= 500)) {
+      const synthStale = trySynthesizeLineDocFromBundle(col, docId, true);
+      if (synthStale) {
+        return sendCachedJsonResponse(req, res, synthStale, 'STALE-BUNDLE-FALLBACK');
+      }
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Firestore-Cache', 'UPSTREAM-ERR');
+    return res.status(result.status).type('application/json').send(result.text);
   } catch (err) {
-    res.status(502).json({ ok: false, error: err?.name === 'AbortError' ? 'Timeout koneksi server ke Firestore.' : (err?.message || String(err)) });
-  } finally {
-    clearTimeout(timer);
+    if (cached && cached.status === 200) {
+      cached.lastHitAt = Date.now();
+      return sendCachedJsonResponse(req, res, cached, 'STALE-NETERR');
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(502).json({
+      ok: false,
+      error: err?.name === 'AbortError' ? 'Timeout koneksi server ke Firestore.' : (err?.message || String(err))
+    });
   }
 });
 
@@ -1856,8 +2287,11 @@ const CLIENT_BUNDLES = [
       path.join(__dirname, 'src', 'firebase-sync.js'),
       path.join(__dirname, 'src', 'supabaseClient.js'),
       path.join(__dirname, 'src', 'firestoreBackup.js'),
-      path.join(__dirname, 'firebase-applet-config.json')
+      path.join(__dirname, 'src', 'lib', 'firebase.ts'),
+      path.join(__dirname, '.env'),
+      path.join(__dirname, '.env.local')
     ],
+    injectFirebaseEnv: true,
     outfile: path.join(__dirname, 'assets', 'js', 'firebase-sync.bundle.js')
   },
   {
@@ -1894,13 +2328,26 @@ async function ensureBundleBuilt(spec) {
   const job = (async () => {
     const esbuild = await import('esbuild');
     fs.mkdirSync(path.dirname(spec.outfile), { recursive: true });
-    await esbuild.build({
+    const buildOpts = {
       entryPoints: [spec.entry],
       bundle: true,
       minify: true,
       format: 'iife',
       outfile: spec.outfile
-    });
+    };
+    if (spec.injectFirebaseEnv) {
+      const fbCfg = getFirebaseServerConfig();
+      buildOpts.define = {
+        'import.meta.env.VITE_FIREBASE_API_KEY': JSON.stringify(fbCfg.apiKey),
+        'import.meta.env.VITE_FIREBASE_AUTH_DOMAIN': JSON.stringify(fbCfg.authDomain),
+        'import.meta.env.VITE_FIREBASE_PROJECT_ID': JSON.stringify(fbCfg.projectId),
+        'import.meta.env.VITE_FIREBASE_STORAGE_BUCKET': JSON.stringify(fbCfg.storageBucket),
+        'import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID': JSON.stringify(fbCfg.messagingSenderId),
+        'import.meta.env.VITE_FIREBASE_APP_ID': JSON.stringify(fbCfg.appId),
+        'import.meta.env.VITE_FIREBASE_DATABASE_ID': JSON.stringify(fbCfg.databaseId)
+      };
+    }
+    await esbuild.build(buildOpts);
     return spec.outfile;
   })().finally(() => {
     _bundleBuildInflight.delete(spec.outfile);
