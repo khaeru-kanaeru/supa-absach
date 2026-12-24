@@ -992,6 +992,45 @@ async function fetchMasterManpower(options) {
             }
           } catch (_e) { /* ignore */ }
 
+          if (prevMps.length > 0 && typeof fbSync.migrateMpLineTransfersInFirestore === 'function') {
+            const normNikKey = (v) => String(v || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^0+/, '');
+            const prevByNik = new Map();
+            prevMps.forEach((pm) => {
+              if (!pm || !pm.nik) return;
+              const pk = String(pm.nik).trim();
+              prevByNik.set(pk, pm);
+              const nk = normNikKey(pk);
+              if (nk && !prevByNik.has(nk)) prevByNik.set(nk, pm);
+            });
+            const detectedTransfers = [];
+            gsheetMps.forEach((gm) => {
+              if (!gm || !gm.nik) return;
+              const gk = String(gm.nik).trim();
+              const prevMatch = prevByNik.get(gk) || prevByNik.get(normNikKey(gk));
+              if (!prevMatch) return;
+              const fromLine = canonicalLineName(prevMatch.line || '');
+              const toLine = canonicalLineName(gm.line || '');
+              if (fromLine && toLine && fromLine !== toLine) {
+                detectedTransfers.push({
+                  nik: gk,
+                  oldNik: prevMatch.oldNik || '',
+                  name: gm.name || prevMatch.name || gk,
+                  fromLine,
+                  toLine
+                });
+              }
+            });
+            if (detectedTransfers.length > 0) {
+              try {
+                await fbSync.migrateMpLineTransfersInFirestore(detectedTransfers, {
+                  source: 'gsheet_sync',
+                  updatedBy: 'Google Sheets Sync'
+                });
+                invalidateSupabaseReadCaches({ clearQuota: false });
+              } catch (_migErr) { /* continue so Master MP still updates */ }
+            }
+          }
+
           if (buildMpSig(gsheetMps) !== buildMpSig(prevMps) && typeof fbSync.writeMasterBucket === 'function') {
             try {
               await fbSync.writeMasterBucket(gsheetMps, prevNikHistory, {

@@ -2928,9 +2928,12 @@
             const masterRes = await fb.fetchMasterBucket({ force: false, expectedVersion: mfRes.manifest ? mfRes.manifest.masterVersion : 0 });
             master = (masterRes && Array.isArray(masterRes.data)) ? masterRes.data : [];
           }
+          let migratedChanges = null;
           if (master.length > 0) {
-            saveMasterPool(master);
-            reconcileAllLineRostersFromMaster(master);
+            migratedChanges = validateAndMigrateAllLines(master);
+            if (migratedChanges && Array.isArray(migratedChanges.movedLine) && migratedChanges.movedLine.length > 0) {
+              await syncLineTransfersToCloud(migratedChanges.movedLine, force ? 'gsheet_sync' : 'app_sync').catch(() => null);
+            }
           }
           const targetsRes = await fb.fetchTargetsBucket({ force: false, expectedVersion: mfRes.manifest ? mfRes.manifest.targetsVersion : 0 });
           if (targetsRes && targetsRes.ok && targetsRes.lines) {
@@ -2991,9 +2994,23 @@
             });
           }
           await broadcastSyncSignal({
-            triggeredBy: 'Firebase 1-Read Sync',
+            triggeredBy: migratedChanges && migratedChanges.movedLine && migratedChanges.movedLine.length > 0
+              ? 'Google Sheets / Firebase Transfer Sync'
+              : 'Firebase 1-Read Sync',
             totalMp: master.length,
-            changes: { fullResync: true, totalAbsEntries, totalAchEntries, readsUsed: mfRes.readsUsed }
+            changes: {
+              fullResync: true,
+              totalAbsEntries,
+              totalAchEntries,
+              readsUsed: mfRes.readsUsed,
+              ...(migratedChanges ? {
+                movedLine: migratedChanges.movedLine,
+                movedSection: migratedChanges.movedSection,
+                added: migratedChanges.added,
+                removed: migratedChanges.removed,
+                migratedDays: migratedChanges.migratedDays
+              } : {})
+            }
           }).catch(() => {});
           return {
             masterCount: master.length,
@@ -3408,6 +3425,13 @@
     let moved = { movedAttendanceDays: 0, movedAchievementDays: 0 };
     if (item.fromLine && item.toLine && item.fromLine !== item.toLine) {
       moved = migrateMpRecordsAcrossLines(targetMp, item.fromLine, item.toLine);
+      void syncLineTransfersToCloud([{
+        nik: item.nik,
+        allNiks: getAllNiksForMp(targetMp),
+        name: item.name,
+        fromLine: item.fromLine,
+        toLine: item.toLine
+      }], 'audit_approve').catch(() => null);
 
       // Update old and new line rosters safely
       const oldRoster = readStoredLineRosterRaw(item.fromLine).filter(m => m.nik !== item.nik && getIdentityInfo(m).mpId !== item.mpId);
@@ -3561,6 +3585,30 @@
     });
 
     return { movedAttendanceDays, movedAchievementDays };
+  }
+
+  async function syncLineTransfersToCloud(transfers, sourceLabel) {
+    const fb = typeof global !== 'undefined' ? global.FirebaseBucketSync : null;
+    if (!fb || typeof fb.migrateMpLineTransfersInFirestore !== 'function') {
+      return { ok: false, skipped: true, movedAttendanceDays: 0, movedAchievementDays: 0 };
+    }
+    const list = (Array.isArray(transfers) ? transfers : [])
+      .filter(t => t && t.fromLine && t.toLine && canonicalLineName(t.fromLine) !== canonicalLineName(t.toLine))
+      .map(t => ({
+        nik: t.nik,
+        oldNik: t.oldNik || '',
+        allNiks: Array.isArray(t.allNiks) && t.allNiks.length > 0 ? t.allNiks : [t.nik],
+        name: t.name || t.nik,
+        fromLine: canonicalLineName(t.fromLine) || t.fromLine,
+        toLine: canonicalLineName(t.toLine) || t.toLine
+      }));
+    if (list.length === 0) {
+      return { ok: true, skipped: true, movedAttendanceDays: 0, movedAchievementDays: 0 };
+    }
+    return fb.migrateMpLineTransfersInFirestore(list, {
+      source: sourceLabel || 'mp_transfer',
+      updatedBy: 'Distribusi MP Transfer'
+    });
   }
 
   function readStoredLineRosterRaw(line) {
@@ -5461,6 +5509,7 @@
     approveMigrationAuditItem,
     rejectMigrationAuditItem,
     migrateMpRecordsAcrossLines,
+    syncLineTransfersToCloud,
     validateAndMigrateAllLines,
     loadOrphanMpAlerts,
     saveOrphanMpAlerts,

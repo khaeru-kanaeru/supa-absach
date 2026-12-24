@@ -2409,6 +2409,259 @@ export async function backupFullDatasetFromBestSource(options) {
   return { ok: true, masterCount, months, version, changedDocs, skippedAll: changedDocs === 0 };
 }
 
+export async function migrateMpLineTransfersInFirestore(transfers, options) {
+  const opts = options || {};
+  const list = Array.isArray(transfers) ? transfers : [];
+  const normKey = (s) => String(s || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^0+/, '');
+  const cleanTransfers = list.map((t) => {
+    const fromLine = canonicalLine(t && t.fromLine);
+    const toLine = canonicalLine(t && t.toLine);
+    if (!fromLine || !toLine || fromLine === toLine) return null;
+    const rawNiks = Array.isArray(t.allNiks) && t.allNiks.length > 0 ? t.allNiks : [t.nik];
+    if (t.nik && !rawNiks.includes(t.nik)) rawNiks.push(t.nik);
+    if (t.oldNik && !rawNiks.includes(t.oldNik)) rawNiks.push(t.oldNik);
+    const nikSet = new Set();
+    const normSet = new Set();
+    rawNiks.forEach((n) => {
+      const s = String(n || '').trim();
+      if (!s || s === 'WC_SHIFT_A' || s === 'WC_SHIFT_B') return;
+      nikSet.add(s);
+      const nk = normKey(s);
+      if (nk) normSet.add(nk);
+    });
+    if (nikSet.size === 0) return null;
+    return {
+      nik: String(t.nik || '').trim(),
+      name: String(t.name || '').trim(),
+      fromLine,
+      toLine,
+      nikSet,
+      normSet
+    };
+  }).filter(Boolean);
+
+  if (cleanTransfers.length === 0) {
+    return { ok: true, movedAttendanceDays: 0, movedAchievementDays: 0, touchedMonths: [], touchedBuckets: 0 };
+  }
+
+  const manifest = await fetchManifest({ force: false }).catch(() => null);
+  const bv = (manifest && manifest.bucketVersions) || {};
+  const affectedFromLines = new Set(cleanTransfers.map((t) => t.fromLine));
+
+  // Discover all YYYY_MM months present in Firestore for any source line
+  const monthSet = new Set();
+  Object.keys(bv).forEach((k) => {
+    const bm = k.match(/^bundle_(\d{4})_(\d{2})$/);
+    if (bm) {
+      monthSet.add(`${bm[1]}_${bm[2]}`);
+      return;
+    }
+    const lm = k.match(/^(?:att|ach)_([A-Z_]+)_(\d{4})_(\d{2})$/);
+    if (lm) {
+      const ln = canonicalLine(lm[1].replace(/_/g, ' '));
+      if (affectedFromLines.has(ln)) {
+        monthSet.add(`${lm[2]}_${lm[3]}`);
+      }
+    }
+  });
+
+  const months = Array.from(monthSet).sort();
+  if (months.length === 0) {
+    return { ok: true, movedAttendanceDays: 0, movedAchievementDays: 0, touchedMonths: [], touchedBuckets: 0 };
+  }
+
+  const version = Number(opts.version || Date.now());
+  const source = safeStr(opts.source || 'mp_transfer', 40, 'mp_transfer');
+  const updatedBy = safeStr(opts.updatedBy || 'Distribusi MP Transfer', 80, 'Distribusi MP Transfer');
+  const manifestPatchBuckets = {};
+  const activeYmPatch = {};
+  let totalAttMoved = 0;
+  let totalAchMoved = 0;
+  let touchedBuckets = 0;
+  const touchedMonths = [];
+
+  const matchesTransferNik = (candidate, tr) => {
+    const s = String(candidate || '').trim();
+    if (!s || s === 'WC_SHIFT_A' || s === 'WC_SHIFT_B') return false;
+    if (tr.nikSet.has(s)) return true;
+    const nk = normKey(s);
+    return Boolean(nk && tr.normSet.has(nk));
+  };
+
+  for (const ymId of months) {
+    const [yStr, mStr] = ymId.split('_');
+    const year = Number(yStr);
+    const month = Number(mStr);
+    const bundleVer = Number(bv[`bundle_${ymId}`] || 0);
+    const bundleRes = await fetchMonthBundle(year, month, { force: false, expectedVersion: bundleVer }).catch(() => null);
+    const attendanceByLine = {};
+    const achievementsByLine = {};
+    if (bundleRes && bundleRes.ok) {
+      Object.keys(bundleRes.attendance || {}).forEach((ln) => {
+        attendanceByLine[ln] = JSON.parse(JSON.stringify(bundleRes.attendance[ln] || {}));
+      });
+      Object.keys(bundleRes.achievements || {}).forEach((ln) => {
+        achievementsByLine[ln] = JSON.parse(JSON.stringify(bundleRes.achievements[ln] || {}));
+      });
+    }
+
+    // Load newer individual line buckets if edited after the last bundle
+    const linesToInspect = new Set();
+    cleanTransfers.forEach((tr) => {
+      linesToInspect.add(tr.fromLine);
+      linesToInspect.add(tr.toLine);
+    });
+    for (const ln of linesToInspect) {
+      const lid = toLineMonthId(ln, year, month);
+      if (!lid) continue;
+      const attVer = Number(bv[`att_${lid}`] || 0);
+      if (!attendanceByLine[ln] || attVer > bundleVer) {
+        const aRes = await fetchAttendanceBucket(ln, year, month, { force: false, expectedVersion: attVer }).catch(() => null);
+        if (aRes && aRes.ok && aRes.attendance && typeof aRes.attendance === 'object') {
+          attendanceByLine[ln] = JSON.parse(JSON.stringify(aRes.attendance));
+        }
+      }
+      const achVer = Number(bv[`ach_${lid}`] || 0);
+      if (!achievementsByLine[ln] || achVer > bundleVer) {
+        const cRes = await fetchAchievementBucket(ln, year, month, { force: false, expectedVersion: achVer }).catch(() => null);
+        if (cRes && cRes.ok && cRes.achievements && typeof cRes.achievements === 'object') {
+          achievementsByLine[ln] = JSON.parse(JSON.stringify(cRes.achievements));
+        }
+      }
+    }
+
+    const changedAttLines = new Set();
+    const changedAchLines = new Set();
+    let monthMovedAtt = 0;
+    let monthMovedAch = 0;
+
+    for (const tr of cleanTransfers) {
+      // 1. Attendance
+      const srcAtt = attendanceByLine[tr.fromLine];
+      if (srcAtt && typeof srcAtt === 'object') {
+        Object.keys(srcAtt).forEach((nikKey) => {
+          if (!matchesTransferNik(nikKey, tr)) return;
+          const srcDays = srcAtt[nikKey];
+          if (!srcDays || typeof srcDays !== 'object') return;
+          if (!attendanceByLine[tr.toLine] || typeof attendanceByLine[tr.toLine] !== 'object') {
+            attendanceByLine[tr.toLine] = {};
+          }
+          const dstAtt = attendanceByLine[tr.toLine];
+          if (!dstAtt[nikKey] || typeof dstAtt[nikKey] !== 'object') {
+            dstAtt[nikKey] = {};
+          }
+          Object.keys(srcDays).forEach((dayKey) => {
+            if (dstAtt[nikKey][dayKey] === undefined || dstAtt[nikKey][dayKey] === '' || dstAtt[nikKey][dayKey] === null) {
+              dstAtt[nikKey][dayKey] = srcDays[dayKey];
+              monthMovedAtt++;
+            }
+          });
+          delete srcAtt[nikKey];
+          changedAttLines.add(tr.fromLine);
+          changedAttLines.add(tr.toLine);
+        });
+      }
+
+      // 2. Achievements (OUTPUT, WOS, DOWNTIME, STATUS)
+      const srcAch = achievementsByLine[tr.fromLine];
+      if (srcAch && typeof srcAch === 'object' && tr.toLine !== 'WIRE COLLECT') {
+        const metrics = ['OUTPUT', 'WOS', 'DOWNTIME', 'STATUS'];
+        if (!achievementsByLine[tr.toLine] || typeof achievementsByLine[tr.toLine] !== 'object') {
+          achievementsByLine[tr.toLine] = { OUTPUT: {}, WOS: {}, DOWNTIME: {}, STATUS: {} };
+        }
+        const dstAch = achievementsByLine[tr.toLine];
+        metrics.forEach((metric) => {
+          const srcM = srcAch[metric];
+          if (!srcM || typeof srcM !== 'object') return;
+          if (!dstAch[metric] || typeof dstAch[metric] !== 'object') dstAch[metric] = {};
+          Object.keys(srcM).forEach((nikKey) => {
+            if (!matchesTransferNik(nikKey, tr)) return;
+            const srcDays = srcM[nikKey];
+            if (!srcDays || typeof srcDays !== 'object') return;
+            if (!dstAch[metric][nikKey] || typeof dstAch[metric][nikKey] !== 'object') {
+              dstAch[metric][nikKey] = {};
+            }
+            Object.keys(srcDays).forEach((dayKey) => {
+              if (dstAch[metric][nikKey][dayKey] === undefined || dstAch[metric][nikKey][dayKey] === '' || dstAch[metric][nikKey][dayKey] === null) {
+                dstAch[metric][nikKey][dayKey] = srcDays[dayKey];
+                if (metric === 'OUTPUT') monthMovedAch++;
+              }
+            });
+            delete srcM[nikKey];
+            changedAchLines.add(tr.fromLine);
+            changedAchLines.add(tr.toLine);
+          });
+        });
+      }
+    }
+
+    if (changedAttLines.size === 0 && changedAchLines.size === 0) continue;
+
+    touchedMonths.push(ymId);
+    totalAttMoved += monthMovedAtt;
+    totalAchMoved += monthMovedAch;
+
+    for (const ln of changedAttLines) {
+      const lid = toLineMonthId(ln, year, month);
+      await writeAttendanceBucket(ln, year, month, attendanceByLine[ln] || {}, {
+        version,
+        source,
+        updatedBy,
+        force: true,
+        skipManifest: true
+      });
+      manifestPatchBuckets[`att_${lid}`] = version;
+      if (!activeYmPatch[ln] || `${year}-${pad2(month)}` > activeYmPatch[ln]) {
+        activeYmPatch[ln] = `${year}-${pad2(month)}`;
+      }
+      touchedBuckets++;
+    }
+
+    for (const ln of changedAchLines) {
+      const lid = toLineMonthId(ln, year, month);
+      await writeAchievementBucket(ln, year, month, achievementsByLine[ln] || { OUTPUT: {}, WOS: {}, DOWNTIME: {}, STATUS: {} }, {
+        version,
+        source,
+        updatedBy,
+        force: true,
+        skipManifest: true
+      });
+      manifestPatchBuckets[`ach_${lid}`] = version;
+      if (!activeYmPatch[ln] || `${year}-${pad2(month)}` > activeYmPatch[ln]) {
+        activeYmPatch[ln] = `${year}-${pad2(month)}`;
+      }
+      touchedBuckets++;
+    }
+
+    await writeMonthBundle(year, month, attendanceByLine, achievementsByLine, {
+      version,
+      source,
+      updatedBy,
+      force: true,
+      skipManifest: true
+    });
+    manifestPatchBuckets[`bundle_${ymId}`] = version;
+    touchedBuckets++;
+  }
+
+  if (Object.keys(manifestPatchBuckets).length > 0) {
+    await updateManifest({
+      bucketVersions: manifestPatchBuckets,
+      activeYm: activeYmPatch,
+      lastSource: source
+    }, { updatedBy });
+  }
+
+  return {
+    ok: true,
+    movedAttendanceDays: totalAttMoved,
+    movedAchievementDays: totalAchMoved,
+    touchedMonths,
+    touchedBuckets,
+    version
+  };
+}
+
 export const FirebaseBucketSync = {
   CANONICAL_LINES,
   isQuotaCooldownActive,
@@ -2439,7 +2692,8 @@ export const FirebaseBucketSync = {
   scheduleTargetsBackup,
   scheduleLogsBackup,
   refreshFromManifest,
-  backupFullDatasetFromBestSource
+  backupFullDatasetFromBestSource,
+  migrateMpLineTransfersInFirestore
 };
 
 if (typeof window !== 'undefined') {

@@ -735,14 +735,34 @@
     setApiConnectionState('syncing', 'Menarik Master DB dari GSheets...', null);
     updateGsheetMetaLabel('Menarik Master Database MP dari Google Sheets...');
     try {
-      const pulled = await C.fetchMasterManpowerFromGsheets();
+      const pulled = await C.fetchMasterManpowerFromGsheets({ forceGsheet: true, force: true });
       const ms = Math.round(performance.now() - t0);
       if (Array.isArray(pulled) && pulled.length > 0) {
         // Detect Line/Section sync conflicts vs previous master & stored line rosters
         const conflicts = C.queueSyncConflicts(prevMaster, pulled, 'Google Sheets Pull');
 
         masterList = pulled;
-        C.reconcileAllLineRostersFromMaster(masterList);
+        const changes = C.validateAndMigrateAllLines(masterList);
+        if (changes && changes.movedLine && changes.movedLine.length > 0 && typeof C.syncLineTransfersToCloud === 'function') {
+          await C.syncLineTransfersToCloud(changes.movedLine, 'gsheet_pull').catch(() => null);
+        }
+        // Mark auto-migrated line changes from GSheets pull as APPROVED with actual moved counts
+        if (conflicts.length > 0 && changes && Array.isArray(changes.movedLine) && changes.movedLine.length > 0) {
+          const movedByNik = new Map(changes.movedLine.map(m => [m.nik, m]));
+          const auditAll = C.loadMigrationAuditLog();
+          const cIds = new Set(conflicts.map(c => c.id));
+          const nowIso = new Date().toISOString();
+          auditAll.forEach(item => {
+            if (cIds.has(item.id) && item.status === 'PENDING' && movedByNik.has(item.nik)) {
+              const mv = movedByNik.get(item.nik);
+              item.status = 'APPROVED';
+              item.reviewedAt = nowIso;
+              item.migratedAttDays = Number(mv.movedAttendanceDays || 0);
+              item.migratedAchDays = Number(mv.movedAchievementDays || 0);
+            }
+          });
+          C.saveMigrationAuditLog(auditAll);
+        }
 
         // Prune selectedNiks that no longer exist
         const validNiks = new Set(masterList.map(m => m.nik));
@@ -1421,6 +1441,9 @@
 
   async function pushRealtimeToAllLines(triggerLabel, precomputedChanges) {
     const changes = precomputedChanges || C.validateAndMigrateAllLines(masterList);
+    if (changes && Array.isArray(changes.movedLine) && changes.movedLine.length > 0 && typeof C.syncLineTransfersToCloud === 'function') {
+      await C.syncLineTransfersToCloud(changes.movedLine, 'distribusi_mp').catch(() => null);
+    }
     await C.broadcastSyncSignal({
       triggeredBy: triggerLabel || 'Distribusi MP (Realtime)',
       totalMp: masterList.length,
@@ -1536,7 +1559,29 @@
         : [];
 
       masterList[idx] = updated;
-      masterList = C.saveMasterPool(masterList);
+      const lineMoved = Boolean(prevLine && nextLine && prevLine !== nextLine);
+      let migratedChanges = null;
+      if (lineMoved) {
+        migratedChanges = C.validateAndMigrateAllLines(masterList);
+        if (queuedConflicts.length > 0 && migratedChanges && Array.isArray(migratedChanges.movedLine)) {
+          const movedByNik = new Map(migratedChanges.movedLine.map(m => [m.nik, m]));
+          const auditAll = C.loadMigrationAuditLog();
+          const qIds = new Set(queuedConflicts.map(q => q.id));
+          const nowIso = new Date().toISOString();
+          auditAll.forEach(item => {
+            if (qIds.has(item.id) && item.status === 'PENDING' && movedByNik.has(item.nik)) {
+              const mv = movedByNik.get(item.nik);
+              item.status = 'APPROVED';
+              item.reviewedAt = nowIso;
+              item.migratedAttDays = Number(mv.movedAttendanceDays || 0);
+              item.migratedAchDays = Number(mv.movedAchievementDays || 0);
+            }
+          });
+          C.saveMigrationAuditLog(auditAll);
+        }
+      } else {
+        masterList = C.saveMasterPool(masterList);
+      }
       if (nextLine) {
         if (String(updated.proses || 'DIRECT').toUpperCase() === 'INDIRECT') {
           C.unexcludeMpFromModule(nextLine, 'abs', updated);
@@ -1551,11 +1596,17 @@
         orphanAlerts = C.loadOrphanMpAlerts();
       }
       document.getElementById('mpCrudModal').classList.add('hidden');
-      await pushRealtimeToAllLines(`Realtime Update MP ${name}`);
+      const finalChanges = await pushRealtimeToAllLines(
+        lineMoved ? `Pindah Line MP ${name} (${prevLine} → ${nextLine})` : `Realtime Update MP ${name}`,
+        migratedChanges || undefined
+      );
       populateSectionFilter();
       renderAll();
       await pushOverwriteToGoogleSheets(`Update MP ${name}`);
-      if (queuedConflicts.length > 0) {
+      if (lineMoved) {
+        const mvDays = Number((finalChanges && finalChanges.migratedDays) || 0);
+        C.showToast(`${name} dipindahkan (${prevLine} → ${nextLine}) · ${mvDays} hr absensi & achievement ikut dimigrasikan ke line baru.`);
+      } else if (queuedConflicts.length > 0) {
         C.showToast(`Perubahan ${name} langsung sinkron realtime ke section Line & tercatat di Audit Log.`);
       } else {
         C.showToast(nikChanged

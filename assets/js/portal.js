@@ -1881,4 +1881,44 @@
   } else {
     ensureMonthDataLoadedForDate(lmSelectedDateIso);
   }
+
+  // Background check against Google Sheets Master MP on tab refresh (throttled max 1x / 30s)
+  // so MP additions, removals, and line transfers done directly in Google Sheets auto-sync & migrate data.
+  if (window.MonitoringCommon && typeof window.MonitoringCommon.fetchMasterManpowerFromGsheets === 'function') {
+    try {
+      const bgKey = '__gsheet_master_bg_chk_ts_v1';
+      const lastChk = Number(window.localStorage.getItem(bgKey) || 0);
+      if (Date.now() - lastChk > 30000) {
+        window.localStorage.setItem(bgKey, String(Date.now()));
+        setTimeout(() => {
+          const C = window.MonitoringCommon;
+          const prevPool = typeof C.getMasterPool === 'function' ? C.getMasterPool() : [];
+          C.fetchMasterManpowerFromGsheets({ forceGsheet: true, force: true }).then((pulled) => {
+            if (!Array.isArray(pulled) || pulled.length === 0) return;
+            const prevSig = prevPool.map(m => `${m.nik}|${C.resolveMpCanonicalLine(m)}|${m.section || ''}|${m.shift || ''}|${m.name || ''}|${m.proses || ''}`).sort().join('\n');
+            const nextSig = pulled.map(m => `${m.nik}|${C.resolveMpCanonicalLine(m)}|${m.section || ''}|${m.shift || ''}|${m.name || ''}|${m.proses || ''}`).sort().join('\n');
+            if (prevSig !== nextSig) {
+              const changes = C.validateAndMigrateAllLines(pulled);
+              if (changes && changes.movedLine && changes.movedLine.length > 0 && typeof C.syncLineTransfersToCloud === 'function') {
+                void C.syncLineTransfersToCloud(changes.movedLine, 'gsheet_bg_sync').catch(() => null);
+              }
+              lmHydratedMonths.clear();
+              ensureMonthDataLoadedForDate(lmSelectedDateIso);
+              renderSidebar();
+              renderLineMonitoring(launcherSearch ? launcherSearch.value : '');
+              renderLauncherCards(launcherSearch ? launcherSearch.value : '');
+              if (typeof C.broadcastSyncSignal === 'function') {
+                void C.broadcastSyncSignal({
+                  triggeredBy: 'Google Sheets Auto Sync',
+                  totalMp: pulled.length,
+                  changes,
+                  masterPool: pulled
+                }).catch(() => {});
+              }
+            }
+          }).catch(() => {});
+        }, 1200);
+      }
+    } catch (_e) { /* ignore */ }
+  }
 })();
